@@ -36,6 +36,8 @@ The protected **Publish signed automatic update** workflow runs for an approved 
 
 The public-release workflow also serializes promotion. A retry may resume only an existing draft for the same tag and source commit, and every pre-existing asset must match the newly reviewed bytes after read-back. A published release, a tag naming another commit, or differing draft bytes fails closed; automation never uses `--clobber` for versioned release assets.
 
+Every CI, installer and publication workflow now uses the same fail-fast verification runner. Media tests begin only after FFmpeg, FFprobe and the H.264/H.265 fixture codecs are validated; dependency installation has three bounded attempts. A failed test, audit, release-policy check, native check or build prevents every dependent packaging/publication step. This corrects the `v0.3.0` publication run, where a Chocolatey HTTP 504 led to two FFmpeg test failures but a later successful PowerShell command masked the nonzero exit. Existing `v0.3.0` assets remain immutable.
+
 The native operation gate refuses installation while ingest, backup, verification, discovery, enrichment or derivative filesystem work is active. PIMP does not claim success until the updater hands off to the installer; the reopened version remains the confirmation boundary.
 
 ## Owner configuration checklist

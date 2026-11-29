@@ -35,20 +35,11 @@ jobs:
         run: npm ci
 
       - name: Install FFmpeg for acceptance tests
-        run: choco install ffmpeg --no-progress --yes
+        shell: pwsh
+        run: ./tools/install-ffmpeg.ps1
 
-      - name: Run TypeScript and web checks
-        run: |
-          npm test
-          npm run lint
-          npm run format
-          npm run build
-          npm audit --audit-level=high
-
-      - name: Run native checks
-        run: |
-          cargo test --manifest-path src-tauri/Cargo.toml
-          cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Run complete fail-fast verification
+        run: node tools/verify-release.mjs --all
 
       - name: Build unsigned keyless MSI and NSIS installers
         env:

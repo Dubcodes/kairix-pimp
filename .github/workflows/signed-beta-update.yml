@@ -49,6 +49,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install FFmpeg for mandatory media tests
+        shell: pwsh
+        run: ./tools/install-ffmpeg.ps1
+
+      - name: Run complete fail-fast verification
+        run: node tools/verify-release.mjs --all
+
       - name: Authorize source, release assets and signing configuration
         id: identity
         shell: pwsh
@@ -62,7 +69,9 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) { throw 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD is required.' }
           if ([string]::IsNullOrWhiteSpace($env:PIMP_UPDATER_PUBLIC_KEY)) { throw 'PIMP_UPDATER_PUBLIC_KEY repository variable is required.' }
           git fetch origin main --tags
+          if ($LASTEXITCODE -ne 0) { throw 'Could not refresh approved main and release tags.' }
           $sha = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the checked-out release source.' }
           git merge-base --is-ancestor $sha origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Release commit is not reachable from approved main.' }
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
@@ -75,7 +84,9 @@ jobs:
           }
           cargo test --manifest-path src-tauri/Cargo.toml updater_is_a_higher_development_release_and_fails_closed_without_a_public_key
           if ($LASTEXITCODE -ne 0) { throw 'Updater public key is invalid.' }
-          $assets = gh release view $env:RELEASE_TAG --json isPrerelease,publishedAt,assets | ConvertFrom-Json
+          $assetsJson = gh release view $env:RELEASE_TAG --json isPrerelease,publishedAt,assets
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the selected public release.' }
+          $assets = $assetsJson | ConvertFrom-Json
           if ([string]::IsNullOrWhiteSpace($assets.publishedAt)) { throw 'The selected release has no immutable publication time.' }
           $classification = if ($assets.isPrerelease) { 'Development' } else { 'Stable' }
           $classificationArgument = $classification.ToLowerInvariant()
@@ -129,7 +140,9 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifact.FullName).Hash.ToLowerInvariant()
           "$hash  $($artifact.Name)" | Set-Content $checksumPath
           $protectedNames = @($artifact.Name, "$($artifact.Name).sig", 'UPDATER-SHA256SUMS.txt')
-          $release = gh release view $env:RELEASE_TAG --json assets | ConvertFrom-Json
+          $releaseJson = gh release view $env:RELEASE_TAG --json assets
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect existing signed updater assets.' }
+          $release = $releaseJson | ConvertFrom-Json
           $existing = @($release.assets | Where-Object { $protectedNames -contains $_.name })
           if ($existing.Count -ne 0 -and $existing.Count -ne $protectedNames.Count) {
             throw 'The release contains an incomplete signed updater asset set; refusing an ambiguous retry.'
