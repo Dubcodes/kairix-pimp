@@ -43,7 +43,8 @@ Scene sampling should include the first and last usable frames, scene-change rep
       "confidence": 0.63,
       "uncertainty": "The tool may be a jigsaw; the frame is partially occluded.",
       "source": {
-        "sampleFrame": 1263,
+        "sampleTimestampSeconds": 42.1,
+        "derivativeIdentity": "content-and-transform-hash",
         "modelId": "model-id",
         "revision": "hash"
       }
@@ -78,3 +79,13 @@ Observations are immutable evidence for one pipeline run. Summaries are separate
 5. Run installed, long-recording, interruption, upgrade and model-migration acceptance before calling Full operational.
 
 Indicative—not measured—resource targets are a 1–3 GB quantized model footprint per enabled worker, 4–8 GB available system RAM for CPU inference, optional 4–8 GB VRAM for accelerated vision, and a default of one decode/inference job at a time. Actual models, sampling intervals, throughput and minimum hardware must be chosen from repository-recorded benchmarks and license review, not these estimates.
+
+## Future optional external multimodal experiment
+
+After the local evidence pipeline is reliable, PIMP Full may run one explicitly authorized external experiment for one user-selected tagged project, initially against the documented Google Gemini API. This is not implemented in Light or in the 0.4 milestone. No API key, paid request or external inference runtime is acquired here.
+
+The provider-independent request bundle will contain only selected reusable evidence: stable media/logical-recording identities, recording durations and technical metadata, paired-audio relationships, timestamped transcript segments, labelled thumbnails, actual recording-relative timestamps for scrub/scene frames, user-authored tags/project associations and local visual/audio observations. Raw full-resolution video is not required for the initial experiment. Frame numbers never substitute for measured source timestamps.
+
+The experiment evaluates project understanding, narrative structure, important moments and timecodes, title/ordering suggestions, repeated information and missing narrative context. Source observations, generated descriptions and inferred summaries remain distinct records with provenance/model versions. A new summary request reuses unchanged transcripts and sampled frames instead of decoding or transcribing unchanged media again. Results are cached outside provider-specific formats so local processing and later providers can reuse the same evidence.
+
+External transmission is off by default and requires a review showing the selected project and data fields. Credentials and refresh tokens belong in Windows credential storage, never manifests, synchronized metadata, command-line arguments, repository files or normal logs. Future integration must enforce request/cost budgets, bounded retries and explicit cancellation. Local browsing, ingest and evidence generation remain fully usable offline without an API key.

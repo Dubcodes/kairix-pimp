@@ -1,13 +1,13 @@
 # Windows releases and signed updates
 
-Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.3.0` is the current Development release. It deliberately supersedes multiple internal `0.2.0` builds so update ordering identifies the newer executable.
+Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Source `0.4.0` is the next Development candidate; public `v0.3.0` remains the current immutable Development release until 0.4 is reviewed and explicitly promoted.
 
 ## Version and classification policy
 
 Repository metadata uses three-component SemVer. The UI hides a zero patch (`1.22.0` is shown as `1.22`), and components are compared as integers, so `1.22` is newer than `1.3`.
 
 - Stable milestones use a whole major number such as `1.0.0` or `2.0.0` and require an explicit protected Stable approval.
-- Intermediate releases such as `1.1.0`, `1.2.0`, and the current transitional `0.3.0` are Development releases.
+- Intermediate releases such as `0.4.0`, `1.1.0`, and `1.2.0` are Development releases.
 - Numeric shape never promotes a build by itself. A release carries an explicit `Development` or `Stable` classification.
 - Legacy prerelease versions such as `0.1.1-5` remain parseable for upgrade comparison.
 

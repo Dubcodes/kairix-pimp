@@ -650,3 +650,24 @@ Known early decisions predate this log; their original dates were not recorded. 
 - **Status:** Accepted
 - **Decision:** Run the JavaScript, audit and native verification matrix through one cross-platform checked-command runner. Validate FFmpeg, FFprobe and the H.264/H.265 fixture capabilities before media integration tests. Retry dependency installation no more than three times, then stop. Packaging and publication remain later workflow steps and therefore cannot run after the verification step fails.
 - **Consequences:** PowerShell's default continuation after a failed native process can no longer turn a failed test suite into a successful release job. The regression suite injects a failure and proves that subsequent commands are not invoked. Public `v0.3.0` remains immutable and is documented as having an unreliable workflow conclusion because its FFmpeg installation and two media integration tests failed.
+
+## ADR-090 — Refresh availability outside shared locks
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** Snapshot catalogue generation, stable media IDs and relative paths under a short lock, then perform metadata-only filesystem checks on one cancellable blocking worker. Reject results if their generation is stale, prohibit overlapping refreshes, and back off unavailable storage longer than normal successful checks.
+- **Consequences:** Slow or absent storage cannot hold the availability/catalogue mutex or start content hashing. Availability remains local and transient, shutdown can cancel the scan, and the UI receives real Background Operations progress. This improves a demonstrated lock boundary but does not claim the reported black-window freeze has been reproduced or fixed.
+
+## ADR-091 — Represent intentional temporary storage as device-local intent
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** Store a bounded normalized set of stable physical media IDs in device settings when a user marks selected recordings or a folder as temporarily stored elsewhere. Keep portable paths, catalogue events, hashes, verification history, metadata and derivatives unchanged. Same-path presence automatically reconnects; different-path return continues through explicit verified relocation.
+- **Consequences:** Deliberate absence can be distinguished from an unexpected missing file without inventing archive state or managed offloading. The marker never authorizes deletion and does not decide whether Syncthing should remove other copies.
+
+## ADR-092 — Discover returned project identities with a bounded manifest scan
+
+- **Date:** 2026-11-30
+- **Status:** Accepted
+- **Decision:** Scan only bounded immediate project folders beneath the configured Working Projects root for size-limited compatible manifests. Do not recurse into production assets or follow links. Rebind an existing project ID only when its prior local folder is unavailable and exactly one compatible returned identity exists; otherwise report a conflict. Derive project-usage evidence per project and physical media from catalogue association plus the existing saved-project index, with timeline evidence outranking saved-bin evidence and incomplete results remaining unknown.
+- **Consequences:** Changed device roots and renamed returned folders can reconnect without new catalogue events or older-manifest metadata replacement. Duplicate/live identities fail closed, repeated scans are idempotent, Premiere files are never rewritten, and complete archived-media restoration remains future work.

@@ -53,7 +53,7 @@ UI implemented and component-test covered: application shell, primary navigation
 - Implemented background observability hardening: actual thumbnail-enrichment counts, playback processed/total time, saved-Premiere folder/read/resolve stages and volume-governor evidence remain device-local
 - Implemented native derivative observability: active static/hover workers join Background Operations and one real primary operation drives supported window-title/taskbar state; installed Windows acceptance remains open
 - Implemented volume-aware admission: stable Windows volume identity, atomic multi-volume permits, one full-content accessor per volume, independent-volume profile limits, safe pause, gentle pacing, measured local diagnostics and bounded error backoff now cover ingest, verification, backup/restore and derivatives; installed slow/removable-drive acceptance and reliable physical-disk grouping remain open
-- Implemented release transition: source `0.3.0` with explicit Development/Stable classification, integer SemVer policy, permanent reviewed public-release promotion, anonymous installer read-back, separate signed channel targets and user-selectable automatic checking. Owner review/protection, key provisioning, public promotion and installed signed upgrade acceptance remain open.
+- Implemented release transition: public `v0.3.0` remains immutable while source advances to `0.4.0`; a shared fail-fast verifier blocks packaging/publication on failed tests, audits, native checks or missing FFmpeg/FFprobe/H.264/H.265 capabilities. Explicit Development/Stable classification, integer SemVer policy, permanent promotion and anonymous read-back remain. Owner review/protection, 0.4 promotion, key provisioning and installed signed upgrade acceptance remain open.
 - Implemented shared static thumbnails: deterministic source/transform identities under the shared catalogue, atomic no-overwrite publication, legacy local-JPEG migration and retained stable frontend URLs. Hover previews/proxies remain local; real two-device arrival/conflict and 1,000-record installed scrolling acceptance remain open.
 - Implemented scroll ownership correction: Library parent overflow is disabled and folder/media panels own the remaining viewport; other workspaces retain conditional natural scrolling. Installed high-DPI/narrow/ultrawide acceptance remains open.
 
@@ -67,6 +67,8 @@ Keep direct DCM Master Bin references, dated bins and an optional virtual Audio 
 
 Add a separately packaged worker protocol, queue, resource governor, cache, and versioned results. Evaluate whisper.cpp for compact cross-platform distribution and faster-whisper where CUDA throughput justifies Python/CTranslate2 packaging. Add frame-sampled vision and audio-event models only after benchmark and licensing review. No model is bundled in Light.
 
+After reusable local evidence is reliable, run one explicitly authorized tagged-project experiment with the documented Google Gemini API using selected transcripts, labelled thumbnails, actual-timestamp scrub/scene frames and metadata rather than raw full-resolution video. Keep provider-independent records, OS-stored credentials, cost/request budgets and offline local operation. No Gemini call or credential is part of 0.4.
+
 The proposed offline staged pipeline, timestamped observation/result schema, model provenance boundary and phased resource-validation plan are recorded in `LOCAL_AI_ANALYSIS_DESIGN.md`; implementation and model selection remain future work.
 
 ## Milestone 5 — verified consolidation/archive
@@ -77,7 +79,7 @@ Implemented foundation: persistent project backup jobs create a complete, no-ove
 
 Retain lightweight completed-project records in catalogue search and a portable project-local archive carrying stable project identity and its media manifest. Public sharing links and YouTube metadata remain deferred.
 
-Returned-project support currently performs only manifest-proven reassociation of an existing stable project ID when the previous local folder is unavailable. It does not automatically discover returned projects, restore archived project metadata, or reconstruct a complete archived project. Those remain part of the later archive/finalization work and must not be presented as complete restore behavior.
+Returned-project support now discovers compatible manifests in bounded top-level Working Project folders and performs manifest-proven reassociation of an existing stable project ID when the previous local folder is unavailable. It supports changed local roots/folder names, reports duplicate/live conflicts and repeats without duplicate events. It does not restore a complete archived media package or reconstruct missing analysis; those remain later archive/finalization work.
 
 ## Milestone 6 — safe cleanup
 

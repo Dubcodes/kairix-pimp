@@ -75,6 +75,7 @@ export interface DeviceSettings {
   increaseProcessingWhileIdle: boolean;
   resourceIdleDelayMinutes: number;
   backgroundProcessingPaused: boolean;
+  temporaryStorageMediaIds?: string[];
 }
 export interface AppInfo {
   version: string;
@@ -95,6 +96,20 @@ export interface UpdaterConfiguration {
 export interface NativeDragThreshold {
   horizontal: number;
   vertical: number;
+}
+
+export interface ReturnedProjectDiscoveryResult {
+  foldersInspected: number;
+  manifestsFound: number;
+  reassociated: number;
+  conflicts: number;
+  issues: string[];
+  cancelled: boolean;
+}
+export interface ProjectUsageEvidence {
+  projectId: string;
+  mediaId: string;
+  category: 'unverified' | 'imported' | 'timeline';
 }
 
 export type NativeDragOutcome = 'dropped' | 'cancelled' | 'rejected';
@@ -609,6 +624,7 @@ export const emptySettings = (): DeviceSettings => ({
   increaseProcessingWhileIdle: true,
   resourceIdleDelayMinutes: 10,
   backgroundProcessingPaused: false,
+  temporaryStorageMediaIds: [],
 });
 export const emptyCatalogue = (): Catalogue => ({
   media: [],
@@ -766,6 +782,10 @@ export const desktopBridge = {
   retryIngest: (jobId: string) => invoke<void>('retry_ingest', { jobId }),
   cancelIngest: (jobId: string) => invoke<void>('cancel_ingest', { jobId }),
   refreshMediaAvailability: () => invoke<boolean>('refresh_media_availability'),
+  discoverReturnedProjects: () =>
+    invoke<ReturnedProjectDiscoveryResult>('discover_returned_projects'),
+  listProjectUsageEvidence: () =>
+    invoke<ProjectUsageEvidence[]>('list_project_usage_evidence'),
   onProgress: (
     handler: (progress: IngestProgress) => void,
   ): Promise<UnlistenFn> =>
