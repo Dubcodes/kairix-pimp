@@ -61,6 +61,7 @@ import {
   type PendingVerificationItem,
   type RelocationReview,
   type ProjectInventory,
+  type ProjectUsageEvidence,
   type ProjectRecord,
   type ProvisionalMetadataPatch,
   type SourceInventory,
@@ -68,6 +69,7 @@ import {
   type ResourceGovernorStatus,
   type UpdaterConfiguration,
 } from './bridge';
+import { currentProjectUsageForLogicalRecording } from './projectUsage';
 import { datePatternPreview } from './date-pattern';
 import {
   checkApprovedBetaUpdate,
@@ -211,6 +213,13 @@ export function App() {
   const [query, setQuery] = useState('');
   const [tagFilters, setTagFilters] = useState<string[]>([]);
   const [includeUnavailable, setIncludeUnavailable] = useState(false);
+  const [projectUsageEvidence, setProjectUsageEvidence] = useState<
+    ProjectUsageEvidence[]
+  >([]);
+  const [usageProjectId, setUsageProjectId] = useState<string>();
+  const [usageCategory, setUsageCategory] = useState<
+    '' | 'none' | 'unverified' | 'imported' | 'timeline'
+  >('');
   const [folder, setFolder] = useState('All media');
   const [selected, setSelected] = useState<string[]>([]);
   const [nativeDragThreshold, setNativeDragThreshold] =
@@ -1085,17 +1094,81 @@ export function App() {
     };
   }, [commitCatalogue, configured, native]);
   useEffect(() => {
+    if (!native || !configured || settings.backgroundProcessingPaused) return;
+    let disposed = false;
+    let checking = false;
+    const checkAvailability = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const changed = await desktopBridge.refreshMediaAvailability();
+        if (changed && !disposed) await refresh();
+      } catch {
+        // Slow or unavailable storage is retried by the native backoff policy.
+      } finally {
+        checking = false;
+      }
+    };
+    void checkAvailability();
+    const timer = window.setInterval(() => void checkAvailability(), 3_000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [configured, native, refresh, settings.backgroundProcessingPaused]);
+  useEffect(() => {
+    if (!native || !configured || settings.backgroundProcessingPaused) return;
+    let disposed = false;
+    let checking = false;
+    const discover = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const result = await desktopBridge.discoverReturnedProjects();
+        if (disposed) return;
+        if (result.reassociated > 0) {
+          await refresh();
+          setMessage(
+            `${result.reassociated} returned project folder${result.reassociated === 1 ? '' : 's'} reconnected to existing project identities.`,
+          );
+        } else if (result.conflicts > 0) {
+          const detail = result.issues[0];
+          const remaining = Math.max(0, result.issues.length - 1);
+          setMessage(
+            `${result.conflicts} returned project identity conflict${result.conflicts === 1 ? '' : 's'} requires review${detail ? `: ${detail}${remaining > 0 ? ` (${remaining} more)` : ''}` : '.'}`,
+          );
+        } else if (result.issues.length > 0) {
+          const remaining = result.issues.length - 1;
+          setMessage(
+            `Returned-project discovery: ${result.issues[0]}${remaining > 0 ? ` (${remaining} more)` : ''}`,
+          );
+        }
+      } catch {
+        // Unavailable roots and partial folder copies are retried later.
+      } finally {
+        checking = false;
+      }
+    };
+    void discover();
+    const timer = window.setInterval(() => void discover(), 60_000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [configured, native, refresh, settings.backgroundProcessingPaused]);
+  useEffect(() => {
     if (!native || !configured) return;
-    const timer = window.setInterval(() => {
-      void desktopBridge
-        .refreshMediaAvailability()
-        .then(async (changed) => {
-          if (changed) await refresh();
-        })
-        .catch(() => undefined);
-    }, 3_000);
-    return () => window.clearInterval(timer);
-  }, [configured, native, refresh]);
+    let current = true;
+    void desktopBridge
+      .listProjectUsageEvidence()
+      .then((evidence) => {
+        if (current) setProjectUsageEvidence(evidence);
+      })
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [catalogue.updatedAt, configured, native]);
   useEffect(() => {
     if (!native || !configured || settings.backgroundProcessingPaused) return;
     let disposed = false;
@@ -1376,9 +1449,26 @@ export function App() {
           const itemFolder =
             item.relativePath.split('/').slice(0, -1).join('/') ||
             'Master Bin root';
+          const logicalIds = new Set(
+            expandLogicalMediaIds([item.id], catalogue.media),
+          );
+          const usage = usageProjectId
+            ? currentProjectUsageForLogicalRecording(
+                usageProjectId,
+                logicalIds,
+                projectUsageEvidence,
+              )
+            : undefined;
+          const matchesUsage =
+            !usageProjectId ||
+            !usageCategory ||
+            (usageCategory === 'none'
+              ? usage === undefined
+              : usage === usageCategory);
           return (
             (includeUnavailable || item.available) &&
             (folder === 'All media' || folder === itemFolder) &&
+            matchesUsage &&
             tagFilters.every((filter) =>
               logicalTags(item, catalogue.media).some(
                 (tag) => tag.toLocaleLowerCase() === filter.toLocaleLowerCase(),
@@ -1397,6 +1487,9 @@ export function App() {
       query,
       settings.libraryMediaSort,
       tagFilters,
+      projectUsageEvidence,
+      usageCategory,
+      usageProjectId,
     ],
   );
   const replaceSelection = useCallback(
@@ -2114,6 +2207,28 @@ export function App() {
     ? associatedMedia(selectedRecording, catalogue.media)
     : [];
   const selectedPhysicalIds = expandLogicalMediaIds(selected, catalogue.media);
+  const temporaryStorageIds = new Set(settings.temporaryStorageMediaIds ?? []);
+  const setTemporaryStorageIntent = (
+    mediaIds: string[],
+    temporarilyStored: boolean,
+  ) => {
+    const next = new Set(settingsRef.current.temporaryStorageMediaIds ?? []);
+    for (const mediaId of mediaIds) {
+      if (temporarilyStored) next.add(mediaId);
+      else next.delete(mediaId);
+    }
+    persistPreference({ temporaryStorageMediaIds: [...next].sort() });
+  };
+  const folderMediaIds = (folder: string) => {
+    if (folder === 'Master Bin root')
+      return catalogue.media.map((item) => item.id);
+    const prefix = `${folder.replace(/\\/g, '/').replace(/\/$/, '')}/`;
+    return catalogue.media
+      .filter((item) =>
+        item.relativePath.replace(/\\/g, '/').startsWith(prefix),
+      )
+      .map((item) => item.id);
+  };
   const selectedTagState = (tag: string) => {
     const selectedItems = selectedPhysicalIds
       .map((id) => catalogue.media.find((item) => item.id === id))
@@ -2664,6 +2779,7 @@ export function App() {
       )
         return;
       setProjectInventory(inventory);
+      setProjectUsageEvidence(await desktopBridge.listProjectUsageEvidence());
     } catch (reason) {
       if (generation !== projectInventoryGeneration.current) return;
       setProjectInventory(undefined);
@@ -5070,6 +5186,39 @@ export function App() {
                   placeholder="Filter tags…"
                 />
               </div>
+              <div className="library-filter-combo">
+                <SearchableComboBox
+                  label="Filter by project usage"
+                  mode="single"
+                  options={catalogue.projects.map((project) => ({
+                    id: project.id,
+                    label: project.name,
+                  }))}
+                  selectedIds={usageProjectId ? [usageProjectId] : []}
+                  onSelectionChange={(ids) => {
+                    setUsageProjectId(ids[0]);
+                    if (!ids[0]) setUsageCategory('');
+                  }}
+                  placeholder="Project usage…"
+                />
+              </div>
+              <label>
+                Usage category
+                <select
+                  aria-label="Project usage category"
+                  disabled={!usageProjectId}
+                  value={usageCategory}
+                  onChange={(event) =>
+                    setUsageCategory(event.target.value as typeof usageCategory)
+                  }
+                >
+                  <option value="">All project evidence</option>
+                  <option value="none">No known current association</option>
+                  <option value="unverified">Unverified association</option>
+                  <option value="imported">Verified saved-bin import</option>
+                  <option value="timeline">Verified timeline use</option>
+                </select>
+              </label>
               <label
                 className="availability-toggle"
                 title="Unavailable means not present on this device; it does not mean safely archived"
@@ -5873,6 +6022,20 @@ export function App() {
                               <Star size={13} fill="currentColor" /> Favourite
                             </span>
                           )}
+                          {temporaryStorageIds.has(item.id) && (
+                            <span
+                              className="temporary-storage"
+                              aria-label={
+                                item.available
+                                  ? 'Marked for temporary external storage; currently available'
+                                  : 'Intentionally stored elsewhere; unavailable on this device'
+                              }
+                            >
+                              {item.available
+                                ? 'Temporary storage marked'
+                                : 'Stored elsewhere'}
+                            </span>
+                          )}
                           <small>{item.relativePath}</small>
                           <div className="pills">
                             {logicalTags(item, catalogue.media).map((tag) => (
@@ -6175,6 +6338,23 @@ export function App() {
                           Remove favourite
                         </button>
                         <button
+                          disabled={selectedPhysicalIds.length === 0}
+                          onClick={() =>
+                            setTemporaryStorageIntent(
+                              selectedPhysicalIds,
+                              !selectedPhysicalIds.every((id) =>
+                                temporaryStorageIds.has(id),
+                              ),
+                            )
+                          }
+                        >
+                          {selectedPhysicalIds.every((id) =>
+                            temporaryStorageIds.has(id),
+                          )
+                            ? 'Clear temporary-storage indication'
+                            : 'Mark as temporarily stored elsewhere'}
+                        </button>
+                        <button
                           disabled={selectedPhysicalIds.every(
                             (id) =>
                               !catalogue.media.find((item) => item.id === id)
@@ -6316,6 +6496,26 @@ export function App() {
                 </button>
                 <button
                   role="menuitem"
+                  onClick={() => {
+                    setContextMenu(undefined);
+                    setTemporaryStorageIntent(
+                      expandLogicalMediaIds(
+                        [contextRecording.id],
+                        catalogue.media,
+                      ),
+                      !expandLogicalMediaIds(
+                        [contextRecording.id],
+                        catalogue.media,
+                      ).every((id) => temporaryStorageIds.has(id)),
+                    );
+                  }}
+                >
+                  {temporaryStorageIds.has(contextRecording.id)
+                    ? 'Clear temporary-storage indication'
+                    : 'Mark as temporarily stored elsewhere'}
+                </button>
+                <button
+                  role="menuitem"
                   disabled={!contextRecording.available}
                   onClick={() => {
                     setContextMenu(undefined);
@@ -6388,6 +6588,23 @@ export function App() {
                   }}
                 >
                   Locate moved folder
+                </button>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    const mediaIds = folderMediaIds(folderContextMenu.folder);
+                    setFolderContextMenu(undefined);
+                    setTemporaryStorageIntent(
+                      mediaIds,
+                      !mediaIds.every((id) => temporaryStorageIds.has(id)),
+                    );
+                  }}
+                >
+                  {folderMediaIds(folderContextMenu.folder).every((id) =>
+                    temporaryStorageIds.has(id),
+                  )
+                    ? 'Clear temporary-storage indication'
+                    : 'Mark folder media as temporarily stored elsewhere'}
                 </button>
                 <button
                   role="menuitem"

@@ -16,6 +16,7 @@ This register captures the owner-confirmed lifecycle direction supplied on 2026-
 10. Saved-project evidence distinguishes unverified association, verified import and verified timeline use. Outbound drag is not proof of import.
 11. Future backup includes optional Master Bin mirroring and incremental Working Project history; retention/scheduling/deletion timing remain unresolved.
 12. Light and Full share catalogue/project/analysis formats. Full's future local AI preserves reusable intermediate evidence; AI implementation is outside this milestone.
+13. After local evidence is reliable, Full may optionally send one explicitly reviewed tagged project's selected transcripts, labelled thumbnails, timestamped scrub/scene frames and metadata to an external multimodal provider, initially Gemini. Raw full-resolution video is not required for the first experiment, credentials remain in OS storage, requests/costs are bounded and local processing stays provider-independent and offline-capable.
 
 ## Existing implemented functionality
 
@@ -31,8 +32,9 @@ These are implementation claims backed by automated tests; installed production-
 - Requirements/ADR reconciliation: implemented in documentation.
 - Fast/Deep verification and method evidence: implemented and automated-test covered; Deep remains the compatibility default. Fast evidence stays pending until selective Deep verification.
 - Cleanup authorization/state machine: job-specific revisioned authorization, complete-batch reconciliation, consolidated review with validated Explorer actions, identity-bound evidence reuse, durable intent/outcome evidence and restart observation are implemented and automated-test covered. Ordinary-package removal is hard-disabled. A separately identified isolated acceptance build is packaged for exact generated fixtures only; owner-operated physical acceptance is pending.
-- Temporary absence/return regression coverage: ordinary availability refresh proves disappearance and same-path return without deleting or duplicating the stable catalogue record. Different-path return continues through explicit relocation review; there is no destructive offload operation.
-- Completed-project restoration foundation: a compatible `.pimp-project.json` may rebind an existing stable project only when its prior authorized local folder is unavailable. A live conflicting folder or mismatched identity blocks. Incremental saved-project/media reindexing beyond existing fingerprinted projections remains staged.
+- Temporary absence/return: a single-flight background worker snapshots availability state, performs bounded metadata-only path checks outside shared locks, rejects stale results, cancels on shutdown and backs off when storage is unavailable. Device-local recording/folder indications distinguish intentional temporary absence. Same-path return keeps the existing stable record; different-path return remains explicit relocation review. There is no destructive offload operation.
+- Completed-project restoration foundation: bounded top-level `.pimp-project.json` discovery automatically rebinds a known stable project when its prior local folder is unavailable, including a changed Working Projects root/folder name. Live/duplicate identity conflicts fail closed, repeated scans are idempotent and no Premiere file is rewritten. Complete archived-media restoration remains staged.
+- Project usage: Library filtering distinguishes no known current association, unverified manual association, verified saved-bin import and verified timeline use per selected project. Historical/partial/unsupported saved-project evidence is retained without fabricating an unused claim.
 
 ## Future planned functionality
 

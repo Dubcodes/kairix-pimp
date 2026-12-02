@@ -825,6 +825,12 @@ article.selected {
   font-size: 8px;
   margin-top: 4px;
 }
+.temporary-storage {
+  display: block;
+  color: #f0bd67;
+  font-size: 8px;
+  margin-top: 4px;
+}
 .pills {
   min-height: 21px;
   display: flex;

@@ -51,6 +51,8 @@ pub struct PremiereProjectIndex {
     pub source_modified_millis: u64,
     pub indexed_at: String,
     pub status: String,
+    #[serde(default)]
+    pub current_evidence_complete: bool,
     pub format_version: Option<String>,
     pub media_references: Vec<PremiereMediaReference>,
     pub sequences: Vec<PremiereSequence>,
@@ -616,22 +618,43 @@ pub fn carry_forward_historical_evidence(
                     | "historical-reference-supported"
             )
         })
-        .map(|reference| reference.path.as_str())
-        .collect::<HashSet<_>>();
+        .map(|reference| (reference.path.clone(), reference.clone()))
+        .collect::<HashMap<_, _>>();
     let mut carried = 0;
     for reference in &mut current.media_references {
         if reference.evidence == "unclassified-project-reference"
-            && positive_history.contains(reference.path.as_str())
+            && positive_history.contains_key(reference.path.as_str())
         {
             reference.evidence = "historical-reference-supported".into();
             carried += 1;
         }
     }
+    let current_paths = current
+        .media_references
+        .iter()
+        .map(|reference| reference.path.clone())
+        .collect::<HashSet<_>>();
+    let mut removed = positive_history
+        .into_iter()
+        .filter(|(path, _)| !current_paths.contains(path.as_str()))
+        .map(|(_, mut reference)| {
+            reference.evidence = "historical-reference-supported".into();
+            reference.sequence_ids.clear();
+            reference.timeline_placements = 0;
+            reference
+        })
+        .collect::<Vec<_>>();
+    carried += removed.len();
+    current.media_references.append(&mut removed);
+    current.media_references.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then_with(|| left.evidence.cmp(&right.evidence))
+    });
     if carried > 0 {
         current.issues.push(format!(
             "{carried} historical media reference(s) are supported by a prior positive saved-project observation"
         ));
-        current.status = "partial".into();
     }
     carried
 }
@@ -649,18 +672,26 @@ pub fn index_project(
     if media_references.is_empty() {
         issues.push("No structurally recognized media-path evidence was found".into());
     }
+    let current_evidence_complete = !media_references.is_empty()
+        && !sequences.is_empty()
+        && !issues.iter().any(|issue| {
+            issue.contains("could not be established")
+                || issue.contains("were omitted")
+                || issue.contains("usage remains unknown")
+        });
     Ok(PremiereProjectIndex {
         parser_version: PARSER_VERSION.into(),
         source_relative_path: relative_path.into(),
         source_fingerprint: fingerprint,
         source_modified_millis: modified,
         indexed_at,
-        status: if media_references.is_empty() || sequences.is_empty() || !issues.is_empty() {
-            "partial"
-        } else {
+        status: if current_evidence_complete {
             "supported"
+        } else {
+            "partial"
         }
         .into(),
+        current_evidence_complete,
         format_version: version,
         media_references,
         sequences,
@@ -776,5 +807,35 @@ mod tests {
             current.media_references[0].evidence,
             "historical-reference-supported"
         );
+    }
+
+    #[test]
+    fn removed_positive_reference_is_retained_as_history_only() {
+        let mut current = PremiereProjectIndex {
+            status: "supported".into(),
+            current_evidence_complete: true,
+            media_references: vec![],
+            ..Default::default()
+        };
+        let previous = PremiereProjectIndex {
+            media_references: vec![PremiereMediaReference {
+                path: r"C:\Master\removed.mp4".into(),
+                evidence: "used-in-saved-timeline".into(),
+                media_id: Some("media-removed".into()),
+                sequence_ids: vec!["sequence-a".into()],
+                timeline_placements: 2,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(carry_forward_historical_evidence(&mut current, &previous), 1);
+        assert_eq!(current.media_references.len(), 1);
+        assert_eq!(
+            current.media_references[0].evidence,
+            "historical-reference-supported"
+        );
+        assert!(current.media_references[0].sequence_ids.is_empty());
+        assert_eq!(current.media_references[0].timeline_placements, 0);
+        assert!(current.current_evidence_complete);
+        assert_eq!(current.status, "supported");
     }
 }

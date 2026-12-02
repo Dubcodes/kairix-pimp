@@ -73,6 +73,8 @@ const mocks = vi.hoisted(() => ({
   jobListener: undefined as
     ((jobs: import('./bridge').IngestJob[]) => void) | undefined,
   refreshMediaAvailability: vi.fn(),
+  discoverReturnedProjects: vi.fn(),
+  listProjectUsageEvidence: vi.fn(),
   rescan: vi.fn(),
   discoveryListener: undefined as
     ((status: import('./bridge').DiscoveryStatus) => void) | undefined,
@@ -149,6 +151,8 @@ vi.mock('./bridge', () => ({
     loadCatalogue: mocks.loadCatalogue,
     catalogueSignature: mocks.catalogueSignature,
     refreshMediaAvailability: mocks.refreshMediaAvailability,
+    discoverReturnedProjects: mocks.discoverReturnedProjects,
+    listProjectUsageEvidence: mocks.listProjectUsageEvidence,
     initializeIngestJobs: mocks.initializeIngestJobs,
     listIngestJobs: vi.fn(async () => []),
     clearCompletedIngestJobs: mocks.clearCompletedIngestJobs,
@@ -428,6 +432,17 @@ describe('native application integration', () => {
     mocks.catalogueListener = undefined;
     mocks.refreshMediaAvailability.mockReset();
     mocks.refreshMediaAvailability.mockResolvedValue(false);
+    mocks.discoverReturnedProjects.mockReset();
+    mocks.discoverReturnedProjects.mockResolvedValue({
+      foldersInspected: 0,
+      manifestsFound: 0,
+      reassociated: 0,
+      conflicts: 0,
+      issues: [],
+      cancelled: false,
+    });
+    mocks.listProjectUsageEvidence.mockReset();
+    mocks.listProjectUsageEvidence.mockResolvedValue([]);
     mocks.rescan.mockReset();
     mocks.rescan.mockResolvedValue({
       scanned: 0,
@@ -3170,6 +3185,7 @@ describe('native application integration', () => {
   });
 
   it('opens keyboard-accessible folder actions and reviews relocation before approval', async () => {
+    mocks.saveSettings.mockImplementation(async (settings) => settings);
     mocks.catalogue = {
       media: ['clip.mp4', 'clip.wav'].map((name, index) => ({
         id: index === 0 ? 'video' : 'audio',
@@ -3229,6 +3245,27 @@ describe('native application integration', () => {
     ).toBeVisible();
     await user.click(
       screen.getByRole('menuitem', {
+        name: 'Mark folder media as temporarily stored elsewhere',
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.saveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          temporaryStorageMediaIds: ['audio', 'video'],
+        }),
+      ),
+    );
+    await user.click(screen.getByLabelText('Include unavailable'));
+    expect(
+      screen.getAllByLabelText(
+        'Intentionally stored elsewhere; unavailable on this device',
+      ),
+    ).toHaveLength(1);
+
+    folder.focus();
+    await user.keyboard('{Shift>}{F10}{/Shift}');
+    await user.click(
+      screen.getByRole('menuitem', {
         name: 'Select all recordings in folder',
       }),
     );
@@ -3258,6 +3295,83 @@ describe('native application integration', () => {
         '2 physical file references relinked. No media was moved or copied.',
       ),
     ).toBeVisible();
+  });
+
+  it('filters current project usage evidence by project and category', async () => {
+    mocks.catalogue = {
+      media: [
+        'timeline.mp4',
+        'imported.mp4',
+        'unverified.mp4',
+        'unused.mp4',
+      ].map((name, index) => ({
+        id: `media-${index}`,
+        relativePath: `20261130/${name}`,
+        originalFilename: name,
+        sha256: `hash-${index}`,
+        captureDateProvenance: 'unknown' as const,
+        ingestDate: '2026-11-30T00:00:00Z',
+        fileType: 'mp4',
+        tags: [],
+        projectIds: index === 2 ? ['project-a'] : [],
+        notes: '',
+        technical: { sizeBytes: 10 },
+        available: true,
+        needsReview: false,
+      })),
+      projects: [
+        {
+          id: 'project-a',
+          name: 'Project A',
+          workingDirectory: 'C:\\Projects\\Project A',
+          mediaIds: [],
+          notes: '',
+          tags: [],
+          createdAt: '2026-11-30T00:00:00Z',
+        },
+      ],
+      updatedAt: '2026-11-30T00:00:00Z',
+    };
+    mocks.listProjectUsageEvidence.mockResolvedValue([
+      {
+        projectId: 'project-a',
+        mediaId: 'media-0',
+        category: 'timeline',
+        evidence: 'used-in-saved-timeline',
+      },
+      {
+        projectId: 'project-a',
+        mediaId: 'media-1',
+        category: 'imported',
+        evidence: 'imported-into-saved-project',
+      },
+      {
+        projectId: 'project-a',
+        mediaId: 'media-2',
+        category: 'unverified',
+        evidence: 'catalogue-association',
+      },
+    ]);
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(
+      await screen.findByRole('combobox', { name: 'Filter by project usage' }),
+    );
+    await user.click(screen.getByRole('option', { name: 'Project A' }));
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Project usage category' }),
+      'timeline',
+    );
+
+    expect(screen.getByText('timeline.mp4')).toBeVisible();
+    expect(screen.queryByText('imported.mp4')).not.toBeInTheDocument();
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Project usage category' }),
+      'none',
+    );
+    expect(screen.getByText('unused.mp4')).toBeVisible();
+    expect(screen.queryByText('unverified.mp4')).not.toBeInTheDocument();
   });
 
   it('toggles independent Library checkboxes without collapsing multiselection', async () => {
@@ -3827,5 +3941,25 @@ describe('native application integration', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('surfaces returned-project discovery issues concisely', async () => {
+    mocks.discoverReturnedProjects.mockResolvedValue({
+      foldersInspected: 2,
+      manifestsFound: 1,
+      reassociated: 0,
+      conflicts: 0,
+      issues: [
+        'Returned project manifest changed after discovery',
+        'Another bounded manifest could not be read',
+      ],
+      cancelled: false,
+    });
+    render(<App />);
+    expect(
+      await screen.findByText(
+        'Returned-project discovery: Returned project manifest changed after discovery (1 more)',
+      ),
+    ).toBeVisible();
   });
 });

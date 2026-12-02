@@ -3,7 +3,10 @@ mod catalogue;
 mod discovery;
 mod file_continuity;
 mod fs_safe;
+mod media_availability;
 mod premiere_index;
+mod project_discovery;
+mod project_usage;
 mod resource_governor;
 
 use backup::BackupJob;
@@ -22,6 +25,10 @@ use file_continuity::{
 #[cfg(test)]
 use file_continuity::verify_staged_copy;
 use premiere_index::PremiereProjectIndex;
+use project_usage::{ProjectUsageEvidence, ProjectUsageIndex};
+use media_availability::{
+    AvailabilityScope, AvailabilityState, RefreshFinish, RefreshStart, ScanCondition,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,7 +37,10 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::{Duration as StdDuration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -132,7 +142,9 @@ struct NativeState {
     enrichment_status: Mutex<Option<BackgroundOperation>>,
     job_store: Mutex<()>,
     worker_active: Mutex<bool>,
-    availability: Mutex<HashMap<String, (String, bool)>>,
+    availability: Mutex<AvailabilityState>,
+    availability_cancelled: Arc<AtomicBool>,
+    availability_status: Mutex<Option<BackgroundOperation>>,
     tray_available: Mutex<bool>,
     operations: Mutex<OperationCoordinator>,
     preview_generation: Mutex<()>,
@@ -154,6 +166,9 @@ struct NativeState {
     integrity_cancelled: Mutex<HashSet<String>>,
     inventory_status: Mutex<Option<BackgroundOperation>>,
     project_inventory_status: Mutex<HashMap<String, BackgroundOperation>>,
+    project_discovery_active: Mutex<bool>,
+    project_discovery_cancelled: Arc<AtomicBool>,
+    project_discovery_status: Mutex<Option<BackgroundOperation>>,
     volume_governor: resource_governor::VolumeGovernor,
     system_load_sample: Mutex<Option<SystemLoadSample>>,
 }
@@ -335,6 +350,8 @@ struct DeviceSettings {
     resource_idle_delay_minutes: u16,
     #[serde(default)]
     background_processing_paused: bool,
+    #[serde(default)]
+    temporary_storage_media_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -533,6 +550,7 @@ impl Default for DeviceSettings {
             increase_processing_while_idle: true,
             resource_idle_delay_minutes: default_resource_idle_delay_minutes(),
             background_processing_paused: false,
+            temporary_storage_media_ids: vec![],
         }
     }
 }
@@ -2165,6 +2183,15 @@ fn load_catalogue_file(settings: &DeviceSettings) -> Result<Catalogue, String> {
     catalogue::migrate_legacy_snapshot(&root, &settings.device_id)?;
     catalogue::load(&root)
 }
+
+fn availability_scope(settings: &DeviceSettings) -> Result<AvailabilityScope, String> {
+    let master = PathBuf::from(settings.master_bin_path.trim());
+    if !master.is_absolute() {
+        return Err("Master Bin must be an absolute path".into());
+    }
+    let catalogue = catalogue_dir(settings)?;
+    Ok(AvailabilityScope::new(master, catalogue))
+}
 fn append_events(settings: &DeviceSettings, events: Vec<CatalogueEvent>) -> Result<(), String> {
     catalogue::append(&catalogue_dir(settings)?, &settings.device_id, events)
 }
@@ -2235,6 +2262,14 @@ fn save_settings(
     if !(160..=360).contains(&settings.library_thumbnail_width) {
         return Err("Library thumbnail width must be between 160 and 360 pixels".into());
     }
+    if settings.temporary_storage_media_ids.len() > 100_000 {
+        return Err("Temporary-storage indication is limited to 100,000 media records".into());
+    }
+    settings
+        .temporary_storage_media_ids
+        .retain(|media_id| !media_id.trim().is_empty() && media_id.len() <= 200);
+    settings.temporary_storage_media_ids.sort();
+    settings.temporary_storage_media_ids.dedup();
     if !matches!(
         settings.thumbnail_hold_frame.as_str(),
         "first" | "10-percent" | "20-percent" | "middle" | "80-percent" | "last" | "last-hovered"
@@ -2341,6 +2376,16 @@ fn save_settings(
         .map_err(|e| format!("Cannot create thumbnail cache: {e}"))?;
     settings.initialized_catalogue_path = next_catalogue;
     write_json(&settings_path(&app)?, &settings)?;
+    let availability_scope_changed = state
+        .availability
+        .lock()
+        .unwrap()
+        .invalidate_scope(availability_scope(&settings)?);
+    if availability_scope_changed || settings.background_processing_paused {
+        state
+            .availability_cancelled
+            .store(true, Ordering::Release);
+    }
     configure_volume_governor(&state, &settings);
     let autostart_result = if settings.start_with_windows {
         app.autolaunch().enable()
@@ -2370,11 +2415,7 @@ fn load_catalogue(app: AppHandle, state: State<'_, NativeState>) -> Result<Catal
     let manifest_issues =
         reconcile_project_manifests(&app, &settings, &catalogue, drifted_manifests)?;
     drop(_manifest_guard);
-    let master = PathBuf::from(&settings.master_bin_path);
     for item in &mut catalogue.media {
-        item.available = fs_safe::resolve_existing(&master, &item.relative_path)
-            .map(|path| path.is_file())
-            .unwrap_or(false);
         if let Some(evidence) = item.integrity_by_device.get(&settings.device_id) {
             item.observed_size = Some(evidence.observed_size);
             item.observed_modified_millis = evidence.observed_modified_millis;
@@ -2387,45 +2428,121 @@ fn load_catalogue(app: AppHandle, state: State<'_, NativeState>) -> Result<Catal
         }
     }
     catalogue.issues.extend(manifest_issues);
-    *state.availability.lock().unwrap() = catalogue
-        .media
-        .iter()
-        .map(|item| {
-            (
-                item.id.clone(),
-                (item.relative_path.clone(), item.available),
-            )
-        })
-        .collect();
+    let availability = state.availability.lock().unwrap().reconcile_catalogue(
+        availability_scope(&settings)?,
+        catalogue
+            .media
+            .iter()
+            .map(|item| (item.id.clone(), item.relative_path.clone())),
+    );
+    for item in &mut catalogue.media {
+        item.available = availability.get(&item.id).copied().unwrap_or(false);
+    }
     Ok(catalogue)
 }
 
 #[tauri::command]
-fn refresh_media_availability(
-    app: AppHandle,
-    state: State<'_, NativeState>,
-) -> Result<bool, String> {
+async fn refresh_media_availability(app: AppHandle) -> Result<bool, String> {
     let settings = load_settings_file(&app)?;
-    let master = PathBuf::from(&settings.master_bin_path);
-    let mut availability = state.availability.lock().unwrap();
-    Ok(refresh_availability_map(&master, &mut availability))
-}
-
-fn refresh_availability_map(
-    master: &Path,
-    availability: &mut HashMap<String, (String, bool)>,
-) -> bool {
-    let mut changed = false;
-    for (_, (relative_path, available)) in availability.iter_mut() {
-        let next = fs_safe::resolve_existing(&master, relative_path)
-            .map(|path| path.is_file())
-            .unwrap_or(false);
-        if next != *available {
-            *available = next;
-            changed = true;
-        }
+    if settings.background_processing_paused {
+        return Ok(false);
     }
-    changed
+    let state = app.state::<NativeState>();
+    let (start, request) = state.availability.lock().unwrap().begin(Instant::now())?;
+    if matches!(start, RefreshStart::Busy | RefreshStart::Throttled) {
+        return Ok(false);
+    }
+    let request = request.ok_or("Availability refresh did not produce a work snapshot")?;
+    state.availability_cancelled.store(false, Ordering::Release);
+    let now = Utc::now().to_rfc3339();
+    *state.availability_status.lock().unwrap() = Some(BackgroundOperation {
+        id: "media-availability".into(),
+        kind: "media-availability".into(),
+        title: "Checking local media availability".into(),
+        state: "queued".into(),
+        stage: "Waiting for filesystem worker".into(),
+        current_item: None,
+        completed_items: 0,
+        total_items: Some(request.entries.len()),
+        bytes_completed: 0,
+        bytes_total: None,
+        counts: OperationCounts::default(),
+        cancellable: true,
+        pausable: false,
+        retryable: false,
+        error: None,
+        started_at: now.clone(),
+        updated_at: now,
+    });
+
+    let generation = request.generation;
+    let cancelled = Arc::clone(&state.availability_cancelled);
+    let progress_app = app.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        media_availability::scan_availability(
+            request,
+            || cancelled.load(Ordering::Acquire),
+            |completed, total| {
+                let state = progress_app.state::<NativeState>();
+                if let Some(operation) = state.availability_status.lock().unwrap().as_mut() {
+                    operation.state = "running".into();
+                    operation.stage = "Checking paths without reading media content".into();
+                    operation.completed_items = completed;
+                    operation.total_items = Some(total);
+                    operation.updated_at = Utc::now().to_rfc3339();
+                };
+            },
+            media_availability::inspect_root,
+            media_availability::check_path,
+        )
+    })
+    .await;
+
+    let state = app.state::<NativeState>();
+    let scan = match worker {
+        Ok(scan) => scan,
+        Err(error) => {
+            state.availability.lock().unwrap().abandon(generation);
+            *state.availability_status.lock().unwrap() = None;
+            return Err(format!("Availability worker failed: {error}"));
+        }
+    };
+    let outcome = state
+        .availability
+        .lock()
+        .unwrap()
+        .finish(scan, Instant::now());
+    if let Some(operation) = state.availability_status.lock().unwrap().as_mut() {
+        operation.state = match outcome {
+            RefreshFinish::Applied { .. } => "completed",
+            RefreshFinish::Cancelled => "cancelled",
+            RefreshFinish::Stale => "completed",
+        }
+        .into();
+        operation.stage = match outcome {
+            RefreshFinish::Applied {
+                condition: ScanCondition::Accessible,
+                ..
+            } => "Availability check complete",
+            RefreshFinish::Applied {
+                condition: ScanCondition::StorageUnavailable,
+                ..
+            } => "Master Bin storage is unavailable; prior evidence was retained",
+            RefreshFinish::Applied {
+                condition: ScanCondition::StorageInaccessible,
+                ..
+            } => "Master Bin storage is inaccessible; prior evidence was retained",
+            RefreshFinish::Cancelled => "Availability check cancelled safely",
+            RefreshFinish::Stale => "Discarded stale availability result",
+        }
+        .into();
+        operation.updated_at = Utc::now().to_rfc3339();
+    }
+    *state.availability_status.lock().unwrap() = None;
+    Ok(matches!(
+        outcome,
+        RefreshFinish::Applied { changed: true, .. }
+    ))
 }
 
 #[tauri::command]
@@ -3812,6 +3929,12 @@ fn list_background_operations(
     let mut operations = Vec::new();
     if let Some(inventory) = state.inventory_status.lock().unwrap().clone() {
         operations.push(inventory);
+    }
+    if let Some(availability) = state.availability_status.lock().unwrap().clone() {
+        operations.push(availability);
+    }
+    if let Some(project_discovery) = state.project_discovery_status.lock().unwrap().clone() {
+        operations.push(project_discovery);
     }
     operations.extend(
         state
@@ -7545,26 +7668,343 @@ fn validate_project_reassociation(
     let Some(configured) = settings.project_paths.get(project_id) else {
         return Ok(());
     };
-    match fs_safe::resolve_project_directory(
-        Path::new(&settings.working_projects_path),
-        Path::new(configured),
-        false,
-    ) {
-        Ok(existing) if existing == returned_directory => Ok(()),
-        Ok(_) => Err(format!(
-            "Project {project_id} is already associated with a different authorized folder"
-        )),
-        Err(error)
-            if error == "The authorized project folder is not available locally"
-                && manifest_id == Some(project_id) =>
-        {
-            Ok(())
-        }
-        Err(error) if error == "The authorized project folder is not available locally" => Err(
-            "The previous project folder is unavailable, but the returned folder does not carry the same portable project identity".into(),
-        ),
-        Err(error) => Err(error),
+    if manifest_id != Some(project_id) {
+        return Err("The previous project folder is unavailable, but the returned folder does not carry the same portable project identity".into());
     }
+    match project_discovery::observe_previous_path(Path::new(configured)) {
+        project_discovery::PreviousPathObservation::ConfirmedMissing => Ok(()),
+        project_discovery::PreviousPathObservation::Indeterminate => Err(format!(
+            "The previous folder for project {project_id} is inaccessible or its storage state is indeterminate"
+        )),
+        project_discovery::PreviousPathObservation::Present => {
+            match fs_safe::resolve_project_directory(
+                Path::new(&settings.working_projects_path),
+                Path::new(configured),
+                false,
+            ) {
+                Ok(existing) if existing == returned_directory => Ok(()),
+                Ok(_) => Err(format!(
+                    "Project {project_id} is already associated with a different authorized folder"
+                )),
+                Err(error) => Err(format!(
+                    "Project {project_id} has a live or inaccessible prior folder: {error}"
+                )),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ReturnedProjectDiscoveryResult {
+    folders_inspected: usize,
+    manifests_found: usize,
+    reassociated: usize,
+    conflicts: usize,
+    issues: Vec<String>,
+    cancelled: bool,
+}
+
+fn premiere_index_snapshot_is_current(
+    settings: &DeviceSettings,
+    project_id: &str,
+    index: &PremiereProjectIndex,
+) -> bool {
+    if index.parser_version != premiere_index::PARSER_VERSION
+        || index.source_relative_path.is_empty()
+        || index.source_fingerprint.is_empty()
+    {
+        return false;
+    }
+    let Ok(directory) = resolve_known_project_directory(settings, project_id) else {
+        return false;
+    };
+    let Ok(path) = fs_safe::resolve_existing(&directory, &index.source_relative_path) else {
+        return false;
+    };
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|value| value.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or_default();
+    modified == index.source_modified_millis
+}
+
+#[tauri::command]
+fn list_project_usage_evidence(app: AppHandle) -> Result<Vec<ProjectUsageEvidence>, String> {
+    let settings = load_settings_file(&app)?;
+    let catalogue = load_catalogue_file(&settings)?;
+    let indexes = catalogue
+        .projects
+        .iter()
+        .filter_map(|project| {
+            let path = premiere_index_path(&app, &project.id).ok()?;
+            read_json::<PremiereProjectIndex>(&path).ok().map(|index| {
+                let current_snapshot =
+                    premiere_index_snapshot_is_current(&settings, &project.id, &index);
+                (
+                    project.id.clone(),
+                    ProjectUsageIndex {
+                        index,
+                        current_snapshot,
+                    },
+                )
+            })
+        })
+        .collect();
+    Ok(project_usage::classify_project_usage(&catalogue, &indexes))
+}
+
+fn reconcile_returned_project_candidates(
+    settings: &mut DeviceSettings,
+    catalogue: &Catalogue,
+    candidates: &[project_discovery::ProjectCandidate],
+) -> ReturnedProjectDiscoveryResult {
+    let mut result = ReturnedProjectDiscoveryResult {
+        manifests_found: candidates.len(),
+        ..Default::default()
+    };
+    let mut by_project = BTreeMap::<String, Vec<&Path>>::new();
+    for candidate in candidates {
+        by_project
+            .entry(candidate.project_id.clone())
+            .or_default()
+            .push(&candidate.directory);
+    }
+    for (project_id, directories) in by_project {
+        if directories.len() != 1 {
+            result.conflicts += 1;
+            result.issues.push(format!(
+                "Project {project_id} appears in multiple live Working Projects folders"
+            ));
+            continue;
+        }
+        if !catalogue.projects.iter().any(|project| project.id == project_id) {
+            result.issues.push(format!(
+                "Returned manifest {project_id} has no known catalogue project"
+            ));
+            continue;
+        }
+        let directory = directories[0];
+        if let Some(configured) = settings.project_paths.get(&project_id) {
+            if project_discovery::observe_previous_path(Path::new(configured))
+                == project_discovery::PreviousPathObservation::Present
+            {
+                match fs_safe::resolve_project_directory(
+                    Path::new(&settings.working_projects_path),
+                    Path::new(configured),
+                    false,
+                ) {
+                    Ok(existing) if existing == directory => continue,
+                    Ok(_) => {
+                        result.conflicts += 1;
+                        result.issues.push(format!(
+                            "Project {project_id} is already associated with another live folder"
+                        ));
+                        continue;
+                    }
+                    Err(error) => {
+                        result.conflicts += 1;
+                        result.issues.push(format!("Project {project_id}: {error}"));
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Err(error) =
+            validate_project_reassociation(settings, &project_id, directory, Some(&project_id))
+        {
+            result.conflicts += 1;
+            result.issues.push(error);
+            continue;
+        }
+        settings
+            .project_paths
+            .insert(project_id, directory.to_string_lossy().into_owned());
+        result.reassociated += 1;
+    }
+    result
+}
+
+#[tauri::command]
+async fn discover_returned_projects(app: AppHandle) -> Result<ReturnedProjectDiscoveryResult, String> {
+    let state = app.state::<NativeState>();
+    {
+        let mut active = state.project_discovery_active.lock().unwrap();
+        if *active {
+            return Ok(ReturnedProjectDiscoveryResult::default());
+        }
+        *active = true;
+    }
+    state
+        .project_discovery_cancelled
+        .store(false, Ordering::Release);
+    let settings = match load_settings_file(&app) {
+        Ok(settings) => settings,
+        Err(error) => {
+            *state.project_discovery_active.lock().unwrap() = false;
+            return Err(error);
+        }
+    };
+    let root = PathBuf::from(&settings.working_projects_path);
+    let now = Utc::now().to_rfc3339();
+    *state.project_discovery_status.lock().unwrap() = Some(BackgroundOperation {
+        id: "returned-project-discovery".into(),
+        kind: "project-discovery".into(),
+        title: "Discovering returned projects".into(),
+        state: "queued".into(),
+        stage: "Waiting for folder scan".into(),
+        current_item: None,
+        completed_items: 0,
+        total_items: None,
+        bytes_completed: 0,
+        bytes_total: None,
+        counts: OperationCounts::default(),
+        cancellable: true,
+        pausable: false,
+        retryable: false,
+        error: None,
+        started_at: now.clone(),
+        updated_at: now,
+    });
+    let cancelled = Arc::clone(&state.project_discovery_cancelled);
+    let progress_app = app.clone();
+    let worker = tauri::async_runtime::spawn_blocking(move || {
+        project_discovery::scan_working_projects(
+            &root,
+            || cancelled.load(Ordering::Acquire),
+            |folders| {
+                let state = progress_app.state::<NativeState>();
+                if let Some(operation) = state.project_discovery_status.lock().unwrap().as_mut() {
+                    operation.state = "running".into();
+                    operation.stage = "Checking top-level project manifests".into();
+                    operation.completed_items = folders;
+                    operation.updated_at = Utc::now().to_rfc3339();
+                };
+            },
+        )
+    })
+    .await;
+
+    let state = app.state::<NativeState>();
+    let scan = match worker {
+        Ok(Ok(scan)) => scan,
+        Ok(Err(error)) => {
+            *state.project_discovery_active.lock().unwrap() = false;
+            *state.project_discovery_status.lock().unwrap() = None;
+            return Err(error);
+        }
+        Err(error) => {
+            *state.project_discovery_active.lock().unwrap() = false;
+            *state.project_discovery_status.lock().unwrap() = None;
+            return Err(format!("Returned-project discovery worker failed: {error}"));
+        }
+    };
+    let result = (|| -> Result<ReturnedProjectDiscoveryResult, String> {
+        let mut result = if scan.cancelled {
+            ReturnedProjectDiscoveryResult {
+                folders_inspected: scan.folders_inspected,
+                manifests_found: scan.candidates.len(),
+                issues: scan.issues,
+                cancelled: true,
+                ..Default::default()
+            }
+        } else {
+            if state.project_discovery_cancelled.load(Ordering::Acquire) {
+                return Ok(ReturnedProjectDiscoveryResult {
+                    folders_inspected: scan.folders_inspected,
+                    manifests_found: scan.candidates.len(),
+                    issues: scan.issues,
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            let _manifest_guard = state.project_manifest_write.lock().unwrap();
+            let mut settings = load_settings_file(&app)?;
+            let catalogue = load_catalogue_file(&settings)?;
+            let current_root = Path::new(&settings.working_projects_path)
+                .canonicalize()
+                .map_err(|error| format!("Cannot revalidate Working Projects root: {error}"))?;
+            if current_root != scan.authorized_root {
+                return Ok(ReturnedProjectDiscoveryResult {
+                    folders_inspected: scan.folders_inspected,
+                    manifests_found: scan.candidates.len(),
+                    conflicts: scan.candidates.len(),
+                    issues: vec![
+                        "Working Projects root changed during discovery; stale results were discarded"
+                            .into(),
+                    ],
+                    ..Default::default()
+                });
+            }
+            let mut validation_issues = Vec::new();
+            let candidates = scan
+                .candidates
+                .iter()
+                .filter_map(|candidate| {
+                    match project_discovery::revalidate_candidate(&current_root, candidate) {
+                        Ok(candidate) => Some(candidate),
+                        Err(error) => {
+                            validation_issues.push(error);
+                            None
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            if state.project_discovery_cancelled.load(Ordering::Acquire) {
+                return Ok(ReturnedProjectDiscoveryResult {
+                    folders_inspected: scan.folders_inspected,
+                    manifests_found: scan.candidates.len(),
+                    issues: scan.issues,
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            let mut result =
+                reconcile_returned_project_candidates(&mut settings, &catalogue, &candidates);
+            result.folders_inspected = scan.folders_inspected;
+            result.manifests_found = scan.candidates.len();
+            result.issues.extend(scan.issues);
+            result.conflicts += validation_issues.len();
+            result.issues.extend(validation_issues);
+            if result.reassociated > 0 {
+                let final_validation_issues = candidates
+                    .iter()
+                    .filter_map(|candidate| {
+                        project_discovery::revalidate_candidate(&current_root, candidate).err()
+                    })
+                    .collect::<Vec<_>>();
+                if !final_validation_issues.is_empty() {
+                    result.conflicts += final_validation_issues.len();
+                    result.issues.extend(final_validation_issues);
+                    result.reassociated = 0;
+                    return Ok(result);
+                }
+                if state.project_discovery_cancelled.load(Ordering::Acquire) {
+                    return Ok(ReturnedProjectDiscoveryResult {
+                        folders_inspected: result.folders_inspected,
+                        manifests_found: result.manifests_found,
+                        issues: vec!["Returned-project discovery was cancelled before settings were changed".into()],
+                        cancelled: true,
+                        ..Default::default()
+                    });
+                }
+                write_json_if_changed(&settings_path(&app)?, &settings)?;
+                let _ = app.emit("catalogue-changed", ());
+            }
+            result
+        };
+        result.issues.sort();
+        result.issues.dedup();
+        Ok(result)
+    })();
+    *state.project_discovery_active.lock().unwrap() = false;
+    *state.project_discovery_status.lock().unwrap() = None;
+    result
 }
 
 fn project_from_manifest(
@@ -11093,7 +11533,25 @@ fn cancel_background_operation(
     state: State<'_, NativeState>,
     operation_id: String,
 ) -> Result<(), String> {
-    if operation_id.starts_with("integrity-verification:") {
+    if operation_id == "media-availability" {
+        state.availability_cancelled.store(true, Ordering::Release);
+        if let Some(operation) = state.availability_status.lock().unwrap().as_mut() {
+            operation.state = "cancelling".into();
+            operation.stage = "Stopping after the current path check".into();
+            operation.cancellable = false;
+        }
+        Ok(())
+    } else if operation_id == "returned-project-discovery" {
+        state
+            .project_discovery_cancelled
+            .store(true, Ordering::Release);
+        if let Some(operation) = state.project_discovery_status.lock().unwrap().as_mut() {
+            operation.state = "cancelling".into();
+            operation.stage = "Stopping after the current project folder".into();
+            operation.cancellable = false;
+        }
+        Ok(())
+    } else if operation_id.starts_with("integrity-verification:") {
         state
             .integrity_cancelled
             .lock()
@@ -12714,6 +13172,10 @@ pub fn run() {
                     "quit" => {
                         let state = app.state::<NativeState>();
                         state.volume_governor.shutdown();
+                        state.availability_cancelled.store(true, Ordering::Release);
+                        state
+                            .project_discovery_cancelled
+                            .store(true, Ordering::Release);
                         cancel_all_playback_proxy_processes(&state);
                         app.exit(0);
                     }
@@ -12765,6 +13227,10 @@ pub fn run() {
                         } else {
                             let state = app.state::<NativeState>();
                             state.volume_governor.shutdown();
+                            state.availability_cancelled.store(true, Ordering::Release);
+                            state
+                                .project_discovery_cancelled
+                                .store(true, Ordering::Release);
                             cancel_all_playback_proxy_processes(&state);
                             let inventory_operation = {
                                 state
@@ -12826,6 +13292,8 @@ pub fn run() {
             load_catalogue,
             catalogue_signature,
             refresh_media_availability,
+            discover_returned_projects,
+            list_project_usage_evidence,
             inventory_sources,
             inventory_sd_card,
             cancel_inventory,
@@ -15626,6 +16094,7 @@ mod tests {
         assert!(settings.increase_processing_while_idle);
         assert_eq!(settings.resource_idle_delay_minutes, 10);
         assert!(!settings.background_processing_paused);
+        assert!(settings.temporary_storage_media_ids.is_empty());
         assert_eq!(settings.update_channel, "development");
     }
 
@@ -15639,6 +16108,7 @@ mod tests {
             "increaseProcessingWhileIdle",
             "resourceIdleDelayMinutes",
             "backgroundProcessingPaused",
+            "temporaryStorageMediaIds",
             "updateChannel",
         ] {
             object.remove(key);
@@ -15649,6 +16119,7 @@ mod tests {
         assert!(settings.increase_processing_while_idle);
         assert_eq!(settings.resource_idle_delay_minutes, 10);
         assert!(!settings.background_processing_paused);
+        assert!(settings.temporary_storage_media_ids.is_empty());
         assert_eq!(settings.update_channel, "development");
     }
 
@@ -15686,8 +16157,8 @@ mod tests {
     }
 
     #[test]
-    fn updater_is_a_higher_development_release_and_fails_closed_without_a_public_key() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
+    fn updater_is_a_development_release_and_fails_closed_without_a_public_key() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.4.0");
         let configuration =
             updater_configuration_for_key(option_env!("PIMP_UPDATER_PUBLIC_KEY"), "development");
         assert_eq!(configuration.channel, "Development");
@@ -16862,64 +17333,328 @@ mod tests {
     }
 
     #[test]
+    fn automatic_returned_project_discovery_is_idempotent_on_a_second_device() {
+        let root = temporary("automatic-returned-project");
+        let second_root = root.join("Laptop Working Projects");
+        let returned = second_root.join("Renamed completed project");
+        fs::create_dir_all(&returned).unwrap();
+        let returned = returned.canonicalize().unwrap();
+        let mut settings = DeviceSettings::default();
+        settings.working_projects_path = second_root.to_string_lossy().into_owned();
+        settings.project_paths.insert(
+            "project-a".into(),
+            root.join("Old desktop root/Old name")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let project = ProjectRecord {
+            id: "project-a".into(),
+            name: "Newer catalogue title".into(),
+            working_directory: ".".into(),
+            media_ids: vec!["media-a".into()],
+            notes: "newer manual notes".into(),
+            tags: vec!["reviewed".into()],
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let catalogue = Catalogue {
+            projects: vec![project.clone()],
+            ..Default::default()
+        };
+        let candidate = project_discovery::ProjectCandidate {
+            project_id: "project-a".into(),
+            directory: returned.clone(),
+            manifest_fingerprint: "test-manifest".into(),
+        };
+
+        let first = reconcile_returned_project_candidates(
+            &mut settings,
+            &catalogue,
+            std::slice::from_ref(&candidate),
+        );
+        assert_eq!(first.reassociated, 1);
+        assert_eq!(settings.project_paths["project-a"], returned.to_string_lossy());
+        assert_eq!(catalogue.projects[0].name, "Newer catalogue title");
+        assert_eq!(catalogue.projects[0].notes, "newer manual notes");
+
+        let repeated = reconcile_returned_project_candidates(
+            &mut settings,
+            &catalogue,
+            std::slice::from_ref(&candidate),
+        );
+        assert_eq!(repeated.reassociated, 0);
+        assert_eq!(repeated.conflicts, 0);
+
+        let duplicate = project_discovery::ProjectCandidate {
+            project_id: "project-a".into(),
+            directory: second_root.join("Duplicate identity"),
+            manifest_fingerprint: "duplicate-manifest".into(),
+        };
+        let conflict = reconcile_returned_project_candidates(
+            &mut settings,
+            &catalogue,
+            &[candidate, duplicate],
+        );
+        assert_eq!(conflict.reassociated, 0);
+        assert_eq!(conflict.conflicts, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_usage_is_classified_independently_per_project() {
+        let fixture_root = temporary("project-usage-classification");
+        let fixture = fixture_root.join("clip.mp4");
+        fs::create_dir_all(&fixture_root).unwrap();
+        fs::write(&fixture, b"synthetic project usage fixture").unwrap();
+        let mut media = new_media(
+            &fixture,
+            "20261130/clip.mp4".into(),
+            None,
+            "hash".into(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        media.id = "media-a".into();
+        media.project_ids = vec!["project-a".into(), "project-c".into()];
+        let projects = ["project-a", "project-b", "project-c"]
+            .into_iter()
+            .map(|id| ProjectRecord {
+                id: id.into(),
+                name: id.into(),
+                working_directory: ".".into(),
+                media_ids: vec![],
+                notes: String::new(),
+                tags: vec![],
+                created_at: String::new(),
+            })
+            .collect();
+        let catalogue = Catalogue {
+            media: vec![media],
+            projects,
+            ..Default::default()
+        };
+        let reference = |evidence: &str| premiere_index::PremiereMediaReference {
+            path: "clip.mp4".into(),
+            evidence: evidence.into(),
+            media_id: Some("media-a".into()),
+            ..Default::default()
+        };
+        let indexes = HashMap::from([
+            (
+                "project-a".into(),
+                ProjectUsageIndex {
+                    current_snapshot: true,
+                    index: PremiereProjectIndex {
+                        status: "supported".into(),
+                        current_evidence_complete: true,
+                        media_references: vec![reference("used-in-saved-timeline")],
+                        ..Default::default()
+                    },
+                },
+            ),
+            (
+                "project-b".into(),
+                ProjectUsageIndex {
+                    current_snapshot: true,
+                    index: PremiereProjectIndex {
+                        status: "supported".into(),
+                        current_evidence_complete: true,
+                        media_references: vec![reference("imported-into-saved-project")],
+                        ..Default::default()
+                    },
+                },
+            ),
+            (
+                "project-c".into(),
+                ProjectUsageIndex {
+                    current_snapshot: true,
+                    index: PremiereProjectIndex {
+                        status: "unsupported".into(),
+                        media_references: vec![reference("historical-reference-supported")],
+                        ..Default::default()
+                    },
+                },
+            ),
+        ]);
+        let usage = project_usage::classify_project_usage(&catalogue, &indexes);
+        assert!(usage.iter().any(|entry| {
+            entry.project_id == "project-a" && entry.category.as_deref() == Some("timeline")
+        }));
+        assert!(usage.iter().any(|entry| {
+            entry.project_id == "project-b" && entry.category.as_deref() == Some("imported")
+        }));
+        assert!(usage.iter().any(|entry| {
+            entry.project_id == "project-c" && entry.category.as_deref() == Some("unverified")
+        }));
+        fs::remove_dir_all(fixture_root).unwrap();
+    }
+
+    #[test]
     fn temporary_master_absence_and_return_preserves_media_identity() {
         let root = temporary("temporary-master-absence");
         let master = root.join("master");
+        let catalogue_root = master.join(".pimp");
         let away = root.join("temporarily-away");
         fs::create_dir_all(master.join("20261125")).unwrap();
-        fs::create_dir_all(master.join("20261124")).unwrap();
-        fs::write(master.join("20261125/clip.mp4"), b"synthetic media").unwrap();
-        fs::write(master.join("20261125/clip.wav"), b"synthetic audio").unwrap();
-        fs::write(master.join("20261124/older.mp4"), b"older media").unwrap();
-        let portable_metadata = HashMap::from([
-            (
-                "stable-video-id",
-                (
-                    vec!["interview"],
-                    "keep description",
-                    true,
-                    vec!["project-a"],
-                ),
-            ),
-            (
-                "stable-audio-id",
-                (vec!["sound"], "paired audio", false, vec!["project-a"]),
-            ),
-        ]);
-        let mut availability = HashMap::from([
-            ("stable-video-id".into(), ("20261125/clip.mp4".into(), true)),
-            ("stable-audio-id".into(), ("20261125/clip.wav".into(), true)),
-            (
-                "stable-older-id".into(),
-                ("20261124/older.mp4".into(), true),
-            ),
-        ]);
+        let video_path = master.join("20261125/clip.mp4");
+        let audio_path = master.join("20261125/clip.wav");
+        fs::write(&video_path, b"synthetic media").unwrap();
+        fs::write(&audio_path, b"synthetic audio").unwrap();
+        let mut video = new_media(
+            &video_path,
+            "20261125/clip.mp4".into(),
+            None,
+            sha256(&video_path).unwrap(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        video.id = "stable-video-id".into();
+        video.tags = vec!["interview".into()];
+        video.notes = "keep description".into();
+        video.favourite = true;
+        video.project_ids = vec!["project-a".into()];
+        let mut audio = new_media(
+            &audio_path,
+            "20261125/clip.wav".into(),
+            None,
+            sha256(&audio_path).unwrap(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        audio.id = "stable-audio-id".into();
+        audio.tags = vec!["sound".into()];
+        audio.notes = "paired audio".into();
+        audio.project_ids = vec!["project-a".into()];
+        video.attached_audio_id = Some(audio.id.clone());
+        let project = ProjectRecord {
+            id: "project-a".into(),
+            name: "Preserved project".into(),
+            working_directory: ".".into(),
+            media_ids: vec![video.id.clone(), audio.id.clone()],
+            notes: "newer project notes".into(),
+            tags: vec!["retained".into()],
+            created_at: "2026-11-25T00:00:00Z".into(),
+        };
+        let thumbnail_ref = "preserved.jpg";
+        catalogue::append(
+            &catalogue_root,
+            "desktop",
+            vec![
+                CatalogueEvent::ProjectUpserted { project },
+                CatalogueEvent::MediaRegistered {
+                    media: video.clone(),
+                },
+                CatalogueEvent::MediaRegistered {
+                    media: audio.clone(),
+                },
+                CatalogueEvent::MediaEnriched {
+                    media_id: video.id.clone(),
+                    technical: video.technical.clone(),
+                    thumbnail_ref: Some(thumbnail_ref.into()),
+                },
+            ],
+        )
+        .unwrap();
+        let thumbnail = catalogue_root.join("thumbnails/v1").join(thumbnail_ref);
+        let hover_manifest = catalogue_root.join("hover-previews/v1/preserved/manifest.json");
+        fs::create_dir_all(thumbnail.parent().unwrap()).unwrap();
+        fs::create_dir_all(hover_manifest.parent().unwrap()).unwrap();
+        fs::write(&thumbnail, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        fs::write(&hover_manifest, br#"{"schemaVersion":3}"#).unwrap();
+
+        let first_projection = catalogue::load(&catalogue_root).unwrap();
+        assert_eq!(first_projection.media.len(), 2);
+        let projected_video = first_projection
+            .media
+            .iter()
+            .find(|item| item.id == "stable-video-id")
+            .unwrap();
+        assert_eq!(projected_video.attached_audio_id.as_deref(), Some("stable-audio-id"));
+        assert_eq!(projected_video.thumbnail_path.as_deref(), Some(thumbnail_ref));
+        let mut availability = AvailabilityState::default();
+        availability.reconcile_catalogue(
+            AvailabilityScope::new(master.clone(), catalogue_root.clone()),
+            first_projection
+                .media
+                .iter()
+                .map(|item| (item.id.clone(), item.relative_path.clone())),
+        );
+        let initial_started = Instant::now();
+        let (_, initial_request) = availability.begin(initial_started).unwrap();
+        let initial_scan = media_availability::scan_availability(
+            initial_request.unwrap(),
+            || false,
+            |_, _| {},
+            media_availability::inspect_root,
+            media_availability::check_path,
+        );
+        assert_eq!(
+            availability.finish(initial_scan, initial_started),
+            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+        );
 
         fs::rename(master.join("20261125"), &away).unwrap();
-        assert!(refresh_availability_map(&master, &mut availability));
-        assert_eq!(
-            availability.get("stable-video-id"),
-            Some(&("20261125/clip.mp4".into(), false))
+        let first_started = initial_started + StdDuration::from_secs(11);
+        let (_, first_request) = availability.begin(first_started).unwrap();
+        let first_scan = media_availability::scan_availability(
+            first_request.unwrap(),
+            || false,
+            |_, _| {},
+            media_availability::inspect_root,
+            media_availability::check_path,
         );
         assert_eq!(
-            availability.get("stable-audio-id"),
-            Some(&("20261125/clip.wav".into(), false))
+            availability.finish(first_scan, first_started),
+            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
         );
-        assert_eq!(
-            availability.get("stable-older-id"),
-            Some(&("20261124/older.mp4".into(), true))
-        );
-        assert!(!refresh_availability_map(&master, &mut availability));
+        assert_eq!(availability.entry("stable-video-id").unwrap().observation, media_availability::AvailabilityObservation::ConfirmedMissing);
+        assert_eq!(availability.entry("stable-audio-id").unwrap().observation, media_availability::AvailabilityObservation::ConfirmedMissing);
+
+        let restarted_projection = catalogue::load(&catalogue_root).unwrap();
+        assert_eq!(restarted_projection.media.len(), 2);
+        let restarted_video = restarted_projection
+            .media
+            .iter()
+            .find(|item| item.id == "stable-video-id")
+            .unwrap();
+        assert_eq!(restarted_video.tags, vec!["interview"]);
+        assert_eq!(restarted_video.notes, "keep description");
+        assert!(restarted_video.favourite);
+        assert_eq!(restarted_video.project_ids, vec!["project-a"]);
+        assert_eq!(restarted_video.thumbnail_path.as_deref(), Some(thumbnail_ref));
+        assert!(thumbnail.is_file());
+        assert!(hover_manifest.is_file());
 
         fs::rename(&away, master.join("20261125")).unwrap();
-        assert!(refresh_availability_map(&master, &mut availability));
-        assert_eq!(
-            availability.get("stable-video-id"),
-            Some(&("20261125/clip.mp4".into(), true))
+        let return_started = first_started + StdDuration::from_secs(31);
+        let (_, return_request) = availability.begin(return_started).unwrap();
+        let return_scan = media_availability::scan_availability(
+            return_request.unwrap(),
+            || false,
+            |_, _| {},
+            media_availability::inspect_root,
+            media_availability::check_path,
         );
-        assert_eq!(availability.len(), 3);
-        assert_eq!(portable_metadata["stable-video-id"].1, "keep description");
-        assert_eq!(portable_metadata["stable-video-id"].3, vec!["project-a"]);
+        assert_eq!(
+            availability.finish(return_scan, return_started),
+            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+        );
+        assert_eq!(availability.entry("stable-video-id").unwrap().observation, media_availability::AvailabilityObservation::Available);
+        let final_projection = catalogue::load(&catalogue_root).unwrap();
+        assert_eq!(final_projection.media.len(), 2);
+        assert_eq!(
+            final_projection
+                .media
+                .iter()
+                .filter(|item| item.id == "stable-video-id")
+                .count(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,13 +1,13 @@
 # Windows releases and signed updates
 
-Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.3.0` is the current Development release. It deliberately supersedes multiple internal `0.2.0` builds so update ordering identifies the newer executable.
+Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Source `0.4.0` is the next Development candidate; public `v0.3.0` remains the current immutable Development release until 0.4 is reviewed and explicitly promoted.
 
 ## Version and classification policy
 
 Repository metadata uses three-component SemVer. The UI hides a zero patch (`1.22.0` is shown as `1.22`), and components are compared as integers, so `1.22` is newer than `1.3`.
 
 - Stable milestones use a whole major number such as `1.0.0` or `2.0.0` and require an explicit protected Stable approval.
-- Intermediate releases such as `1.1.0`, `1.2.0`, and the current transitional `0.3.0` are Development releases.
+- Intermediate releases such as `0.4.0`, `1.1.0`, and `1.2.0` are Development releases.
 - Numeric shape never promotes a build by itself. A release carries an explicit `Development` or `Stable` classification.
 - Legacy prerelease versions such as `0.1.1-5` remain parseable for upgrade comparison.
 
@@ -35,6 +35,8 @@ When enabled, PIMP checks shortly after startup and every six hours, with a manu
 The protected **Publish signed automatic update** workflow runs for an approved published release or an explicit existing tag. Release publication and signed-channel publication each use a repository-wide non-cancelling concurrency group, so duplicate events and different versions cannot race. It verifies source reachability, version/classification agreement, public installer checksums and build identity before signing. Versioned updater assets are immutable: a retry either verifies and reuses the complete existing signed set or stops on a partial/ambiguous set. The workflow downloads the published payload again, compares SHA-256, independently verifies the signature, and promotes the channel manifest last. It compares integer SemVer components against the current channel and refuses rollback or same-version different bytes. Stable manifests contain both Stable and Development target entries before the same verified payload advances both channels.
 
 The public-release workflow also serializes promotion. A retry may resume only an existing draft for the same tag and source commit, and every pre-existing asset must match the newly reviewed bytes after read-back. A published release, a tag naming another commit, or differing draft bytes fails closed; automation never uses `--clobber` for versioned release assets.
+
+Every CI, installer and publication workflow now uses the same fail-fast verification runner. Media tests begin only after FFmpeg, FFprobe and the H.264/H.265 fixture codecs are validated; dependency installation has three bounded attempts. A failed test, audit, release-policy check, native check or build prevents every dependent packaging/publication step. This corrects the `v0.3.0` publication run, where a Chocolatey HTTP 504 led to two FFmpeg test failures but a later successful PowerShell command masked the nonzero exit. Existing `v0.3.0` assets remain immutable.
 
 The native operation gate refuses installation while ingest, backup, verification, discovery, enrichment or derivative filesystem work is active. PIMP does not claim success until the updater hands off to the installer; the reopened version remains the confirmation boundary.
 

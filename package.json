@@ -1,6 +1,6 @@
 {
   "name": "kairix-pimp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -15,6 +15,7 @@
     "lint": "eslint .",
     "format": "prettier --check .",
     "format:write": "prettier --write .",
+    "verify:release": "node tools/verify-release.mjs --all",
     "release:validate": "node tools/release-policy.mjs validate",
     "tauri": "tauri"
   },
