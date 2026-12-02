@@ -17,10 +17,10 @@ Kairix PIMP Light 0.4 is the next Windows Development candidate. Public `v0.3.0`
 - Project backup jobs with staged no-overwrite copying, SHA-256 manifests, re-verification and restore testing to an independent empty folder.
 - Manual public update discovery through permanent GitHub Releases, including version comparison, release notes, build identity and checksum guidance when signed updating is unavailable.
 - Fail-fast release verification that stops packaging/publication after any mandatory command failure and validates FFmpeg, FFprobe, H.264 and H.265 fixture support before media tests.
-- Cancellable single-flight media availability checks outside shared locks, with stale-result rejection, unavailable-storage backoff and Background Operations progress.
+- Cancellable root/catalogue-scoped media availability checks outside shared locks, with settings/catalogue invalidation, confirmed-missing versus inaccessible-storage handling, pause/cancellation support and Background Operations progress.
 - Device-local intentional temporary-storage markers for recordings and folders without removing catalogue records, metadata, verification history or shared derivatives.
 - Bounded automatic discovery of compatible returned-project manifests, including changed Working Projects roots/folder names, with conflict-safe stable-ID reassociation.
-- Per-project Library usage filters for no known current association, unverified association, verified saved-bin import and verified saved-timeline use.
+- Per-project Library usage filters with order-independent timeline/import/unverified precedence across paired physical files, while stale, incomplete and historical saved-project evidence remains non-current.
 
 ## Safety and recovery changes
 
@@ -38,6 +38,7 @@ These cleanup corrections do not enable production deletion. The ordinary applic
 - Real two-device Syncthing, production-camera/card, large-library installed performance and complete production-codec acceptance remain open.
 - Installers are not Authenticode signed and may trigger Windows SmartScreen.
 - Signed automatic updating is unavailable unless the protected updater public key and signing secrets are genuinely provisioned and an installed A-to-B update is accepted. Manual release discovery remains available.
+- Saved Premiere indexes refresh when Project inventory is explicitly opened. Continuous automatic `.prproj` reindexing remains incomplete; stale cached indexes are excluded from current-usage claims using source-path and modification evidence.
 - The previously reported small black-window freeze has not been reproduced; the availability lock boundary and diagnostics improved, but no root-cause fix is claimed.
 
 Install only from the [official GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Compare the installer against `SHA256SUMS.txt` and confirm `BUILD-INFO.txt` names the expected source commit before running it.

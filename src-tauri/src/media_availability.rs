@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -9,23 +10,64 @@ const UNAVAILABLE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_AVAILABILITY_RECORDS: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailabilityScope {
+    pub master_root: PathBuf,
+    pub catalogue_root: PathBuf,
+}
+
+impl AvailabilityScope {
+    pub fn new(master_root: PathBuf, catalogue_root: PathBuf) -> Self {
+        Self {
+            master_root,
+            catalogue_root,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvailabilityObservation {
+    Available,
+    ConfirmedMissing,
+    Inaccessible,
+    #[default]
+    Checking,
+}
+
+impl AvailabilityObservation {
+    fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AvailabilityEntry {
     pub relative_path: String,
-    pub available: bool,
+    pub observation: AvailabilityObservation,
 }
 
 #[derive(Clone, Debug)]
 pub struct AvailabilityRequest {
     pub generation: u64,
+    pub scope: AvailabilityScope,
     pub entries: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanCondition {
+    Accessible,
+    StorageUnavailable,
+    StorageInaccessible,
 }
 
 #[derive(Clone, Debug)]
 pub struct AvailabilityScan {
     pub generation: u64,
-    pub observations: Vec<(String, bool)>,
-    pub unavailable: usize,
+    pub scope: AvailabilityScope,
+    pub observations: Vec<(String, AvailabilityObservation)>,
+    pub missing: usize,
+    pub inaccessible: usize,
     pub cancelled: bool,
+    pub condition: ScanCondition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +79,10 @@ pub enum RefreshStart {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshFinish {
-    Applied { changed: bool },
+    Applied {
+        changed: bool,
+        condition: ScanCondition,
+    },
     Cancelled,
     Stale,
 }
@@ -45,35 +90,46 @@ pub enum RefreshFinish {
 #[derive(Default)]
 pub struct AvailabilityState {
     generation: u64,
+    scope: Option<AvailabilityScope>,
     entries: HashMap<String, AvailabilityEntry>,
     active_generation: Option<u64>,
     last_completed: Option<Instant>,
-    last_unavailable: usize,
+    last_problem_count: usize,
 }
 
 impl AvailabilityState {
-    pub fn reconcile_catalogue<I>(&mut self, entries: I) -> HashMap<String, bool>
+    pub fn reconcile_catalogue<I>(
+        &mut self,
+        scope: AvailabilityScope,
+        entries: I,
+    ) -> HashMap<String, bool>
     where
         I: IntoIterator<Item = (String, String)>,
     {
+        let scope_changed = self.scope.as_ref() != Some(&scope);
         let next = entries
             .into_iter()
             .map(|(id, relative_path)| {
-                let available = self
-                    .entries
-                    .get(&id)
-                    .filter(|entry| entry.relative_path == relative_path)
-                    .is_some_and(|entry| entry.available);
+                let observation = if scope_changed {
+                    AvailabilityObservation::Checking
+                } else {
+                    self.entries
+                        .get(&id)
+                        .filter(|entry| entry.relative_path == relative_path)
+                        .map(|entry| entry.observation)
+                        .unwrap_or(AvailabilityObservation::Checking)
+                };
                 (
                     id,
                     AvailabilityEntry {
                         relative_path,
-                        available,
+                        observation,
                     },
                 )
             })
             .collect::<HashMap<_, _>>();
-        let identities_changed = next.len() != self.entries.len()
+        let identities_changed = scope_changed
+            || next.len() != self.entries.len()
             || next.iter().any(|(id, entry)| {
                 self.entries
                     .get(id)
@@ -82,16 +138,44 @@ impl AvailabilityState {
         if identities_changed {
             self.generation = self.generation.wrapping_add(1);
         }
+        if scope_changed {
+            self.last_completed = None;
+            self.last_problem_count = 0;
+        }
+        self.scope = Some(scope);
         self.entries = next;
+        self.available_map()
+    }
+
+    pub fn invalidate_scope(&mut self, scope: AvailabilityScope) -> bool {
+        if self.scope.as_ref() == Some(&scope) {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.scope = Some(scope);
+        self.entries
+            .values_mut()
+            .for_each(|entry| entry.observation = AvailabilityObservation::Checking);
+        self.last_completed = None;
+        self.last_problem_count = 0;
+        true
+    }
+
+    fn available_map(&self) -> HashMap<String, bool> {
         self.entries
             .iter()
-            .map(|(id, entry)| (id.clone(), entry.available))
+            .map(|(id, entry)| (id.clone(), entry.observation.is_available()))
             .collect()
     }
 
     #[cfg(test)]
-    pub fn replace(&mut self, entries: HashMap<String, AvailabilityEntry>) {
+    pub fn replace(
+        &mut self,
+        scope: AvailabilityScope,
+        entries: HashMap<String, AvailabilityEntry>,
+    ) {
         self.generation = self.generation.wrapping_add(1);
+        self.scope = Some(scope);
         self.entries = entries;
     }
 
@@ -102,7 +186,7 @@ impl AvailabilityState {
         if self.active_generation.is_some() {
             return Ok((RefreshStart::Busy, None));
         }
-        let interval = if self.last_unavailable > 0 {
+        let interval = if self.last_problem_count > 0 {
             UNAVAILABLE_REFRESH_INTERVAL
         } else {
             AVAILABLE_REFRESH_INTERVAL
@@ -118,16 +202,23 @@ impl AvailabilityState {
                 "Availability refresh is limited to {MAX_AVAILABILITY_RECORDS} records"
             ));
         }
+        let scope = self
+            .scope
+            .clone()
+            .ok_or("Availability has no authorized storage scope")?;
         self.active_generation = Some(self.generation);
-        let request = AvailabilityRequest {
-            generation: self.generation,
-            entries: self
-                .entries
-                .iter()
-                .map(|(id, entry)| (id.clone(), entry.relative_path.clone()))
-                .collect(),
-        };
-        Ok((RefreshStart::Started, Some(request)))
+        Ok((
+            RefreshStart::Started,
+            Some(AvailabilityRequest {
+                generation: self.generation,
+                scope,
+                entries: self
+                    .entries
+                    .iter()
+                    .map(|(id, entry)| (id.clone(), entry.relative_path.clone()))
+                    .collect(),
+            }),
+        ))
     }
 
     pub fn finish(&mut self, scan: AvailabilityScan, now: Instant) -> RefreshFinish {
@@ -138,22 +229,27 @@ impl AvailabilityState {
         if scan.cancelled {
             return RefreshFinish::Cancelled;
         }
-        if self.generation != scan.generation {
+        if self.generation != scan.generation || self.scope.as_ref() != Some(&scan.scope) {
             return RefreshFinish::Stale;
         }
         let mut changed = false;
-        for (id, available) in scan.observations {
+        for (id, observation) in scan.observations {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
-            if entry.available != available {
-                entry.available = available;
+            if entry.observation != observation {
+                entry.observation = observation;
                 changed = true;
             }
         }
         self.last_completed = Some(now);
-        self.last_unavailable = scan.unavailable;
-        RefreshFinish::Applied { changed }
+        self.last_problem_count = scan.missing
+            + scan.inaccessible
+            + usize::from(scan.condition != ScanCondition::Accessible);
+        RefreshFinish::Applied {
+            changed,
+            condition: scan.condition,
+        }
     }
 
     pub fn abandon(&mut self, generation: u64) {
@@ -169,43 +265,102 @@ impl AvailabilityState {
 }
 
 pub fn scan_availability(
-    master: &Path,
     request: AvailabilityRequest,
     cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(usize, usize),
-    check: impl Fn(&Path, &str) -> bool,
+    inspect_root: impl Fn(&Path) -> ScanCondition,
+    check: impl Fn(&Path, &str) -> AvailabilityObservation,
 ) -> AvailabilityScan {
     let total = request.entries.len();
+    let condition = inspect_root(&request.scope.master_root);
+    if condition != ScanCondition::Accessible {
+        return AvailabilityScan {
+            generation: request.generation,
+            scope: request.scope,
+            observations: vec![],
+            missing: 0,
+            inaccessible: 0,
+            cancelled: false,
+            condition,
+        };
+    }
+    let scan_root = match request.scope.master_root.canonicalize() {
+        Ok(root) => root,
+        Err(_) => {
+            return AvailabilityScan {
+                generation: request.generation,
+                scope: request.scope,
+                observations: vec![],
+                missing: 0,
+                inaccessible: 0,
+                cancelled: false,
+                condition: ScanCondition::StorageInaccessible,
+            };
+        }
+    };
     let mut observations = Vec::with_capacity(total);
-    let mut unavailable = 0;
+    let mut missing = 0;
+    let mut inaccessible = 0;
     for (index, (id, relative_path)) in request.entries.into_iter().enumerate() {
         if cancelled() {
             return AvailabilityScan {
                 generation: request.generation,
+                scope: request.scope,
                 observations,
-                unavailable,
+                missing,
+                inaccessible,
                 cancelled: true,
+                condition,
             };
         }
-        let available = check(master, &relative_path);
-        unavailable += usize::from(!available);
-        observations.push((id, available));
+        let observation = check(&scan_root, &relative_path);
+        missing += usize::from(observation == AvailabilityObservation::ConfirmedMissing);
+        inaccessible += usize::from(observation == AvailabilityObservation::Inaccessible);
+        observations.push((id, observation));
         if index % 64 == 63 || index + 1 == total {
             progress(index + 1, total);
         }
     }
     AvailabilityScan {
         generation: request.generation,
+        scope: request.scope,
         observations,
-        unavailable,
+        missing,
+        inaccessible,
         cancelled: false,
+        condition,
     }
 }
 
-pub fn check_path(master: &Path, relative_path: &str) -> bool {
-    crate::fs_safe::resolve_existing(master, relative_path)
-        .map(|path| path.is_file())
-        .unwrap_or(false)
+pub fn inspect_root(root: &Path) -> ScanCondition {
+    match fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => ScanCondition::Accessible,
+        Ok(_) => ScanCondition::StorageInaccessible,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ScanCondition::StorageUnavailable,
+        Err(_) => ScanCondition::StorageInaccessible,
+    }
+}
+
+pub fn check_path(root: &Path, relative_path: &str) -> AvailabilityObservation {
+    let Ok(relative) = crate::fs_safe::validate_relative(relative_path) else {
+        return AvailabilityObservation::Inaccessible;
+    };
+    let candidate = root.join(relative);
+    match fs::symlink_metadata(&candidate) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            AvailabilityObservation::ConfirmedMissing
+        }
+        Err(_) => AvailabilityObservation::Inaccessible,
+        Ok(metadata) if !metadata.is_file() && !metadata.file_type().is_symlink() => {
+            AvailabilityObservation::Inaccessible
+        }
+        Ok(_) => match candidate.canonicalize() {
+            Ok(canonical) if crate::fs_safe::within(root, &canonical) && canonical.is_file() => {
+                AvailabilityObservation::Available
+            }
+            _ => AvailabilityObservation::Inaccessible,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -213,14 +368,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    fn entries(count: usize, available: bool) -> HashMap<String, AvailabilityEntry> {
+    fn scope(name: &str) -> AvailabilityScope {
+        let root = std::env::current_dir().unwrap();
+        AvailabilityScope::new(root.clone(), root.join(format!("scope-{name}")))
+    }
+    fn entries(
+        count: usize,
+        observation: AvailabilityObservation,
+    ) -> HashMap<String, AvailabilityEntry> {
         (0..count)
             .map(|index| {
                 (
                     format!("media-{index}"),
                     AvailabilityEntry {
                         relative_path: format!("20261130/clip-{index}.mp4"),
-                        available,
+                        observation,
                     },
                 )
             })
@@ -231,39 +393,53 @@ mod tests {
     fn scans_three_thousand_records_without_holding_state_or_overlapping() {
         let now = Instant::now();
         let mut state = AvailabilityState::default();
-        state.replace(entries(3_000, true));
+        state.replace(
+            scope("master"),
+            entries(3_000, AvailabilityObservation::Available),
+        );
         let (_, request) = state.begin(now).unwrap();
-        let request = request.unwrap();
         assert_eq!(state.begin(now).unwrap().0, RefreshStart::Busy);
         let checked = AtomicUsize::new(0);
         let scan = scan_availability(
-            Path::new("master"),
-            request,
+            request.unwrap(),
             || false,
             |_, _| {},
+            |_| ScanCondition::Accessible,
             |_, relative| {
                 checked.fetch_add(1, Ordering::Relaxed);
-                !relative.ends_with("clip-2999.mp4")
+                if relative.ends_with("clip-2999.mp4") {
+                    AvailabilityObservation::ConfirmedMissing
+                } else {
+                    AvailabilityObservation::Available
+                }
             },
         );
         assert_eq!(checked.load(Ordering::Relaxed), 3_000);
         assert_eq!(
             state.finish(scan, now),
-            RefreshFinish::Applied { changed: true }
+            RefreshFinish::Applied {
+                changed: true,
+                condition: ScanCondition::Accessible
+            }
         );
-        assert!(!state.entry("media-2999").unwrap().available);
+        assert_eq!(
+            state.entry("media-2999").unwrap().observation,
+            AvailabilityObservation::ConfirmedMissing
+        );
     }
 
     #[test]
-    fn cancellation_stops_a_slow_thousand_record_scan_without_applying_partial_results() {
+    fn cancellation_stops_a_slow_scan_without_applying_partial_results() {
         let now = Instant::now();
         let mut state = AvailabilityState::default();
-        state.replace(entries(1_000, true));
+        state.replace(
+            scope("master"),
+            entries(1_000, AvailabilityObservation::Available),
+        );
         let (_, request) = state.begin(now).unwrap();
         let checked = AtomicUsize::new(0);
         let cancel = AtomicBool::new(false);
         let scan = scan_availability(
-            Path::new("unavailable-storage"),
             request.unwrap(),
             || cancel.load(Ordering::Relaxed),
             |completed, _| {
@@ -271,83 +447,134 @@ mod tests {
                     cancel.store(true, Ordering::Relaxed);
                 }
             },
+            |_| ScanCondition::Accessible,
             |_, _| {
                 checked.fetch_add(1, Ordering::Relaxed);
-                false
+                AvailabilityObservation::ConfirmedMissing
             },
         );
         assert!(scan.cancelled);
         assert!(checked.load(Ordering::Relaxed) < 1_000);
         assert_eq!(state.finish(scan, now), RefreshFinish::Cancelled);
-        assert!(state.entry("media-0").unwrap().available);
+        assert_eq!(
+            state.entry("media-0").unwrap().observation,
+            AvailabilityObservation::Available
+        );
     }
 
     #[test]
-    fn stale_results_are_rejected_after_catalogue_identity_changes() {
+    fn changing_root_during_active_scan_rejects_old_positive_results() {
         let now = Instant::now();
         let mut state = AvailabilityState::default();
-        state.replace(entries(1, true));
+        state.replace(
+            scope("old-master"),
+            entries(1, AvailabilityObservation::Checking),
+        );
         let (_, request) = state.begin(now).unwrap();
         let scan = scan_availability(
-            Path::new("master"),
             request.unwrap(),
             || false,
             |_, _| {},
-            |_, _| false,
+            |_| ScanCondition::Accessible,
+            |_, _| AvailabilityObservation::Available,
         );
-        state.replace(entries(1, true));
+        assert!(state.invalidate_scope(scope("new-master")));
         assert_eq!(state.finish(scan, now), RefreshFinish::Stale);
-        assert!(state.entry("media-0").unwrap().available);
+        assert_eq!(
+            state.entry("media-0").unwrap().observation,
+            AvailabilityObservation::Checking
+        );
     }
 
     #[test]
-    fn unavailable_storage_uses_the_longer_backoff() {
+    fn catalogue_changes_reject_active_results() {
         let now = Instant::now();
         let mut state = AvailabilityState::default();
-        state.replace(entries(1, true));
+        state.replace(
+            scope("master"),
+            entries(1, AvailabilityObservation::Available),
+        );
         let (_, request) = state.begin(now).unwrap();
         let scan = scan_availability(
-            Path::new("missing"),
             request.unwrap(),
             || false,
             |_, _| {},
-            |_, _| false,
+            |_| ScanCondition::Accessible,
+            |_, _| AvailabilityObservation::ConfirmedMissing,
         );
+        state.reconcile_catalogue(
+            scope("master"),
+            [("media-0".into(), "20261130/moved.mp4".into())],
+        );
+        assert_eq!(state.finish(scan, now), RefreshFinish::Stale);
         assert_eq!(
+            state.entry("media-0").unwrap().observation,
+            AvailabilityObservation::Checking
+        );
+    }
+
+    #[test]
+    fn disconnected_or_inaccessible_root_does_not_erase_prior_positive_evidence() {
+        for condition in [
+            ScanCondition::StorageUnavailable,
+            ScanCondition::StorageInaccessible,
+        ] {
+            let now = Instant::now();
+            let mut state = AvailabilityState::default();
+            state.replace(
+                scope("master"),
+                entries(1, AvailabilityObservation::Available),
+            );
+            let (_, request) = state.begin(now).unwrap();
+            let scan = scan_availability(
+                request.unwrap(),
+                || false,
+                |_, _| {},
+                |_| condition,
+                |_, _| panic!("path inspection must not run"),
+            );
+            assert_eq!(
+                state.finish(scan, now),
+                RefreshFinish::Applied {
+                    changed: false,
+                    condition
+                }
+            );
+            assert_eq!(
+                state.entry("media-0").unwrap().observation,
+                AvailabilityObservation::Available
+            );
+        }
+    }
+
+    #[test]
+    fn same_root_return_and_repeated_scans_preserve_current_evidence() {
+        let now = Instant::now();
+        let mut state = AvailabilityState::default();
+        state.replace(
+            scope("master"),
+            entries(1, AvailabilityObservation::ConfirmedMissing),
+        );
+        let (_, request) = state.begin(now).unwrap();
+        let scan = scan_availability(
+            request.unwrap(),
+            || false,
+            |_, _| {},
+            |_| ScanCondition::Accessible,
+            |_, _| AvailabilityObservation::Available,
+        );
+        assert!(matches!(
             state.finish(scan, now),
-            RefreshFinish::Applied { changed: true }
+            RefreshFinish::Applied { changed: true, .. }
+        ));
+        let map = state.reconcile_catalogue(
+            scope("master"),
+            [("media-0".into(), "20261130/clip-0.mp4".into())],
         );
+        assert!(map["media-0"]);
         assert_eq!(
-            state.begin(now + Duration::from_secs(20)).unwrap().0,
+            state.begin(now + Duration::from_secs(5)).unwrap().0,
             RefreshStart::Throttled
         );
-        assert_eq!(
-            state.begin(now + Duration::from_secs(31)).unwrap().0,
-            RefreshStart::Started
-        );
-    }
-
-    #[test]
-    fn catalogue_reconciliation_preserves_only_same_identity_and_path_results() {
-        let now = Instant::now();
-        let mut state = AvailabilityState::default();
-        state.replace(entries(1, false));
-        let (_, request) = state.begin(now).unwrap();
-        let scan = scan_availability(
-            Path::new("master"),
-            request.unwrap(),
-            || false,
-            |_, _| {},
-            |_, _| true,
-        );
-        assert_eq!(
-            state.finish(scan, now),
-            RefreshFinish::Applied { changed: true }
-        );
-        let unchanged =
-            state.reconcile_catalogue([("media-0".into(), "20261130/clip-0.mp4".into())]);
-        assert_eq!(unchanged["media-0"], true);
-        let moved = state.reconcile_catalogue([("media-0".into(), "20261130/moved.mp4".into())]);
-        assert_eq!(moved["media-0"], false);
     }
 }

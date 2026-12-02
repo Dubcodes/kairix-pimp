@@ -69,6 +69,7 @@ import {
   type ResourceGovernorStatus,
   type UpdaterConfiguration,
 } from './bridge';
+import { currentProjectUsageForLogicalRecording } from './projectUsage';
 import { datePatternPreview } from './date-pattern';
 import {
   checkApprovedBetaUpdate,
@@ -1093,7 +1094,7 @@ export function App() {
     };
   }, [commitCatalogue, configured, native]);
   useEffect(() => {
-    if (!native || !configured) return;
+    if (!native || !configured || settings.backgroundProcessingPaused) return;
     let disposed = false;
     let checking = false;
     const checkAvailability = async () => {
@@ -1114,7 +1115,7 @@ export function App() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [configured, native, refresh]);
+  }, [configured, native, refresh, settings.backgroundProcessingPaused]);
   useEffect(() => {
     if (!native || !configured || settings.backgroundProcessingPaused) return;
     let disposed = false;
@@ -1131,8 +1132,15 @@ export function App() {
             `${result.reassociated} returned project folder${result.reassociated === 1 ? '' : 's'} reconnected to existing project identities.`,
           );
         } else if (result.conflicts > 0) {
+          const detail = result.issues[0];
+          const remaining = Math.max(0, result.issues.length - 1);
           setMessage(
-            `${result.conflicts} returned project identity conflict${result.conflicts === 1 ? '' : 's'} requires review.`,
+            `${result.conflicts} returned project identity conflict${result.conflicts === 1 ? '' : 's'} requires review${detail ? `: ${detail}${remaining > 0 ? ` (${remaining} more)` : ''}` : '.'}`,
+          );
+        } else if (result.issues.length > 0) {
+          const remaining = result.issues.length - 1;
+          setMessage(
+            `Returned-project discovery: ${result.issues[0]}${remaining > 0 ? ` (${remaining} more)` : ''}`,
           );
         }
       } catch {
@@ -1445,10 +1453,10 @@ export function App() {
             expandLogicalMediaIds([item.id], catalogue.media),
           );
           const usage = usageProjectId
-            ? projectUsageEvidence.find(
-                (entry) =>
-                  entry.projectId === usageProjectId &&
-                  logicalIds.has(entry.mediaId),
+            ? currentProjectUsageForLogicalRecording(
+                usageProjectId,
+                logicalIds,
+                projectUsageEvidence,
               )
             : undefined;
           const matchesUsage =
@@ -1456,7 +1464,7 @@ export function App() {
             !usageCategory ||
             (usageCategory === 'none'
               ? usage === undefined
-              : usage?.category === usageCategory);
+              : usage === usageCategory);
           return (
             (includeUnavailable || item.available) &&
             (folder === 'All media' || folder === itemFolder) &&

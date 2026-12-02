@@ -109,7 +109,9 @@ export interface ReturnedProjectDiscoveryResult {
 export interface ProjectUsageEvidence {
   projectId: string;
   mediaId: string;
-  category: 'unverified' | 'imported' | 'timeline';
+  category?: 'unverified' | 'imported' | 'timeline';
+  historical: boolean;
+  uncertain: boolean;
 }
 
 export type NativeDragOutcome = 'dropped' | 'cancelled' | 'rejected';

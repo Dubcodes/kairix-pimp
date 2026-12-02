@@ -1,7 +1,8 @@
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -10,14 +11,48 @@ const MANIFEST_NAME: &str = ".pimp-project.json";
 const MAX_PROJECT_FOLDERS: usize = 5_000;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviousPathObservation {
+    Present,
+    ConfirmedMissing,
+    Indeterminate,
+}
+
+pub fn observe_previous_path(path: &Path) -> PreviousPathObservation {
+    match fs::symlink_metadata(path) {
+        Ok(_) => PreviousPathObservation::Present,
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            PreviousPathObservation::Indeterminate
+        }
+        Err(_) => {
+            let mut ancestor = path.parent();
+            while let Some(current) = ancestor {
+                match fs::symlink_metadata(current) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        return PreviousPathObservation::ConfirmedMissing;
+                    }
+                    Ok(_) => return PreviousPathObservation::Indeterminate,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        ancestor = current.parent();
+                    }
+                    Err(_) => return PreviousPathObservation::Indeterminate,
+                }
+            }
+            PreviousPathObservation::Indeterminate
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectCandidate {
     pub project_id: String,
     pub directory: PathBuf,
+    pub manifest_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectDiscoveryScan {
+    pub authorized_root: PathBuf,
     pub folders_inspected: usize,
     pub candidates: Vec<ProjectCandidate>,
     pub issues: Vec<String>,
@@ -44,7 +79,7 @@ struct NestedProjectIdentity {
     id: Option<String>,
 }
 
-fn read_identity(path: &Path) -> Result<String, String> {
+fn read_identity(path: &Path) -> Result<(String, String), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("Cannot inspect returned project manifest: {error}"))?;
     if !metadata.file_type().is_file() || metadata.len() > MAX_MANIFEST_BYTES {
@@ -66,13 +101,48 @@ fn read_identity(path: &Path) -> Result<String, String> {
         ));
     }
     let nested = manifest.project.and_then(|project| project.id);
-    match (manifest.id, nested) {
+    let project_id = match (manifest.id, nested) {
         (Some(top), Some(nested)) if top != nested => {
-            Err("Returned project manifest contains conflicting identities".into())
+            return Err("Returned project manifest contains conflicting identities".into());
         }
-        (Some(id), _) | (_, Some(id)) if !id.trim().is_empty() && id.len() <= 200 => Ok(id),
-        _ => Err("Returned project manifest has no compatible identity".into()),
+        (Some(id), _) | (_, Some(id)) if !id.trim().is_empty() && id.len() <= 200 => id,
+        _ => return Err("Returned project manifest has no compatible identity".into()),
+    };
+    Ok((project_id, format!("{:x}", Sha256::digest(&bytes))))
+}
+
+pub fn revalidate_candidate(
+    authorized_root: &Path,
+    candidate: &ProjectCandidate,
+) -> Result<ProjectCandidate, String> {
+    let root = authorized_root
+        .canonicalize()
+        .map_err(|error| format!("Cannot revalidate Working Projects root: {error}"))?;
+    let directory = candidate
+        .directory
+        .canonicalize()
+        .map_err(|error| format!("Returned project folder is no longer accessible: {error}"))?;
+    if !crate::fs_safe::within(&root, &directory) || directory == root {
+        return Err("Returned project folder escaped the authorized Working Projects root".into());
     }
+    let manifest = directory.join(MANIFEST_NAME);
+    let (project_id, manifest_fingerprint) = read_identity(&manifest)?;
+    if project_id != candidate.project_id {
+        return Err(format!(
+            "Returned project manifest identity changed from {} to {project_id}",
+            candidate.project_id
+        ));
+    }
+    if manifest_fingerprint != candidate.manifest_fingerprint {
+        return Err(format!(
+            "Returned project manifest for {project_id} changed after discovery"
+        ));
+    }
+    Ok(ProjectCandidate {
+        project_id,
+        directory,
+        manifest_fingerprint,
+    })
 }
 
 pub fn scan_working_projects(
@@ -83,7 +153,10 @@ pub fn scan_working_projects(
     let root = root
         .canonicalize()
         .map_err(|error| format!("Cannot resolve Working Projects root: {error}"))?;
-    let mut result = ProjectDiscoveryScan::default();
+    let mut result = ProjectDiscoveryScan {
+        authorized_root: root.clone(),
+        ..Default::default()
+    };
     for entry in WalkDir::new(&root)
         .min_depth(1)
         .max_depth(2)
@@ -128,9 +201,10 @@ pub fn scan_working_projects(
             }
         };
         match read_identity(entry.path()) {
-            Ok(project_id) => result.candidates.push(ProjectCandidate {
+            Ok((project_id, manifest_fingerprint)) => result.candidates.push(ProjectCandidate {
                 project_id,
                 directory,
+                manifest_fingerprint,
             }),
             Err(error) => result.issues.push(error),
         }
@@ -171,6 +245,10 @@ mod tests {
         assert_eq!(scan.folders_inspected, 1);
         assert_eq!(scan.candidates.len(), 1);
         assert_eq!(scan.candidates[0].project_id, "project-a");
+        assert_eq!(
+            revalidate_candidate(&scan.authorized_root, &scan.candidates[0]).unwrap(),
+            scan.candidates[0]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -193,6 +271,36 @@ mod tests {
         .unwrap();
         assert!(scan.cancelled);
         assert_eq!(scan.folders_inspected, 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn substituted_manifest_is_rejected_before_reassociation() {
+        let root = temporary("substituted");
+        let directory = root.join("Returned Project");
+        fs::create_dir_all(&directory).unwrap();
+        let manifest = directory.join(MANIFEST_NAME);
+        fs::write(&manifest, br#"{"id":"project-a"}"#).unwrap();
+        let scan = scan_working_projects(&root, || false, |_| {}).unwrap();
+        fs::write(&manifest, br#"{"id":"project-b"}"#).unwrap();
+        let error = revalidate_candidate(&scan.authorized_root, &scan.candidates[0]).unwrap_err();
+        assert!(error.contains("identity changed"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn previous_path_observation_distinguishes_present_missing_and_indeterminate() {
+        let root = temporary("previous-path");
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(observe_previous_path(&root), PreviousPathObservation::Present);
+        assert_eq!(
+            observe_previous_path(&root.join("missing/project")),
+            PreviousPathObservation::ConfirmedMissing
+        );
+        assert_eq!(
+            observe_previous_path(Path::new("single-missing-component")),
+            PreviousPathObservation::Indeterminate
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

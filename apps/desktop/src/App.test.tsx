@@ -3942,4 +3942,24 @@ describe('native application integration', () => {
       vi.useRealTimers();
     }
   });
+
+  it('surfaces returned-project discovery issues concisely', async () => {
+    mocks.discoverReturnedProjects.mockResolvedValue({
+      foldersInspected: 2,
+      manifestsFound: 1,
+      reassociated: 0,
+      conflicts: 0,
+      issues: [
+        'Returned project manifest changed after discovery',
+        'Another bounded manifest could not be read',
+      ],
+      cancelled: false,
+    });
+    render(<App />);
+    expect(
+      await screen.findByText(
+        'Returned-project discovery: Returned project manifest changed after discovery (1 more)',
+      ),
+    ).toBeVisible();
+  });
 });
