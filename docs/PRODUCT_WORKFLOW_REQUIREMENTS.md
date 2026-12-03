@@ -36,7 +36,7 @@ These are implementation claims backed by automated tests; installed production-
 - Completed-project restoration foundation: bounded top-level `.pimp-project.json` discovery automatically rebinds a known stable project when its prior local folder is unavailable, including a changed Working Projects root/folder name. Live/duplicate identity conflicts fail closed, repeated scans are idempotent and no Premiere file is rewritten. Complete archived-media restoration remains staged.
 - Project usage: Library filtering distinguishes no known current association, unverified manual association, verified saved-bin import and verified timeline use per selected project. Historical/partial/unsupported saved-project evidence is retained without fabricating an unused claim.
 - Project completion: projects can be marked completed and reopened. Completion performs a bounded refresh of changed saved-project indexes, reports content-identified collected media, unresolved/missing dependencies and media shared with unfinished projects, and writes versioned portable metadata. Completion is explicitly not archive verification or cleanup eligibility.
-- Returned-project metadata: after manifest-proven reassociation, additive metadata restoration requires both the same stable media ID and SHA-256. It never overwrites nonempty notes or removes current metadata.
+- Returned-project metadata: after manifest-proven reassociation, periodic additive restoration requires the same stable media ID, SHA-256 and exact schema-2 catalogue event vector. Any newer edit makes the portable projection stale. Explicit missing-identity recovery separately verifies project-local bytes and never replaces an existing ID or path.
 
 ## Future planned functionality
 

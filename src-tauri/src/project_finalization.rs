@@ -1,12 +1,15 @@
-use crate::catalogue::{Catalogue, IntegrityEvidence, MediaItem, ProjectRecord, TechnicalMetadata};
+use crate::{
+    catalogue::{Catalogue, IntegrityEvidence, MediaItem, ProjectRecord, TechnicalMetadata},
+    fs_safe,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub const PORTABLE_METADATA_FILENAME: &str = ".pimp-project-metadata.json";
-pub const PORTABLE_METADATA_SCHEMA_VERSION: u32 = 1;
+pub const PORTABLE_METADATA_SCHEMA_VERSION: u32 = 2;
 pub const MAX_PORTABLE_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_COLLECTION_CANDIDATES: usize = 4_096;
 
@@ -17,6 +20,8 @@ pub struct CollectionCandidate {
     #[serde(skip)]
     pub path: PathBuf,
     pub size_bytes: u64,
+    pub modified_millis: Option<u64>,
+    pub file_identity: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,6 +31,12 @@ pub struct CollectedRecording {
     pub project_relative_path: String,
     pub master_relative_path: String,
     pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub project_file_modified_millis: Option<u64>,
+    #[serde(default)]
+    pub project_file_identity: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +56,8 @@ pub struct ProjectFinalizationReport {
     pub missing_files: Vec<String>,
     pub shared_with_unfinished_projects: Vec<SharedRecording>,
     pub issues: Vec<String>,
+    #[serde(default)]
+    pub premiere_evidence_state: String,
     pub archive_complete: bool,
 }
 
@@ -66,6 +79,18 @@ pub struct PortableProjectSnapshot {
 pub struct PortableDerivativeReferences {
     pub static_thumbnail: Option<String>,
     pub shared_hover_preview_key: Option<String>,
+    #[serde(default)]
+    pub archived_static_thumbnail: Option<PortableDerivativeAsset>,
+    #[serde(default)]
+    pub archived_hover_preview: Vec<PortableDerivativeAsset>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableDerivativeAsset {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -98,6 +123,10 @@ pub struct PortableProjectMetadata {
     pub project: PortableProjectSnapshot,
     pub media: Vec<PortableMediaSnapshot>,
     pub finalization: ProjectFinalizationReport,
+    /// Authoritative event-stream vector at the time this projection was
+    /// created. Existing records are never enriched from an older vector.
+    #[serde(default)]
+    pub catalogue_revision: BTreeMap<String, u64>,
     /// Reserved versioned containers keep future transcripts and analysis
     /// additive without changing current media identity fields.
     #[serde(default)]
@@ -136,12 +165,19 @@ pub fn match_collected_recordings(
     mut hash_file: impl FnMut(&CollectionCandidate) -> Result<String, String>,
 ) -> (Vec<CollectedRecording>, Vec<String>) {
     let mut by_hash = HashMap::<&str, Vec<&MediaItem>>::new();
+    let mut catalogue_sizes = BTreeSet::new();
     for media in &catalogue.media {
         by_hash.entry(&media.sha256).or_default().push(media);
+        catalogue_sizes.insert(media.technical.size_bytes);
     }
     let mut matches = Vec::new();
     let mut issues = Vec::new();
     for candidate in candidates.iter().take(MAX_COLLECTION_CANDIDATES) {
+        // Size is only a metadata-first rejection filter. It never establishes
+        // identity, but avoids reading files that cannot match the catalogue.
+        if !catalogue_sizes.contains(&candidate.size_bytes) {
+            continue;
+        }
         let hash = match hash_file(candidate) {
             Ok(hash) => hash,
             Err(error) => {
@@ -156,6 +192,9 @@ pub fn match_collected_recordings(
                 project_relative_path: candidate.relative_path.clone(),
                 master_relative_path: media.relative_path.clone(),
                 sha256: hash,
+                size_bytes: candidate.size_bytes,
+                project_file_modified_millis: candidate.modified_millis,
+                project_file_identity: candidate.file_identity.clone(),
             }),
             [] => issues.push(format!(
                 "{} has no content-identical Master Bin recording",
@@ -221,6 +260,9 @@ pub fn build_portable_metadata(
     project: &ProjectRecord,
     catalogue: &Catalogue,
     report: ProjectFinalizationReport,
+    catalogue_revision: BTreeMap<String, u64>,
+    extensions: BTreeMap<String, serde_json::Value>,
+    derivative_archives: &HashMap<String, PortableDerivativeReferences>,
 ) -> PortableProjectMetadata {
     let collected_ids = report
         .collected_recordings
@@ -250,11 +292,16 @@ pub fn build_portable_metadata(
             technical: media.technical.clone(),
             attached_audio_id: media.attached_audio_id.clone(),
             verification_evidence: media.integrity_by_device.clone(),
-            derivatives: PortableDerivativeReferences {
-                static_thumbnail: media.thumbnail_path.clone(),
-                shared_hover_preview_key: is_video_type(&media.file_type)
-                    .then(|| media.sha256.clone()),
-            },
+            derivatives: derivative_archives
+                .get(&media.id)
+                .cloned()
+                .unwrap_or_else(|| PortableDerivativeReferences {
+                    static_thumbnail: media.thumbnail_path.clone(),
+                    shared_hover_preview_key: is_video_type(&media.file_type)
+                        .then(|| media.sha256.clone()),
+                    archived_static_thumbnail: None,
+                    archived_hover_preview: vec![],
+                }),
         })
         .collect::<Vec<_>>();
     media.sort_by(|left, right| left.id.cmp(&right.id));
@@ -273,15 +320,21 @@ pub fn build_portable_metadata(
         },
         media,
         finalization: report,
-        extensions: BTreeMap::new(),
+        catalogue_revision,
+        extensions,
     }
 }
 
 pub fn restoration_patches(
     metadata: &PortableProjectMetadata,
     catalogue: &Catalogue,
+    current_revision: &BTreeMap<String, u64>,
 ) -> Vec<RestorationPatch> {
-    if metadata.schema_version != PORTABLE_METADATA_SCHEMA_VERSION {
+    if metadata.schema_version == 0
+        || metadata.schema_version > PORTABLE_METADATA_SCHEMA_VERSION
+        || metadata.catalogue_revision.is_empty()
+        || metadata.catalogue_revision != *current_revision
+    {
         return vec![];
     }
     metadata
@@ -325,6 +378,107 @@ pub fn restoration_patches(
                 })
         })
         .collect()
+}
+
+/// Missing identities are recovered only by an explicit archive action. An
+/// existing stable ID or path is never replaced, and content-identical records
+/// are reused rather than duplicated.
+pub fn recoverable_media<'a>(
+    metadata: &'a PortableProjectMetadata,
+    catalogue: &Catalogue,
+) -> (Vec<&'a PortableMediaSnapshot>, Vec<String>) {
+    let mut recoverable = Vec::new();
+    let mut issues = Vec::new();
+    for portable in &metadata.media {
+        if let Some(existing) = catalogue.media.iter().find(|item| item.id == portable.id) {
+            if existing.sha256 != portable.sha256 {
+                issues.push(format!(
+                    "Stable media ID {} already exists with different content",
+                    portable.id
+                ));
+            }
+            continue;
+        }
+        if let Some(existing) = catalogue.media.iter().find(|item| {
+            item.relative_path
+                .eq_ignore_ascii_case(&portable.relative_path)
+        }) {
+            if existing.sha256 != portable.sha256 {
+                issues.push(format!(
+                    "Master Bin path {} is already assigned to different content",
+                    portable.relative_path
+                ));
+            }
+            continue;
+        }
+        if catalogue.media.iter().any(|item| {
+            item.sha256 == portable.sha256
+                && item
+                    .relative_path
+                    .eq_ignore_ascii_case(&portable.relative_path)
+        }) {
+            continue;
+        }
+        recoverable.push(portable);
+    }
+    (recoverable, issues)
+}
+
+pub fn recovered_media_item(snapshot: &PortableMediaSnapshot) -> MediaItem {
+    MediaItem {
+        id: snapshot.id.clone(),
+        relative_path: snapshot.relative_path.clone(),
+        source_relative_path: snapshot.source_relative_path.clone(),
+        original_filename: snapshot.original_filename.clone(),
+        sha256: snapshot.sha256.clone(),
+        capture_date: snapshot.capture_date.clone(),
+        capture_date_provenance: snapshot.capture_date_provenance.clone(),
+        ingest_date: snapshot.ingest_date.clone(),
+        file_type: snapshot.file_type.clone(),
+        tags: snapshot.tags.clone(),
+        project_ids: snapshot.project_ids.clone(),
+        notes: snapshot.notes.clone(),
+        favourite: snapshot.favourite,
+        technical: snapshot.technical.clone(),
+        thumbnail_path: snapshot.derivatives.static_thumbnail.clone(),
+        attached_audio_id: snapshot.attached_audio_id.clone(),
+        available: false,
+        needs_review: false,
+        observed_size: None,
+        observed_modified_millis: None,
+        integrity_by_device: snapshot.verification_evidence.clone(),
+    }
+}
+
+pub fn verify_recovery_recording(
+    metadata: &PortableProjectMetadata,
+    portable: &PortableMediaSnapshot,
+    project_root: &Path,
+    mut hash_file: impl FnMut(&Path) -> Result<String, String>,
+) -> Result<PathBuf, String> {
+    let recording = metadata
+        .finalization
+        .collected_recordings
+        .iter()
+        .find(|recording| recording.media_id == portable.id)
+        .ok_or_else(|| format!("{} has no verified project-local recording", portable.id))?;
+    let path = fs_safe::resolve_existing(project_root, &recording.project_relative_path)?;
+    let before = fs_safe::snapshot(&path)?;
+    if before.length != portable.technical.size_bytes {
+        return Err(format!(
+            "{} changed size since finalization",
+            recording.project_relative_path
+        ));
+    }
+    if hash_file(&path)? != portable.sha256
+        || fs_safe::snapshot(&path).ok().as_ref() != Some(&before)
+    {
+        return Err(format!(
+            "{} changed since finalization",
+            recording.project_relative_path
+        ));
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -387,11 +541,36 @@ mod tests {
             relative_path: "renamed-anything.mov".into(),
             path: PathBuf::new(),
             size_bytes: 4,
+            modified_millis: Some(1),
+            file_identity: "fixture-identity".into(),
         }];
         let (matched, issues) =
             match_collected_recordings(&candidates, &catalogue, |_| Ok("content-hash".into()));
         assert!(issues.is_empty());
         assert_eq!(matched[0].media_id, "stable");
+    }
+
+    #[test]
+    fn metadata_first_selection_does_not_hash_impossible_sizes() {
+        let catalogue = Catalogue {
+            media: vec![media("stable", "content-hash", &[])],
+            ..Default::default()
+        };
+        let candidates = vec![CollectionCandidate {
+            relative_path: "too-large.mov".into(),
+            path: PathBuf::new(),
+            size_bytes: 99,
+            modified_millis: Some(1),
+            file_identity: "fixture".into(),
+        }];
+        let mut hash_calls = 0;
+        let (matched, issues) = match_collected_recordings(&candidates, &catalogue, |_| {
+            hash_calls += 1;
+            Ok("content-hash".into())
+        });
+        assert!(matched.is_empty());
+        assert!(issues.is_empty());
+        assert_eq!(hash_calls, 0);
     }
 
     #[test]
@@ -414,6 +593,9 @@ mod tests {
             project_relative_path: "Collected/clip.mp4".into(),
             master_relative_path: "Master/stable.mp4".into(),
             sha256: "hash".into(),
+            size_bytes: 4,
+            project_file_modified_millis: Some(1),
+            project_file_identity: "fixture-identity".into(),
         }];
         assert_eq!(
             shared_with_unfinished_projects("project-a", &collected, &catalogue)[0]
@@ -437,9 +619,18 @@ mod tests {
             missing_files: vec![],
             shared_with_unfinished_projects: vec![],
             issues: vec![],
+            premiere_evidence_state: "current".into(),
             archive_complete: false,
         };
-        let metadata = build_portable_metadata(&source.projects[0], &source, report);
+        let revision = BTreeMap::from([("device-a".into(), 3)]);
+        let metadata = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            report,
+            revision.clone(),
+            BTreeMap::new(),
+            &HashMap::new(),
+        );
         let mut current = media("stable", "hash", &[]);
         current.tags.clear();
         current.notes.clear();
@@ -448,7 +639,7 @@ mod tests {
             media: vec![current],
             ..Default::default()
         };
-        let patches = restoration_patches(&metadata, &target);
+        let patches = restoration_patches(&metadata, &target, &revision);
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].tags_to_add, vec!["tag"]);
         assert_eq!(patches[0].projects_to_add, vec!["project-a"]);
@@ -459,7 +650,10 @@ mod tests {
             media: vec![media("stable", "different-hash", &[])],
             ..Default::default()
         };
-        assert!(restoration_patches(&metadata, &substituted).is_empty());
+        assert!(restoration_patches(&metadata, &substituted, &revision).is_empty());
+
+        let newer_revision = BTreeMap::from([("device-a".into(), 4)]);
+        assert!(restoration_patches(&metadata, &target, &newer_revision).is_empty());
     }
 
     #[test]
@@ -479,15 +673,28 @@ mod tests {
                 project_relative_path: "Collected/renamed.mov".into(),
                 master_relative_path: "Master/stable.mp4".into(),
                 sha256: "hash".into(),
+                size_bytes: 4,
+                project_file_modified_millis: Some(1),
+                project_file_identity: "fixture-identity".into(),
             }],
             unresolved_dependencies: vec![],
             missing_files: vec![],
             shared_with_unfinished_projects: vec![],
             issues: vec![],
+            premiere_evidence_state: "current".into(),
             archive_complete: false,
         };
 
-        let metadata = build_portable_metadata(&source.projects[0], &source, report);
+        let extensions =
+            BTreeMap::from([("transcript.v1".into(), serde_json::json!({"segments": []}))]);
+        let metadata = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            report,
+            BTreeMap::from([("device-a".into(), 1)]),
+            extensions.clone(),
+            &HashMap::new(),
+        );
         assert_eq!(metadata.media.len(), 1);
         assert_eq!(metadata.media[0].id, "stable");
         assert_eq!(
@@ -497,6 +704,15 @@ mod tests {
                 .as_deref(),
             Some("hash")
         );
+        assert!(metadata.media[0]
+            .derivatives
+            .archived_static_thumbnail
+            .is_none());
+        assert!(metadata.media[0]
+            .derivatives
+            .archived_hover_preview
+            .is_empty());
+        assert_eq!(metadata.extensions, extensions);
     }
 
     #[test]
@@ -511,5 +727,112 @@ mod tests {
         assert!(value.completed_at.is_none());
         assert_eq!(value.reopened_at.as_deref(), Some("reopened"));
         assert!(value.archive_verified_at.is_none());
+    }
+
+    #[test]
+    fn archive_recovery_never_duplicates_existing_id_or_path() {
+        let source = Catalogue {
+            media: vec![media("stable", "hash", &["project-a"])],
+            projects: vec![project("project-a", true)],
+            ..Default::default()
+        };
+        let report = ProjectFinalizationReport {
+            project_id: "project-a".into(),
+            generated_at: "now".into(),
+            collected_recordings: vec![],
+            unresolved_dependencies: vec![],
+            missing_files: vec![],
+            shared_with_unfinished_projects: vec![],
+            issues: vec![],
+            premiere_evidence_state: "current".into(),
+            archive_complete: false,
+        };
+        let metadata = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            report,
+            BTreeMap::from([("device-a".into(), 1)]),
+            BTreeMap::new(),
+            &HashMap::new(),
+        );
+        let (missing, issues) = recoverable_media(&metadata, &Catalogue::default());
+        assert_eq!(missing.len(), 1);
+        assert!(issues.is_empty());
+
+        let (duplicate, issues) = recoverable_media(&metadata, &source);
+        assert!(duplicate.is_empty());
+        assert!(issues.is_empty());
+
+        let mut conflict = media("other", "different", &[]);
+        conflict.relative_path = metadata.media[0].relative_path.clone();
+        let (duplicate, issues) = recoverable_media(
+            &metadata,
+            &Catalogue {
+                media: vec![conflict],
+                ..Default::default()
+            },
+        );
+        assert!(duplicate.is_empty());
+        assert_eq!(issues.len(), 1);
+    }
+
+    #[test]
+    fn archive_recovery_rejects_changed_and_missing_project_bytes() {
+        let root = std::env::temp_dir().join(format!("kairix-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Collected")).unwrap();
+        let path = root.join("Collected/clip.mp4");
+        std::fs::write(&path, b"data").unwrap();
+        let source = Catalogue {
+            media: vec![media("stable", "hash", &["project-a"])],
+            projects: vec![project("project-a", true)],
+            ..Default::default()
+        };
+        let report = ProjectFinalizationReport {
+            project_id: "project-a".into(),
+            generated_at: "now".into(),
+            collected_recordings: vec![CollectedRecording {
+                media_id: "stable".into(),
+                project_relative_path: "Collected/clip.mp4".into(),
+                master_relative_path: "Master/stable.mp4".into(),
+                sha256: "hash".into(),
+                size_bytes: 4,
+                project_file_modified_millis: None,
+                project_file_identity: "fixture".into(),
+            }],
+            unresolved_dependencies: vec![],
+            missing_files: vec![],
+            shared_with_unfinished_projects: vec![],
+            issues: vec![],
+            premiere_evidence_state: "current".into(),
+            archive_complete: false,
+        };
+        let metadata = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            report,
+            BTreeMap::from([("device-a".into(), 1)]),
+            BTreeMap::new(),
+            &HashMap::new(),
+        );
+        assert!(
+            verify_recovery_recording(&metadata, &metadata.media[0], &root, |_| {
+                Ok("hash".into())
+            })
+            .is_ok()
+        );
+        assert!(
+            verify_recovery_recording(&metadata, &metadata.media[0], &root, |_| {
+                Ok("different".into())
+            })
+            .is_err()
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            verify_recovery_recording(&metadata, &metadata.media[0], &root, |_| {
+                Ok("hash".into())
+            })
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

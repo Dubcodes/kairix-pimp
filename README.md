@@ -2,6 +2,8 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). The current public Development release is `v0.4.0`. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
+The current pull-request source is `0.5.0` Development. It adds the non-destructive portable archive/storage foundation; `v0.4.0` remains the latest approved public download until separate release review.
+
 Kairix PIMP remains a beta and is not declared production-stable. Use disposable or independently backed-up media while installed-app, production-media and real two-device Syncthing acceptance remain incomplete. See [Windows installation](docs/WINDOWS_INSTALLATION.md), [all releases](https://github.com/Dubcodes/kairix-pimp/releases), the [official website](https://www.dubcodesmedia.com/kairix/kairix-pimp), or [report a problem](https://github.com/Dubcodes/kairix-pimp/issues).
 
 Kairix PIMP uses explicit **Development** and **Stable** release classifications. Internal versions are valid SemVer and zero patches are hidden in the UI: `1.1.0` is shown as `1.1`. Whole-major versions such as `1.0` and `2.0` are reserved for formally approved Stable milestones; intermediate versions such as `1.1`, `1.2`, and `1.22` are Development releases. Version components are integers, so `1.22` is newer than `1.3`. Numeric shape alone never grants Stable status.

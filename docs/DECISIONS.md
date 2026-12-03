@@ -685,3 +685,9 @@ Known early decisions predate this log; their original dates were not recorded. 
 - **Status:** Accepted
 - **Decision:** Treat completion/reopening as explicit project workflow state. On completion, refresh a bounded number of changed existing Premiere indexes, inventory the selected Working Project, identify collected media by unambiguous SHA-256 rather than filename, report dependency gaps and unfinished-project sharing, and write a bounded schema-versioned portable metadata projection. Restore portable metadata only additively after stable ID and SHA-256 agreement. Never infer archive independence, cleanup eligibility or permission to modify source/Premiere files.
 - **Consequences:** Editors gain a useful non-destructive finalization checkpoint and portable recovery evidence. A completed badge is not a backup badge. Supported Premiere collection, complete archive verification and reviewed Master Bin cleanup remain later separately authorized transitions.
+
+## Revision-gated portable restoration and explicit archive recovery
+
+- **Status:** Accepted
+- **Decision:** Periodic restoration requires the portable schema-2 catalogue vector to equal the current event vector. Missing identities use a separate user action that verifies the project-local collected recording by size and SHA-256 and rejects existing stable-ID/path conflicts. Available thumbnails and hover assets are copied into the project with verified no-overwrite writes. Verified backup generations may be registered device-locally only after fresh manifest verification.
+- **Consequences:** Later removals and edits cannot be resurrected by polling, archive return is idempotent, and external evidence remains separate from availability and cleanup. Schema-1 projections remain readable but cannot automatically restore metadata.

@@ -120,6 +120,8 @@ const mocks = vi.hoisted(() => ({
   retryProjectSynchronization: vi.fn(),
   inventoryProject: vi.fn(),
   setProjectCompletion: vi.fn(),
+  cancelProjectFinalization: vi.fn(),
+  recoverProjectArchive: vi.fn(),
   updateProject: vi.fn(),
   openProjectFolder: vi.fn(),
   revealProjectAsset: vi.fn(),
@@ -140,6 +142,7 @@ const mocks = vi.hoisted(() => ({
   startProjectBackup: vi.fn(),
   retryProjectBackup: vi.fn(),
   verifyProjectBackup: vi.fn(),
+  registerVerifiedExternalStorage: vi.fn(),
   testProjectBackupRestore: vi.fn(),
 }));
 
@@ -232,11 +235,14 @@ vi.mock('./bridge', () => ({
     retryProjectSynchronization: mocks.retryProjectSynchronization,
     inventoryProject: mocks.inventoryProject,
     setProjectCompletion: mocks.setProjectCompletion,
+    cancelProjectFinalization: mocks.cancelProjectFinalization,
+    recoverProjectArchive: mocks.recoverProjectArchive,
     initializeBackupJobs: mocks.initializeBackupJobs,
     listBackupJobs: mocks.listBackupJobs,
     startProjectBackup: mocks.startProjectBackup,
     retryProjectBackup: mocks.retryProjectBackup,
     verifyProjectBackup: mocks.verifyProjectBackup,
+    registerVerifiedExternalStorage: mocks.registerVerifiedExternalStorage,
     testProjectBackupRestore: mocks.testProjectBackupRestore,
     openProjectFolder: mocks.openProjectFolder,
     revealProjectAsset: mocks.revealProjectAsset,
@@ -335,6 +341,11 @@ describe('native application integration', () => {
     expect(screen.getByText('Cleanup is unavailable')).toBeTruthy();
     expect(
       screen.getByRole('button', { name: 'Start verified backup' }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('button', {
+        name: 'Recover portable project metadata',
+      }),
     ).toBeDisabled();
     expect(
       screen.getByRole('button', { name: 'Open official Degoo web app' }),

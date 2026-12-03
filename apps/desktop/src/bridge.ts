@@ -76,6 +76,7 @@ export interface DeviceSettings {
   resourceIdleDelayMinutes: number;
   backgroundProcessingPaused: boolean;
   temporaryStorageMediaIds?: string[];
+  externalStorageRegistrations?: ExternalStorageRegistration[];
 }
 export interface AppInfo {
   version: string;
@@ -115,6 +116,9 @@ export interface ProjectFinalizationReport {
     projectRelativePath: string;
     masterRelativePath: string;
     sha256: string;
+    sizeBytes: number;
+    projectFileModifiedMillis?: number;
+    projectFileIdentity: string;
   }>;
   unresolvedDependencies: string[];
   missingFiles: string[];
@@ -123,6 +127,8 @@ export interface ProjectFinalizationReport {
     unfinishedProjectIds: string[];
   }>;
   issues: string[];
+  premiereEvidenceState:
+    'current' | 'incomplete' | 'stale' | 'missing' | 'unsupported';
   archiveComplete: false;
 }
 export interface ProjectCompletionOutcome {
@@ -308,6 +314,20 @@ export interface RestoreTestResult {
   filesVerified: number;
   bytesVerified: number;
   verifiedAt: string;
+}
+export interface ExternalStorageRegistration {
+  backupId: string;
+  projectId: string;
+  generationPath: string;
+  destinationVolumeId: string;
+  manifestSha256: string;
+  verifiedAt: string;
+  mediaIds: string[];
+}
+export interface ProjectArchiveRecoveryOutcome {
+  recoveredMedia: number;
+  derivativesRestored: number;
+  issues: string[];
 }
 export interface HoverPreview {
   mediaId: string;
@@ -654,6 +674,7 @@ export const emptySettings = (): DeviceSettings => ({
   resourceIdleDelayMinutes: 10,
   backgroundProcessingPaused: false,
   temporaryStorageMediaIds: [],
+  externalStorageRegistrations: [],
 });
 export const emptyCatalogue = (): Catalogue => ({
   media: [],
@@ -874,6 +895,11 @@ export const desktopBridge = {
       projectId,
       completed,
     }),
+  cancelProjectFinalization: () => invoke<void>('cancel_project_finalization'),
+  recoverProjectArchive: (projectId: string) =>
+    invoke<ProjectArchiveRecoveryOutcome>('recover_project_archive', {
+      projectId,
+    }),
   initializeBackupJobs: () => invoke<BackupJob[]>('initialize_backup_jobs'),
   listBackupJobs: () => invoke<BackupJob[]>('list_backup_jobs'),
   startProjectBackup: (projectId: string, destinationRoot: string) =>
@@ -885,6 +911,10 @@ export const desktopBridge = {
     invoke<BackupJob>('retry_project_backup', { jobId, destinationRoot }),
   verifyProjectBackup: (jobId: string) =>
     invoke<BackupJob>('verify_project_backup', { jobId }),
+  registerVerifiedExternalStorage: (jobId: string) =>
+    invoke<ExternalStorageRegistration>('register_verified_external_storage', {
+      jobId,
+    }),
   testProjectBackupRestore: (jobId: string, restoreRoot: string) =>
     invoke<RestoreTestResult>('test_project_backup_restore', {
       jobId,

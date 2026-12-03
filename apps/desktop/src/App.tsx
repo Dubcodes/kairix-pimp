@@ -3089,6 +3089,41 @@ export function App() {
       setBackupBusy(false);
     }
   };
+  const registerExternalStorage = async (jobId: string) => {
+    setBackupBusy(true);
+    setError('');
+    try {
+      const registration =
+        await desktopBridge.registerVerifiedExternalStorage(jobId);
+      const refreshed = await desktopBridge.loadSettings();
+      setSettings(refreshed);
+      setMessage(
+        `Registered verified external storage for ${registration.mediaIds.length} catalogue identities. No files were moved or deleted.`,
+      );
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+  const recoverPortableProject = async () => {
+    if (!backupProjectId) return;
+    setBackupBusy(true);
+    setError('');
+    try {
+      const outcome =
+        await desktopBridge.recoverProjectArchive(backupProjectId);
+      await refresh();
+      setMessage(
+        `Recovered ${outcome.recoveredMedia} missing catalogue identities and ${outcome.derivativesRestored} portable derivative assets.`,
+      );
+      if (outcome.issues.length) setError(outcome.issues.join(' '));
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
   const testBackupRestore = async (jobId: string) => {
     const restoreRoot = await desktopBridge.chooseFolder();
     if (!restoreRoot) return;
@@ -7409,6 +7444,19 @@ export function App() {
                     </>
                   )}
                 </button>
+                {projectCompletionBusy === selectedProject.id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void desktopBridge.cancelProjectFinalization();
+                      setMessage(
+                        'Cancelling finalization after the current safe read…',
+                      );
+                    }}
+                  >
+                    Cancel finalization
+                  </button>
+                )}
                 {selectedProjectSyncIssue && (
                   <button
                     type="button"
@@ -8253,6 +8301,13 @@ export function App() {
             />
             <button
               type="button"
+              disabled={backupBusy || !backupProjectId}
+              onClick={() => void recoverPortableProject()}
+            >
+              Recover portable project metadata
+            </button>
+            <button
+              type="button"
               className="primary"
               disabled={backupBusy || !backupProjectId || !backupDestination}
               onClick={() => void startBackup()}
@@ -8332,6 +8387,15 @@ export function App() {
                               onClick={() => void testBackupRestore(job.id)}
                             >
                               Test restore to empty folder
+                            </button>
+                            <button
+                              type="button"
+                              disabled={backupBusy}
+                              onClick={() =>
+                                void registerExternalStorage(job.id)
+                              }
+                            >
+                              Register as external storage
                             </button>
                           </>
                         ) : (

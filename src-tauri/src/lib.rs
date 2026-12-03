@@ -5,6 +5,7 @@ mod file_continuity;
 mod fs_safe;
 mod media_availability;
 mod premiere_index;
+mod project_archive;
 mod project_discovery;
 mod project_finalization;
 mod project_usage;
@@ -30,7 +31,8 @@ use media_availability::{
 };
 use premiere_index::PremiereProjectIndex;
 use project_finalization::{
-    CollectionCandidate, PortableProjectMetadata, ProjectFinalizationReport,
+    CollectionCandidate, PortableDerivativeAsset, PortableDerivativeReferences,
+    PortableProjectMetadata, ProjectFinalizationReport,
 };
 use project_usage::{ProjectUsageEvidence, ProjectUsageIndex};
 use serde::{Deserialize, Serialize};
@@ -174,6 +176,7 @@ struct NativeState {
     project_discovery_active: Mutex<bool>,
     project_discovery_cancelled: Arc<AtomicBool>,
     project_discovery_status: Mutex<Option<BackgroundOperation>>,
+    project_finalization_cancelled: Arc<AtomicBool>,
     volume_governor: resource_governor::VolumeGovernor,
     system_load_sample: Mutex<Option<SystemLoadSample>>,
 }
@@ -357,6 +360,20 @@ struct DeviceSettings {
     background_processing_paused: bool,
     #[serde(default)]
     temporary_storage_media_ids: Vec<String>,
+    #[serde(default)]
+    external_storage_registrations: Vec<ExternalStorageRegistration>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ExternalStorageRegistration {
+    backup_id: String,
+    project_id: String,
+    generation_path: String,
+    destination_volume_id: String,
+    manifest_sha256: String,
+    verified_at: String,
+    media_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -461,6 +478,14 @@ struct ProjectCompletionOutcome {
     report: ProjectFinalizationReport,
     portable_metadata_path: String,
 }
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectArchiveRecoveryOutcome {
+    recovered_media: usize,
+    derivatives_restored: usize,
+    issues: Vec<String>,
+}
 fn default_true() -> bool {
     true
 }
@@ -564,6 +589,7 @@ impl Default for DeviceSettings {
             resource_idle_delay_minutes: default_resource_idle_delay_minutes(),
             background_processing_paused: false,
             temporary_storage_media_ids: vec![],
+            external_storage_registrations: vec![],
         }
     }
 }
@@ -1807,6 +1833,67 @@ async fn verify_project_backup(
 }
 
 #[tauri::command]
+async fn register_verified_external_storage(
+    app: AppHandle,
+    job_id: String,
+) -> Result<ExternalStorageRegistration, String> {
+    let job = {
+        let state = app.state::<NativeState>();
+        let _guard = state.backup_job_store.lock().unwrap();
+        load_backup_jobs_unlocked(&app)?
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .ok_or("Backup job no longer exists")?
+    };
+    if job.state != "verified" {
+        return Err("Only a fully verified backup can be registered as external storage".into());
+    }
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        backup::verify_backup(&job)?;
+        let generation = PathBuf::from(&job.generation_path)
+            .canonicalize()
+            .map_err(|error| format!("Cannot resolve verified backup generation: {error}"))?;
+        let portable = load_portable_project_metadata(&generation)?;
+        if portable.project.id != job.project_id {
+            return Err("Backup portable metadata belongs to a different project".into());
+        }
+        let manifest_path = generation.join(backup::BACKUP_MANIFEST_NAME);
+        let manifest_sha256 = sha256(&manifest_path)?;
+        let media_ids = portable
+            .media
+            .iter()
+            .map(|media| media.id.clone())
+            .collect::<Vec<_>>();
+        let registration = ExternalStorageRegistration {
+            backup_id: job.id.clone(),
+            project_id: job.project_id.clone(),
+            generation_path: generation.to_string_lossy().into_owned(),
+            destination_volume_id: job.destination_volume_id.clone(),
+            manifest_sha256,
+            verified_at: Utc::now().to_rfc3339(),
+            media_ids: media_ids.clone(),
+        };
+        let state = worker_app.state::<NativeState>();
+        let _guard = state.project_manifest_write.lock().unwrap();
+        let mut settings = load_settings_file(&worker_app)?;
+        settings
+            .external_storage_registrations
+            .retain(|existing| existing.backup_id != registration.backup_id);
+        settings
+            .external_storage_registrations
+            .push(registration.clone());
+        settings.temporary_storage_media_ids.extend(media_ids);
+        settings.temporary_storage_media_ids.sort();
+        settings.temporary_storage_media_ids.dedup();
+        write_json(&settings_path(&worker_app)?, &settings)?;
+        Ok(registration)
+    })
+    .await
+    .map_err(|error| format!("External storage registration worker failed: {error}"))?
+}
+
+#[tauri::command]
 async fn test_project_backup_restore(
     app: AppHandle,
     state: State<'_, NativeState>,
@@ -2374,6 +2461,9 @@ fn save_settings(
     let current = load_settings_file(&app)?;
     settings.device_id = preserve_device_identity(&current.device_id, &settings.device_id)?;
     settings.project_paths = current.project_paths.clone();
+    // External registrations are native verification evidence, not a webview
+    // preference. Only the verified-registration command may replace them.
+    settings.external_storage_registrations = current.external_storage_registrations.clone();
     if !current.initialized_catalogue_path.is_empty()
         && current.initialized_catalogue_path != next_catalogue
         && Path::new(&current.initialized_catalogue_path).exists()
@@ -7783,6 +7873,7 @@ fn portable_metadata_restoration_events(
     directory: &Path,
     expected_project_id: &str,
     catalogue: &Catalogue,
+    current_revision: &BTreeMap<String, u64>,
 ) -> Result<(usize, Vec<CatalogueEvent>), String> {
     let metadata = load_portable_project_metadata(directory)?;
     if metadata.project.id != expected_project_id {
@@ -7791,7 +7882,7 @@ fn portable_metadata_restoration_events(
             metadata.project.id
         ));
     }
-    let patches = project_finalization::restoration_patches(&metadata, catalogue);
+    let patches = project_finalization::restoration_patches(&metadata, catalogue, current_revision);
     let restored = patches.len();
     let mut events = Vec::new();
     for patch in patches {
@@ -8193,6 +8284,7 @@ async fn discover_returned_projects(
                 });
             }
             let mut restoration_events = Vec::new();
+            let current_revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
             for candidate in &candidates {
                 let mapping_matches = settings
                     .project_paths
@@ -8213,6 +8305,7 @@ async fn discover_returned_projects(
                     &candidate.directory,
                     &candidate.project_id,
                     &catalogue,
+                    &current_revision,
                 ) {
                     Ok((restored, events)) => {
                         result.metadata_restored += restored;
@@ -8922,6 +9015,13 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
 }
 
 fn is_project_collection_candidate(asset: &ProjectAsset) -> bool {
+    if asset
+        .relative_path
+        .replace('\\', "/")
+        .starts_with(".pimp-portable/")
+    {
+        return false;
+    }
     let extension = Path::new(&asset.relative_path)
         .extension()
         .and_then(|value| value.to_str())
@@ -9027,7 +9127,9 @@ fn load_portable_project_metadata(directory: &Path) -> Result<PortableProjectMet
         .map_err(|error| format!("Cannot read portable project metadata: {error}"))?;
     let value: PortableProjectMetadata = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Portable project metadata is invalid: {error}"))?;
-    if value.schema_version != project_finalization::PORTABLE_METADATA_SCHEMA_VERSION {
+    if value.schema_version == 0
+        || value.schema_version > project_finalization::PORTABLE_METADATA_SCHEMA_VERSION
+    {
         return Err(format!(
             "Portable project metadata schema {} is unsupported",
             value.schema_version
@@ -9036,28 +9138,146 @@ fn load_portable_project_metadata(directory: &Path) -> Result<PortableProjectMet
     Ok(value)
 }
 
+fn preserve_project_derivatives(
+    settings: &DeviceSettings,
+    directory: &Path,
+    catalogue: &Catalogue,
+    project_id: &str,
+    collected_media_ids: &HashSet<String>,
+) -> (HashMap<String, PortableDerivativeReferences>, Vec<String>) {
+    let mut preserved = HashMap::new();
+    let mut issues = Vec::new();
+    let thumbnail_root = shared_thumbnail_root(settings).ok();
+    let hover_root = hover_preview_root(settings).ok();
+    for item in catalogue.media.iter().filter(|item| {
+        item.project_ids.iter().any(|value| value == project_id)
+            || collected_media_ids.contains(&item.id)
+    }) {
+        let mut references = PortableDerivativeReferences {
+            static_thumbnail: item.thumbnail_path.clone(),
+            shared_hover_preview_key: None,
+            archived_static_thumbnail: None,
+            archived_hover_preview: vec![],
+        };
+        if let (Some(root), Some(reference)) = (&thumbnail_root, item.thumbnail_path.as_deref()) {
+            if catalogue::safe_cache_reference(reference) {
+                let source = root.join(reference);
+                if valid_cached_thumbnail(&source) {
+                    let relative = format!(
+                        ".pimp-portable/v1/derivatives/{}/static/{reference}",
+                        item.id
+                    );
+                    match project_archive::preserve_asset(directory, &source, &relative) {
+                        Ok((size_bytes, sha256)) => {
+                            references.archived_static_thumbnail = Some(PortableDerivativeAsset {
+                                relative_path: relative,
+                                size_bytes,
+                                sha256,
+                            });
+                        }
+                        Err(error) => issues.push(format!("{} thumbnail: {error}", item.id)),
+                    }
+                } else {
+                    issues.push(format!(
+                        "{} has no valid shared thumbnail to preserve",
+                        item.id
+                    ));
+                }
+            }
+        }
+        if let (Some(root), Ok(fingerprint)) = (&hover_root, hover_preview_fingerprint(item)) {
+            references.shared_hover_preview_key = Some(fingerprint.clone());
+            let source_directory = root.join(&fingerprint);
+            if let Ok(manifest) = validate_hover_preview(&source_directory, &fingerprint) {
+                let files = std::iter::once("manifest.json".to_string())
+                    .chain(manifest.frame_files)
+                    .collect::<Vec<_>>();
+                for file in files {
+                    let relative = format!(
+                        ".pimp-portable/v1/derivatives/{}/hover/{fingerprint}/{file}",
+                        item.id
+                    );
+                    match project_archive::preserve_asset(
+                        directory,
+                        &source_directory.join(&file),
+                        &relative,
+                    ) {
+                        Ok((size_bytes, sha256)) => {
+                            references
+                                .archived_hover_preview
+                                .push(PortableDerivativeAsset {
+                                    relative_path: relative,
+                                    size_bytes,
+                                    sha256,
+                                })
+                        }
+                        Err(error) => issues.push(format!("{} hover preview: {error}", item.id)),
+                    }
+                }
+            }
+        }
+        if references.archived_static_thumbnail.is_some()
+            || !references.archived_hover_preview.is_empty()
+        {
+            preserved.insert(item.id.clone(), references);
+        }
+    }
+    (preserved, issues)
+}
+
 fn finalization_report_for_project(
     app: &AppHandle,
+    settings: &DeviceSettings,
     catalogue: &Catalogue,
     project: &ProjectRecord,
     directory: &Path,
 ) -> Result<ProjectFinalizationReport, String> {
+    let previous = load_portable_project_metadata(directory).ok();
+    let previous_recordings = previous
+        .as_ref()
+        .map(|metadata| {
+            metadata
+                .finalization
+                .collected_recordings
+                .iter()
+                .map(|recording| (recording.project_relative_path.clone(), recording.clone()))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
     let inventory = inventory_project_directory(&project.id, &project.name, directory)?;
     let candidates = inventory
         .items
         .iter()
         .filter(|asset| is_project_collection_candidate(asset))
         .map(|asset| {
+            let path = fs_safe::resolve_existing(directory, &asset.relative_path)?;
+            let snapshot = fs_safe::snapshot(&path)?;
             Ok(CollectionCandidate {
-                path: fs_safe::resolve_existing(directory, &asset.relative_path)?,
+                file_identity: file_identity(&path)?,
+                modified_millis: snapshot
+                    .modified_millis
+                    .map(|value| value.min(u128::from(u64::MAX)) as u64),
+                path,
                 relative_path: asset.relative_path.clone(),
                 size_bytes: asset.size_bytes,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
     let state = app.state::<NativeState>();
+    state
+        .project_finalization_cancelled
+        .store(false, Ordering::Release);
     let (collected_recordings, mut issues) =
         project_finalization::match_collected_recordings(&candidates, catalogue, |candidate| {
+            if let Some(previous) = previous_recordings.get(&candidate.relative_path) {
+                if previous.size_bytes == candidate.size_bytes
+                    && previous.project_file_modified_millis == candidate.modified_millis
+                    && previous.project_file_identity == candidate.file_identity
+                    && !previous.sha256.is_empty()
+                {
+                    return Ok(previous.sha256.clone());
+                }
+            }
             let before = fs_safe::snapshot(&candidate.path)?;
             if before.length != candidate.size_bytes {
                 return Err("File changed after project inventory".into());
@@ -9070,9 +9290,12 @@ fn finalization_report_for_project(
                     false,
                     vec![resource_governor::VolumeNeed::read(volume_id.clone())],
                 ),
-                || false,
+                || state.project_finalization_cancelled.load(Ordering::Acquire),
             )?;
-            let hash = sha256(&candidate.path).map_err(|error| {
+            let hash = sha256_cancellable(&candidate.path, || {
+                state.project_finalization_cancelled.load(Ordering::Acquire)
+            })
+            .map_err(|error| {
                 permit.record_error(error.clone());
                 error
             })?;
@@ -9085,9 +9308,22 @@ fn finalization_report_for_project(
     let index = premiere_index_path(app, &project.id)
         .ok()
         .and_then(|path| read_json::<PremiereProjectIndex>(&path).ok());
+    let premiere_evidence_state = match index.as_ref() {
+        None => "missing",
+        Some(index) if index.status != "supported" => "unsupported",
+        Some(index) if !premiere_index_snapshot_is_current(settings, &project.id, index) => "stale",
+        Some(index) if !index.current_evidence_complete => "incomplete",
+        Some(_) => "current",
+    }
+    .to_string();
     let (unresolved_dependencies, missing_files, dependency_issues) =
         project_dependency_report(directory, index.as_ref());
     issues.extend(dependency_issues);
+    if premiere_evidence_state != "current" {
+        issues.push(format!(
+            "Selected project's saved Premiere evidence is {premiere_evidence_state}; finalization remains uncertain"
+        ));
+    }
     issues.sort();
     issues.dedup();
     Ok(ProjectFinalizationReport {
@@ -9102,6 +9338,7 @@ fn finalization_report_for_project(
         unresolved_dependencies,
         missing_files,
         issues,
+        premiere_evidence_state,
         // Completion records user intent. Archive verification remains a
         // separate future state and is never inferred here.
         archive_complete: false,
@@ -9126,21 +9363,26 @@ async fn set_project_completion(
     let catalogue_root = catalogue_dir(&initial_settings)?;
     let initial_signature = catalogue::event_signature(&catalogue_root)?;
 
-    let report = if completed {
+    let mut report = if completed {
         let worker_app = app.clone();
         let worker_settings = initial_settings.clone();
         let worker_catalogue = initial_catalogue.clone();
         let worker_project = initial_project.clone();
         let worker_directory = initial_directory.clone();
         tauri::async_runtime::spawn_blocking(move || {
+            let mut selected_catalogue = worker_catalogue.clone();
+            selected_catalogue
+                .projects
+                .retain(|project| project.id == worker_project.id);
             let _ = refresh_changed_premiere_indexes(
                 &worker_app,
                 &worker_settings,
-                &worker_catalogue,
-                MAX_AUTOMATIC_PROJECT_REINDEXES,
+                &selected_catalogue,
+                1,
             )?;
             finalization_report_for_project(
                 &worker_app,
+                &worker_settings,
                 &worker_catalogue,
                 &worker_project,
                 &worker_directory,
@@ -9161,6 +9403,7 @@ async fn set_project_completion(
                 issues: vec![
                     "Project reopened; no prior portable finalization report was available".into(),
                 ],
+                premiere_evidence_state: "missing".into(),
                 archive_complete: false,
             })
     };
@@ -9206,7 +9449,98 @@ async fn set_project_completion(
         )?;
     }
     let next = load_catalogue_file(&settings)?;
-    let metadata = project_finalization::build_portable_metadata(&project, &next, report.clone());
+    let collected_media_ids = report
+        .collected_recordings
+        .iter()
+        .map(|recording| recording.media_id.clone())
+        .collect::<HashSet<_>>();
+    let (mut derivative_archives, derivative_issues) = preserve_project_derivatives(
+        &settings,
+        &directory,
+        &next,
+        &project.id,
+        &collected_media_ids,
+    );
+    report.issues.extend(derivative_issues);
+    report.issues.sort();
+    report.issues.dedup();
+    let prior_metadata = load_portable_project_metadata(&directory).ok();
+    if let Some(previous) = prior_metadata.as_ref() {
+        for portable in &previous.media {
+            let references = derivative_archives
+                .entry(portable.id.clone())
+                .or_insert_with(|| PortableDerivativeReferences {
+                    static_thumbnail: portable.derivatives.static_thumbnail.clone(),
+                    shared_hover_preview_key: portable.derivatives.shared_hover_preview_key.clone(),
+                    archived_static_thumbnail: None,
+                    archived_hover_preview: vec![],
+                });
+            if references.archived_static_thumbnail.is_none() {
+                if let Some(asset) = portable.derivatives.archived_static_thumbnail.as_ref() {
+                    let valid = fs_safe::resolve_existing(&directory, &asset.relative_path)
+                        .ok()
+                        .and_then(|path| {
+                            fs_safe::snapshot(&path)
+                                .ok()
+                                .filter(|snapshot| snapshot.length == asset.size_bytes)
+                                .and_then(|_| sha256(&path).ok())
+                        })
+                        .is_some_and(|hash| hash == asset.sha256);
+                    if valid {
+                        references.archived_static_thumbnail = Some(asset.clone());
+                    } else {
+                        report.issues.push(format!(
+                            "{} portable thumbnail is missing or changed",
+                            portable.id
+                        ));
+                    }
+                }
+            }
+            if references.archived_hover_preview.is_empty()
+                && !portable.derivatives.archived_hover_preview.is_empty()
+            {
+                let all_valid = portable
+                    .derivatives
+                    .archived_hover_preview
+                    .iter()
+                    .all(|asset| {
+                        fs_safe::resolve_existing(&directory, &asset.relative_path)
+                            .ok()
+                            .and_then(|path| {
+                                fs_safe::snapshot(&path)
+                                    .ok()
+                                    .filter(|snapshot| snapshot.length == asset.size_bytes)
+                                    .and_then(|_| sha256(&path).ok())
+                            })
+                            .is_some_and(|hash| hash == asset.sha256)
+                    });
+                if all_valid {
+                    references.archived_hover_preview =
+                        portable.derivatives.archived_hover_preview.clone();
+                } else {
+                    report.issues.push(format!(
+                        "{} portable hover preview is incomplete or changed",
+                        portable.id
+                    ));
+                }
+            }
+        }
+    }
+    report.issues.sort();
+    report.issues.dedup();
+    let extensions = prior_metadata
+        .as_ref()
+        .map(|metadata| metadata.extensions.clone())
+        .unwrap_or_default();
+    let revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
+    let metadata = project_finalization::build_portable_metadata(
+        &project,
+        &next,
+        report.clone(),
+        revision,
+        extensions,
+        &derivative_archives,
+    );
     let metadata_path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
     if let Err(error) = write_json(&metadata_path, &metadata) {
         let rollback = {
@@ -9239,6 +9573,157 @@ async fn set_project_completion(
         report,
         portable_metadata_path: project_finalization::PORTABLE_METADATA_FILENAME.into(),
     })
+}
+
+#[tauri::command]
+fn cancel_project_finalization(state: State<'_, NativeState>) {
+    state
+        .project_finalization_cancelled
+        .store(true, Ordering::Release);
+}
+
+fn recover_project_archive_sync(
+    app: &AppHandle,
+    project_id: &str,
+) -> Result<ProjectArchiveRecoveryOutcome, String> {
+    let settings = load_settings_file(app)?;
+    let directory = resolve_known_project_directory(&settings, project_id)?;
+    let metadata = load_portable_project_metadata(&directory)?;
+    if metadata.project.id != project_id {
+        return Err("Portable metadata belongs to a different project".into());
+    }
+    let catalogue = load_catalogue_file(&settings)?;
+    let (recoverable, mut issues) = project_finalization::recoverable_media(&metadata, &catalogue);
+    let state = app.state::<NativeState>();
+    configure_volume_governor(&state, &settings);
+    state
+        .project_finalization_cancelled
+        .store(false, Ordering::Release);
+    let mut events = Vec::new();
+    let mut recovered_ids = Vec::new();
+    for portable in recoverable {
+        if state.project_finalization_cancelled.load(Ordering::Acquire) {
+            return Err("Archive recovery cancelled safely before catalogue update".into());
+        }
+        let verification = project_finalization::verify_recovery_recording(
+            &metadata,
+            portable,
+            &directory,
+            |path| {
+                let snapshot = fs_safe::snapshot(path)?;
+                let volume_id = volume_resource_id(path)?;
+                let mut permit = state.volume_governor.acquire(
+                    resource_governor::Request::new(
+                        format!("Archive recovery: {}", portable.original_filename),
+                        resource_governor::PRIORITY_RECOVERY,
+                        false,
+                        vec![resource_governor::VolumeNeed::read(volume_id.clone())],
+                    ),
+                    || state.project_finalization_cancelled.load(Ordering::Acquire),
+                )?;
+                let hash = sha256_cancellable(path, || {
+                    state.project_finalization_cancelled.load(Ordering::Acquire)
+                })
+                .map_err(|error| {
+                    permit.record_error(error.clone());
+                    error
+                })?;
+                permit.add_bytes_for(&volume_id, snapshot.length, 0);
+                Ok(hash)
+            },
+        );
+        if let Err(error) = verification {
+            if state.project_finalization_cancelled.load(Ordering::Acquire) {
+                return Err("Archive recovery cancelled safely before catalogue update".into());
+            }
+            issues.push(format!("{error}; identity was not recovered"));
+            continue;
+        }
+        events.push(CatalogueEvent::MediaRegistered {
+            media: project_finalization::recovered_media_item(portable),
+        });
+        recovered_ids.push(portable.id.clone());
+    }
+    if !events.is_empty() {
+        let _guard = state.catalogue_write.lock().unwrap();
+        append_events(&settings, events)?;
+    }
+    let mut derivatives_restored = 0;
+    let thumbnail_root = shared_thumbnail_root(&settings)?;
+    let hover_root = hover_preview_root(&settings)?;
+    for portable in &metadata.media {
+        if let (Some(asset), Some(reference)) = (
+            portable.derivatives.archived_static_thumbnail.as_ref(),
+            portable.derivatives.static_thumbnail.as_deref(),
+        ) {
+            if catalogue::safe_cache_reference(reference) {
+                let source = fs_safe::resolve_existing(&directory, &asset.relative_path)?;
+                if fs_safe::snapshot(&source)?.length == asset.size_bytes
+                    && sha256(&source)? == asset.sha256
+                    && project_archive::preserve_asset(&thumbnail_root, &source, reference).is_ok()
+                {
+                    derivatives_restored += 1;
+                }
+            }
+        }
+        for asset in &portable.derivatives.archived_hover_preview {
+            let marker = format!(
+                "/hover/{}/",
+                portable
+                    .derivatives
+                    .shared_hover_preview_key
+                    .as_deref()
+                    .unwrap_or_default()
+            );
+            let normalized = asset.relative_path.replace('\\', "/");
+            let Some((_, suffix)) = normalized.split_once(&marker) else {
+                continue;
+            };
+            let Some(fingerprint) = portable.derivatives.shared_hover_preview_key.as_deref() else {
+                continue;
+            };
+            let target = format!("{fingerprint}/{suffix}");
+            let source = fs_safe::resolve_existing(&directory, &asset.relative_path)?;
+            if fs_safe::snapshot(&source)?.length == asset.size_bytes
+                && sha256(&source)? == asset.sha256
+                && project_archive::preserve_asset(&hover_root, &source, &target).is_ok()
+            {
+                derivatives_restored += 1;
+            }
+        }
+    }
+    let recovered_media = recovered_ids.len();
+    if !recovered_ids.is_empty() {
+        let _settings_guard = state.project_manifest_write.lock().unwrap();
+        let mut next_settings = load_settings_file(app)?;
+        next_settings
+            .temporary_storage_media_ids
+            .extend(recovered_ids);
+        next_settings.temporary_storage_media_ids.sort();
+        next_settings.temporary_storage_media_ids.dedup();
+        write_json(&settings_path(app)?, &next_settings)?;
+        let _ = app.emit("catalogue-changed", ());
+    }
+    issues.sort();
+    issues.dedup();
+    Ok(ProjectArchiveRecoveryOutcome {
+        recovered_media,
+        derivatives_restored,
+        issues,
+    })
+}
+
+#[tauri::command]
+async fn recover_project_archive(
+    app: AppHandle,
+    project_id: String,
+) -> Result<ProjectArchiveRecoveryOutcome, String> {
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        recover_project_archive_sync(&worker_app, &project_id)
+    })
+    .await
+    .map_err(|error| format!("Archive recovery worker failed: {error}"))?
 }
 
 fn update_project_inventory_operation(
@@ -13904,11 +14389,14 @@ pub fn run() {
             retry_project_synchronization,
             inventory_project,
             set_project_completion,
+            cancel_project_finalization,
+            recover_project_archive,
             initialize_backup_jobs,
             list_backup_jobs,
             start_project_backup,
             retry_project_backup,
             verify_project_backup,
+            register_verified_external_storage,
             test_project_backup_restore,
             open_project_folder,
             reveal_project_asset,
@@ -16789,7 +17277,7 @@ mod tests {
 
     #[test]
     fn updater_is_a_development_release_and_fails_closed_without_a_public_key() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.4.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.0");
         let configuration =
             updater_configuration_for_key(option_env!("PIMP_UPDATER_PUBLIC_KEY"), "development");
         assert_eq!(configuration.channel, "Development");

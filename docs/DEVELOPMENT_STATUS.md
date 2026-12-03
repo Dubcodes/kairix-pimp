@@ -4,22 +4,26 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Project finalization and UI refinement, based on public `v0.4.0`.
+Portable archive and storage foundation for source version `0.5.0` Development, based on public `v0.4.0`.
 
 Completed checkpoints in this milestone:
 
 - Persistent completed/reopened project state, explicitly separate from archive verification.
 - Bounded changed-file reindexing for previously indexed saved Premiere projects.
 - Content-SHA-256 matching of project-local collected media, with unresolved/missing/shared-media reporting.
-- Schema-1 portable project metadata and idempotent restoration of matching stable media records.
+- Schema-2 portable metadata with revision-gated restoration, so newer catalogue edits are never resurrected.
+- Metadata-first collected-media selection, reusable identity-bound hash evidence, cancellation and selected-project Premiere evidence checks.
+- Explicit verified recovery of missing catalogue identities plus available project-local thumbnail and hover-preview assets.
+- Device-local registration of freshly reverified external-drive generations and forward-compatible extension preservation.
 - Compact Ingest controls and unobstructed Library scrub surfaces.
 - Permanent UI/UX standards and shared motion tokens.
 
 ## Partial or unaccepted functionality
 
-- Finalization produces review evidence; it does not yet prove a self-contained independently verified archive.
+- Finalization produces review evidence; it does not prove a self-contained archive or authorize cleanup. Missing, stale or incomplete Premiere evidence remains uncertain.
 - Automatic reindexing is bounded to previously indexed projects. Newly discovered project files still require Project inventory.
-- Portable restoration enriches an existing stable ID/hash match; it does not register absent Master Bin media from an archive copy.
+- Explicit archive recovery can restore identity and metadata only from a hash-verified project-local recording; it does not copy media into Master Bin.
+- External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
 - Signed updater configuration, real installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
