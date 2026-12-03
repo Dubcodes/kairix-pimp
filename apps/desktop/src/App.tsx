@@ -52,6 +52,7 @@ import {
   type Catalogue,
   type AppInfo,
   type BackupJob,
+  type ArchiveRestoreJob,
   type BackgroundOperation,
   type DeviceSettings,
   type DiscoveryStatus,
@@ -490,6 +491,10 @@ export function App() {
   const [backupDestination, setBackupDestination] = useState('');
   const [backupJobs, setBackupJobs] = useState<BackupJob[]>([]);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [archiveRestoreJobs, setArchiveRestoreJobs] = useState<
+    ArchiveRestoreJob[]
+  >([]);
+  const [archiveRestoreBusy, setArchiveRestoreBusy] = useState(false);
   const catalogueSignature = useRef<string | undefined>(undefined);
   const metadataWrites = useRef(new Map<string, Promise<void>>());
   const pendingMetadataPatches = useRef(
@@ -857,6 +862,9 @@ export function App() {
           setView((loaded.startupPage as View | undefined) ?? 'Library');
           setJobs(await desktopBridge.initializeIngestJobs());
           setBackupJobs(await desktopBridge.initializeBackupJobs());
+          setArchiveRestoreJobs(
+            await desktopBridge.initializeArchiveRestoreJobs(),
+          );
           if (loaded.initializedCataloguePath) {
             const before = await desktopBridge.catalogueSignature();
             let nextCatalogue = await desktopBridge.loadCatalogue();
@@ -888,6 +896,16 @@ export function App() {
     void desktopBridge.onBackupJobsChanged(setBackupJobs).then((unlisten) => {
       stop = unlisten;
     });
+    return () => stop?.();
+  }, [native]);
+  useEffect(() => {
+    if (!native) return;
+    let stop: (() => void) | undefined;
+    void desktopBridge
+      .onArchiveRestoreJobsChanged(setArchiveRestoreJobs)
+      .then((unlisten) => {
+        stop = unlisten;
+      });
     return () => stop?.();
   }, [native]);
 
@@ -3104,6 +3122,34 @@ export function App() {
       setError(errorText(reason));
     } finally {
       setBackupBusy(false);
+    }
+  };
+  const restoreVerifiedArchive = async (backupId: string) => {
+    setArchiveRestoreBusy(true);
+    setError('');
+    setMessage(
+      'Restoring through same-filesystem staging with independent SHA-256 verification…',
+    );
+    try {
+      const job = await desktopBridge.restoreVerifiedArchive(backupId);
+      setArchiveRestoreJobs(await desktopBridge.listArchiveRestoreJobs());
+      const refreshed = await desktopBridge.loadSettings();
+      settingsRef.current = refreshed;
+      setSettings(refreshed);
+      await refresh();
+      setMessage(
+        `Restore ${job.state}: ${job.filesCompleted} of ${job.files.length} recordings verified in Master Bin. External originals were retained.`,
+      );
+      if (job.issues.length) setError(job.issues.join(' '));
+    } catch (reason) {
+      setArchiveRestoreJobs(
+        await desktopBridge
+          .listArchiveRestoreJobs()
+          .catch(() => archiveRestoreJobs),
+      );
+      setError(errorText(reason));
+    } finally {
+      setArchiveRestoreBusy(false);
     }
   };
   const recoverPortableProject = async () => {
@@ -8397,6 +8443,21 @@ export function App() {
                             >
                               Register as external storage
                             </button>
+                            {(settings.externalStorageRegistrations ?? []).some(
+                              (registration) =>
+                                registration.backupId === job.id,
+                            ) && (
+                              <button
+                                type="button"
+                                className="primary"
+                                disabled={archiveRestoreBusy || backupBusy}
+                                onClick={() =>
+                                  void restoreVerifiedArchive(job.id)
+                                }
+                              >
+                                Restore to Master Bin
+                              </button>
+                            )}
                           </>
                         ) : (
                           <button
@@ -8412,6 +8473,50 @@ export function App() {
                   ))
               )}
             </section>
+            {archiveRestoreBusy && (
+              <div className="backup-safety" role="status">
+                <strong>Verified restoration is running</strong>
+                <p>
+                  External originals are retained. Cancellation stops at a safe
+                  read boundary; already verified destinations remain reusable.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void desktopBridge.cancelArchiveRestore()}
+                >
+                  Cancel restoration
+                </button>
+              </div>
+            )}
+            {archiveRestoreJobs.length > 0 && (
+              <section className="backup-history" aria-label="Restore history">
+                <h3>Restore history</h3>
+                {archiveRestoreJobs
+                  .slice()
+                  .reverse()
+                  .map((job) => (
+                    <article key={job.id} className="backup-job">
+                      <div>
+                        <strong>Master Bin restoration</strong>
+                        <span className={`status ${job.state}`}>
+                          {job.state}
+                        </span>
+                      </div>
+                      <progress
+                        max={Math.max(job.bytesTotal, 1)}
+                        value={job.bytesCompleted}
+                      />
+                      <small>
+                        {job.filesCompleted} / {job.files.length} recordings ·{' '}
+                        {size(job.bytesCompleted)} / {size(job.bytesTotal)}
+                      </small>
+                      {job.issues.length > 0 && (
+                        <p role="alert">{job.issues.join(' ')}</p>
+                      )}
+                    </article>
+                  ))}
+              </section>
+            )}
           </section>
         )}
       </main>

@@ -329,6 +329,43 @@ export interface ProjectArchiveRecoveryOutcome {
   derivativesRestored: number;
   issues: string[];
 }
+export interface ArchiveRestoreFile {
+  mediaId: string;
+  sourceRelativePath: string;
+  destinationRelativePath: string;
+  sizeBytes: number;
+  sha256: string;
+  state:
+    | 'queued'
+    | 'copying'
+    | 'verifying'
+    | 'restored'
+    | 'already-restored'
+    | 'cancelled'
+    | 'needs-attention';
+  detail?: string;
+}
+export interface ArchiveRestoreJob {
+  schemaVersion: number;
+  id: string;
+  backupId: string;
+  projectId: string;
+  state:
+    | 'queued'
+    | 'copying'
+    | 'verifying'
+    | 'completed'
+    | 'cancelled'
+    | 'interrupted'
+    | 'needs-attention';
+  createdAt: string;
+  updatedAt: string;
+  filesCompleted: number;
+  bytesCompleted: number;
+  bytesTotal: number;
+  files: ArchiveRestoreFile[];
+  issues: string[];
+}
 export interface HoverPreview {
   mediaId: string;
   durationSeconds: number;
@@ -854,6 +891,12 @@ export const desktopBridge = {
     listen<BackupJob[]>('backup-jobs-changed', (event) =>
       handler(event.payload),
     ),
+  onArchiveRestoreJobsChanged: (
+    handler: (jobs: ArchiveRestoreJob[]) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ArchiveRestoreJob[]>('archive-restore-jobs-changed', (event) =>
+      handler(event.payload),
+    ),
   onDiscoveryProgress: (
     handler: (status: DiscoveryStatus) => void,
   ): Promise<UnlistenFn> =>
@@ -901,6 +944,10 @@ export const desktopBridge = {
       projectId,
     }),
   initializeBackupJobs: () => invoke<BackupJob[]>('initialize_backup_jobs'),
+  initializeArchiveRestoreJobs: () =>
+    invoke<ArchiveRestoreJob[]>('initialize_archive_restore_jobs'),
+  listArchiveRestoreJobs: () =>
+    invoke<ArchiveRestoreJob[]>('list_archive_restore_jobs'),
   listBackupJobs: () => invoke<BackupJob[]>('list_backup_jobs'),
   startProjectBackup: (projectId: string, destinationRoot: string) =>
     invoke<BackupJob>('start_project_backup', {
@@ -915,6 +962,9 @@ export const desktopBridge = {
     invoke<ExternalStorageRegistration>('register_verified_external_storage', {
       jobId,
     }),
+  restoreVerifiedArchive: (backupId: string) =>
+    invoke<ArchiveRestoreJob>('restore_verified_archive', { backupId }),
+  cancelArchiveRestore: () => invoke<void>('cancel_archive_restore'),
   testProjectBackupRestore: (jobId: string, restoreRoot: string) =>
     invoke<RestoreTestResult>('test_project_backup_restore', {
       jobId,

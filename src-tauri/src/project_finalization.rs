@@ -1,4 +1,5 @@
 use crate::{
+    backup::BackupManifest,
     catalogue::{Catalogue, IntegrityEvidence, MediaItem, ProjectRecord, TechnicalMetadata},
     fs_safe,
 };
@@ -481,6 +482,40 @@ pub fn verify_recovery_recording(
     Ok(path)
 }
 
+/// A portable identity is externally restorable only when its collected
+/// project-local recording is an exact member of the independently verified
+/// backup manifest.
+pub fn verified_external_media_ids(
+    metadata: &PortableProjectMetadata,
+    manifest: &BackupManifest,
+) -> Vec<String> {
+    let assets = manifest
+        .assets
+        .iter()
+        .map(|asset| (asset.relative_path.as_str(), asset))
+        .collect::<HashMap<_, _>>();
+    let mut ids = metadata
+        .media
+        .iter()
+        .filter_map(|portable| {
+            let recording =
+                metadata
+                    .finalization
+                    .collected_recordings
+                    .iter()
+                    .find(|recording| {
+                        recording.media_id == portable.id && recording.sha256 == portable.sha256
+                    })?;
+            let asset = assets.get(recording.project_relative_path.as_str())?;
+            (asset.size_bytes == portable.technical.size_bytes && asset.sha256 == portable.sha256)
+                .then(|| portable.id.clone())
+        })
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,5 +869,68 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_registration_includes_only_manifest_verified_recordings() {
+        let mut first = media("first", "hash-a", &["project-a"]);
+        first.technical.size_bytes = 4;
+        let mut second = media("second", "hash-b", &["project-a"]);
+        second.technical.size_bytes = 5;
+        let source = Catalogue {
+            media: vec![first, second],
+            projects: vec![project("project-a", true)],
+            ..Default::default()
+        };
+        let report = ProjectFinalizationReport {
+            project_id: "project-a".into(),
+            generated_at: "now".into(),
+            collected_recordings: vec![
+                CollectedRecording {
+                    media_id: "first".into(),
+                    project_relative_path: "Collected/first.mp4".into(),
+                    master_relative_path: "Master/first.mp4".into(),
+                    sha256: "hash-a".into(),
+                    size_bytes: 4,
+                    project_file_modified_millis: None,
+                    project_file_identity: "first-identity".into(),
+                },
+                CollectedRecording {
+                    media_id: "second".into(),
+                    project_relative_path: "Collected/second.mp4".into(),
+                    master_relative_path: "Master/second.mp4".into(),
+                    sha256: "hash-b".into(),
+                    size_bytes: 5,
+                    project_file_modified_millis: None,
+                    project_file_identity: "second-identity".into(),
+                },
+            ],
+            unresolved_dependencies: vec![],
+            missing_files: vec![],
+            shared_with_unfinished_projects: vec![],
+            issues: vec![],
+            premiere_evidence_state: "current".into(),
+            archive_complete: false,
+        };
+        let metadata = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            report,
+            BTreeMap::from([("device-a".into(), 1)]),
+            BTreeMap::new(),
+            &HashMap::new(),
+        );
+        let manifest = BackupManifest {
+            assets: vec![crate::backup::BackupAsset {
+                relative_path: "Collected/first.mp4".into(),
+                size_bytes: 4,
+                sha256: "hash-a".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            verified_external_media_ids(&metadata, &manifest),
+            vec!["first"]
+        );
     }
 }

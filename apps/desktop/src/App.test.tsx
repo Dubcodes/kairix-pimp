@@ -144,6 +144,12 @@ const mocks = vi.hoisted(() => ({
   verifyProjectBackup: vi.fn(),
   registerVerifiedExternalStorage: vi.fn(),
   testProjectBackupRestore: vi.fn(),
+  archiveRestoreJobs: [] as import('./bridge').ArchiveRestoreJob[],
+  initializeArchiveRestoreJobs: vi.fn(),
+  listArchiveRestoreJobs: vi.fn(),
+  restoreVerifiedArchive: vi.fn(),
+  cancelArchiveRestore: vi.fn(),
+  onArchiveRestoreJobsChanged: vi.fn(),
 }));
 
 vi.mock('./bridge', () => ({
@@ -244,6 +250,11 @@ vi.mock('./bridge', () => ({
     verifyProjectBackup: mocks.verifyProjectBackup,
     registerVerifiedExternalStorage: mocks.registerVerifiedExternalStorage,
     testProjectBackupRestore: mocks.testProjectBackupRestore,
+    initializeArchiveRestoreJobs: mocks.initializeArchiveRestoreJobs,
+    listArchiveRestoreJobs: mocks.listArchiveRestoreJobs,
+    restoreVerifiedArchive: mocks.restoreVerifiedArchive,
+    cancelArchiveRestore: mocks.cancelArchiveRestore,
+    onArchiveRestoreJobsChanged: mocks.onArchiveRestoreJobsChanged,
     openProjectFolder: mocks.openProjectFolder,
     revealProjectAsset: mocks.revealProjectAsset,
     rescan: mocks.rescan,
@@ -351,6 +362,77 @@ describe('native application integration', () => {
       screen.getByRole('button', { name: 'Open official Degoo web app' }),
     ).toBeTruthy();
   });
+
+  it('offers registered verified restoration by keyboard and retains external originals', async () => {
+    const backup: import('./bridge').BackupJob = {
+      schemaVersion: 1,
+      id: 'backup-a',
+      projectId: 'project-a',
+      projectName: 'Archive Project',
+      sourceRoot: 'C:\\Projects\\Archive',
+      destinationRoot: 'E:\\Backups',
+      generationPath: 'E:\\Backups\\generation-a',
+      generationRelativePath: 'generation-a',
+      destinationVolumeId: 'volume-e',
+      state: 'verified',
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:00:00Z',
+      filesCompleted: 1,
+      bytesCompleted: 4,
+      manifest: {
+        schemaVersion: 1,
+        backupId: 'backup-a',
+        projectId: 'project-a',
+        createdAt: '2026-12-04T00:00:00Z',
+        sourceFileCount: 1,
+        sourceBytes: 4,
+        collectionComplete: false,
+        assets: [],
+      },
+    };
+    mocks.backupJobs = [backup];
+    mocks.settings.externalStorageRegistrations = [
+      {
+        backupId: 'backup-a',
+        projectId: 'project-a',
+        generationPath: backup.generationPath,
+        destinationVolumeId: 'volume-e',
+        manifestSha256: 'manifest-hash',
+        verifiedAt: '2026-12-04T00:00:00Z',
+        mediaIds: ['media-a'],
+      },
+    ];
+    const restored: import('./bridge').ArchiveRestoreJob = {
+      schemaVersion: 1,
+      id: 'restore-a',
+      backupId: 'backup-a',
+      projectId: 'project-a',
+      state: 'completed',
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:01:00Z',
+      filesCompleted: 1,
+      bytesCompleted: 4,
+      bytesTotal: 4,
+      files: [],
+      issues: [],
+    };
+    mocks.archiveRestoreJobs = [restored];
+    mocks.restoreVerifiedArchive.mockResolvedValue(restored);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    const restore = await screen.findByRole('button', {
+      name: 'Restore to Master Bin',
+    });
+    restore.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.restoreVerifiedArchive).toHaveBeenCalledWith('backup-a'),
+    );
+    expect(
+      await screen.findByText(/External originals were retained/),
+    ).toBeVisible();
+  });
   it('previews date, 24-hour and 12-hour folder tokens', () => {
     const now = new Date(2026, 9, 23, 17, 42, 9);
     expect(datePatternPreview('yyyymmdd', now)).toBe('20261023');
@@ -424,6 +506,20 @@ describe('native application integration', () => {
     mocks.retryProjectBackup.mockReset();
     mocks.verifyProjectBackup.mockReset();
     mocks.testProjectBackupRestore.mockReset();
+    mocks.archiveRestoreJobs = [];
+    mocks.initializeArchiveRestoreJobs.mockReset();
+    mocks.initializeArchiveRestoreJobs.mockImplementation(
+      async () => mocks.archiveRestoreJobs,
+    );
+    mocks.listArchiveRestoreJobs.mockReset();
+    mocks.listArchiveRestoreJobs.mockImplementation(
+      async () => mocks.archiveRestoreJobs,
+    );
+    mocks.restoreVerifiedArchive.mockReset();
+    mocks.cancelArchiveRestore.mockReset();
+    mocks.cancelArchiveRestore.mockResolvedValue(undefined);
+    mocks.onArchiveRestoreJobsChanged.mockReset();
+    mocks.onArchiveRestoreJobsChanged.mockResolvedValue(() => undefined);
     mocks.clearCompletedIngestJobs.mockReset();
     mocks.clearCompletedIngestJobs.mockImplementation(
       async (jobId?: string) => {

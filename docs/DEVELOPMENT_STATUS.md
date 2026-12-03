@@ -15,6 +15,8 @@ Completed checkpoints in this milestone:
 - Metadata-first collected-media selection, reusable identity-bound hash evidence, cancellation and selected-project Premiere evidence checks.
 - Explicit verified recovery of missing catalogue identities plus available project-local thumbnail and hover-preview assets.
 - Device-local registration of freshly reverified external-drive generations and forward-compatible extension preservation.
+- Explicit **Restore to Master Bin** for content-verified registered recordings, with durable progress, cancellation, no-overwrite staging, independent SHA-256 verification, stable identity reuse and recoverable interruption journals.
+- Verified restoration of portable thumbnail/hover assets; missing, changed or conflicting derivatives remain review issues and do not roll back successfully restored recordings.
 - Compact Ingest controls and unobstructed Library scrub surfaces.
 - Permanent UI/UX standards and shared motion tokens.
 
@@ -22,8 +24,9 @@ Completed checkpoints in this milestone:
 
 - Finalization produces review evidence; it does not prove a self-contained archive or authorize cleanup. Missing, stale or incomplete Premiere evidence remains uncertain.
 - Automatic reindexing is bounded to previously indexed projects. Newly discovered project files still require Project inventory.
-- Explicit archive recovery can restore identity and metadata only from a hash-verified project-local recording; it does not copy media into Master Bin.
+- Catalogue recovery and Master Bin restoration are separate explicit operations: identity recovery is required before a registered external recording can be returned to its stable relative path.
 - External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved.
+- Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
 - Signed updater configuration, real installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
@@ -38,7 +41,7 @@ Completed checkpoints in this milestone:
 ## Development sequence
 
 1. Project finalization and portable archive metadata.
-2. Temporary storage management and verified restoration.
+2. Temporary storage management and verified restoration (code-complete; installed acceptance outstanding).
 3. Incremental backups and optional verified duplicate cleanup.
 4. Local processing infrastructure and resource-aware workers.
 5. Timestamped local transcription and paired-audio handling.
