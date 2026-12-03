@@ -1,6 +1,6 @@
 # Windows releases and signed updates
 
-Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Source `0.4.0` is the next Development candidate; public `v0.3.0` remains the current immutable Development release until 0.4 is reviewed and explicitly promoted.
+Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.4.0` is the current immutable Development release.
 
 ## Version and classification policy
 

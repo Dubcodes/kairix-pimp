@@ -6,6 +6,7 @@ mod fs_safe;
 mod media_availability;
 mod premiere_index;
 mod project_discovery;
+mod project_finalization;
 mod project_usage;
 mod resource_governor;
 
@@ -17,18 +18,21 @@ use catalogue::{
 #[cfg(test)]
 use chrono::TimeZone;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
+#[cfg(test)]
+use file_continuity::verify_staged_copy;
 use file_continuity::{
     evidence_for_handle, file_identity, hash_with_evidence, open_protected_read,
     open_validated_destination, remove_exact_source, validated_ingest_verification_mode,
     verify_approved_source_hash, verify_staged_handle, ContinuityEvidence,
 };
-#[cfg(test)]
-use file_continuity::verify_staged_copy;
-use premiere_index::PremiereProjectIndex;
-use project_usage::{ProjectUsageEvidence, ProjectUsageIndex};
 use media_availability::{
     AvailabilityScope, AvailabilityState, RefreshFinish, RefreshStart, ScanCondition,
 };
+use premiere_index::PremiereProjectIndex;
+use project_finalization::{
+    CollectionCandidate, PortableProjectMetadata, ProjectFinalizationReport,
+};
+use project_usage::{ProjectUsageEvidence, ProjectUsageIndex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -166,6 +170,7 @@ struct NativeState {
     integrity_cancelled: Mutex<HashSet<String>>,
     inventory_status: Mutex<Option<BackgroundOperation>>,
     project_inventory_status: Mutex<HashMap<String, BackgroundOperation>>,
+    project_index_write: Mutex<()>,
     project_discovery_active: Mutex<bool>,
     project_discovery_cancelled: Arc<AtomicBool>,
     project_discovery_status: Mutex<Option<BackgroundOperation>>,
@@ -447,6 +452,14 @@ struct ProjectUpdate {
     project_id: String,
     notes: String,
     tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectCompletionOutcome {
+    project: ProjectRecord,
+    report: ProjectFinalizationReport,
+    portable_metadata_path: String,
 }
 fn default_true() -> bool {
     true
@@ -1445,7 +1458,8 @@ fn replan_ingest_destinations_blocking(
             if let Some(relative_path) = selection_hashes.get(hash) {
                 inventory.disposition = "already-imported".into();
                 inventory.existing_relative_path = Some(relative_path.clone());
-                inventory.detail = Some("Duplicate recording within this approved selection".into());
+                inventory.detail =
+                    Some("Duplicate recording within this approved selection".into());
             } else {
                 let candidates = hash_index.get(hash).map(Vec::as_slice).unwrap_or(&[]);
                 let (disposition, media_id, relative_path, detail) = classify_global_duplicate(
@@ -2006,13 +2020,17 @@ fn snapshot_jobs(app: &AppHandle, state: &NativeState) -> Result<Vec<IngestJob>,
 }
 
 fn has_active_ingest(jobs: &[IngestJob]) -> bool {
-    jobs.iter()
-        .any(|job| {
-            matches!(
-                job.state.as_str(),
-                "queued" | "copying" | "verifying" | "reconciling" | "cleanup-revalidating" | "removing"
-            )
-        })
+    jobs.iter().any(|job| {
+        matches!(
+            job.state.as_str(),
+            "queued"
+                | "copying"
+                | "verifying"
+                | "reconciling"
+                | "cleanup-revalidating"
+                | "removing"
+        )
+    })
 }
 
 const UPDATE_OPERATION_BLOCKED: &str = "A verified update is being installed. Wait for the application to restart before starting another filesystem operation.";
@@ -2382,9 +2400,7 @@ fn save_settings(
         .unwrap()
         .invalidate_scope(availability_scope(&settings)?);
     if availability_scope_changed || settings.background_processing_paused {
-        state
-            .availability_cancelled
-            .store(true, Ordering::Release);
+        state.availability_cancelled.store(true, Ordering::Release);
     }
     configure_volume_governor(&state, &settings);
     let autostart_result = if settings.start_with_windows {
@@ -3200,10 +3216,7 @@ fn create_approved_inventory(
             file.detail =
                 Some("Source changed while the approved inventory was being built".into());
         } else {
-            let filename = source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
+            let filename = source.file_name().unwrap_or_default().to_string_lossy();
             let possible_matches =
                 possible_catalogue_matches(&catalogue, &filename, snapshot.length);
             if possible_matches > 0 {
@@ -3214,7 +3227,8 @@ fn create_approved_inventory(
         }
         if file.disposition != "attention" {
             let destination = fs_safe::resolve_for_create(&master, &file.planned_relative_path)?;
-            let unique = planned_destinations.insert(file.planned_relative_path.to_ascii_lowercase());
+            let unique =
+                planned_destinations.insert(file.planned_relative_path.to_ascii_lowercase());
             if destination.exists() || !unique {
                 let reason = if destination.exists() {
                     "A file already occupies the planned destination"
@@ -5135,7 +5149,10 @@ fn reconcile_cleanup_batch(
             ));
             continue;
         };
-        if volume_identity_for_path(&destination).ok().flatten().as_deref()
+        if volume_identity_for_path(&destination)
+            .ok()
+            .flatten()
+            .as_deref()
             != Some(expected_destination_volume)
         {
             result.issues.push(cleanup_issue(
@@ -5224,7 +5241,10 @@ fn reconcile_cleanup_batch(
             if entry.file_type().is_symlink() {
                 result.issues.push(cleanup_issue(
                     None,
-                    format!("Source tree contains a link or reparse candidate: {}", entry.path().display()),
+                    format!(
+                        "Source tree contains a link or reparse candidate: {}",
+                        entry.path().display()
+                    ),
                 ));
             } else if entry.file_type().is_file() {
                 match entry.path().canonicalize() {
@@ -5236,7 +5256,8 @@ fn reconcile_cleanup_batch(
                             expected: "Only files present in the approved inventory".into(),
                             observed: "An additional source file appeared after approval".into(),
                             reason: "Whole-batch source inventory changed".into(),
-                            action: "Retain the card and run a new source review before cleanup.".into(),
+                            action: "Retain the card and run a new source review before cleanup."
+                                .into(),
                         });
                     }
                     Err(error) => result.issues.push(cleanup_issue(
@@ -5302,11 +5323,19 @@ fn prepare_cleanup_acceptance_fixture(
         .into_iter()
         .find(|volume| {
             let root = PathBuf::from(&volume.root_path);
-            fs_safe::within(&root, &selected) && volume.identity == volume_identity_for_path(&selected).ok().flatten().unwrap_or_default()
+            fs_safe::within(&root, &selected)
+                && volume.identity
+                    == volume_identity_for_path(&selected)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
         })
         .ok_or("The selected folder is not on a currently identified Windows removable volume")?;
 
-    let app_data = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
     let workspace = app_data.join("cleanup-acceptance-workspace");
     let master = workspace.join("Master Bin");
     let projects = workspace.join("Working Projects");
@@ -5413,7 +5442,12 @@ fn validate_cleanup_acceptance_job(
     if roots.len() != 1 {
         return Err("Acceptance cleanup requires exactly one fixture root".into());
     }
-    let root = roots.into_iter().next().unwrap().canonicalize().map_err(|error| error.to_string())?;
+    let root = roots
+        .into_iter()
+        .next()
+        .unwrap()
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
     let manifest: CleanupAcceptanceManifest = read_json(&root.join(CLEANUP_ACCEPTANCE_MANIFEST))?;
     if manifest.schema_version != 1 || Uuid::parse_str(&manifest.fixture_id).is_err() {
         return Err("The cleanup acceptance manifest is invalid or unsupported".into());
@@ -5506,7 +5540,8 @@ fn validate_cleanup_acceptance_job(
         if eligible != expected_file.removable
             || file.size_bytes != expected_file.size_bytes
             || file.verified_sha256.as_deref() != Some(expected_file.sha256.as_str())
-            || file.source_volume_identity.as_deref() != Some(manifest.source_volume_identity.as_str())
+            || file.source_volume_identity.as_deref()
+                != Some(manifest.source_volume_identity.as_str())
         {
             return Err(format!("Acceptance fixture evidence changed: {relative}"));
         }
@@ -5719,10 +5754,15 @@ fn execute_cleanup_removals(
             }
             job.state = "removing".into();
             job.cleanup_state = "removing".into();
-            let target = job.files.iter_mut().find(|target| target.id == file.id).unwrap();
+            let target = job
+                .files
+                .iter_mut()
+                .find(|target| target.id == file.id)
+                .unwrap();
             target.cleanup_state = "intent-persisted".into();
             target.cleanup_intent_id = Some(intent_id.clone());
-            target.cleanup_detail = Some("Removal intent persisted before filesystem operation".into());
+            target.cleanup_detail =
+                Some("Removal intent persisted before filesystem operation".into());
             job.updated_at = Utc::now().to_rfc3339();
             Ok(())
         })?;
@@ -5736,17 +5776,26 @@ fn execute_cleanup_removals(
                 let job = jobs.iter_mut().find(|job| job.id == job_id).unwrap();
                 job.state = "needs-attention".into();
                 job.cleanup_state = "blocked".into();
-                let target = job.files.iter_mut().find(|target| target.id == file.id).unwrap();
+                let target = job
+                    .files
+                    .iter_mut()
+                    .find(|target| target.id == file.id)
+                    .unwrap();
                 target.cleanup_state = "blocked".into();
                 target.cleanup_detail = Some(error.clone());
-                job.cleanup_issues.push(cleanup_issue(Some(&file), error.clone()));
+                job.cleanup_issues
+                    .push(cleanup_issue(Some(&file), error.clone()));
                 Ok(())
             })?;
             return Err(error);
         }
         mutate_jobs(app, state, |jobs| {
             let job = jobs.iter_mut().find(|job| job.id == job_id).unwrap();
-            let target = job.files.iter_mut().find(|target| target.id == file.id).unwrap();
+            let target = job
+                .files
+                .iter_mut()
+                .find(|target| target.id == file.id)
+                .unwrap();
             target.cleanup_state = "removed".into();
             target.cleanup_detail = Some("Approved source file removal observed complete".into());
             job.updated_at = Utc::now().to_rfc3339();
@@ -5806,9 +5855,8 @@ fn run_cleanup_phase(app: &AppHandle, state: &NativeState, job_id: &str) -> Resu
     mutate_jobs(app, state, |jobs| {
         let job = jobs.iter_mut().find(|job| job.id == job_id).unwrap();
         for file in &mut job.files {
-            file.cleanup_destination_bytes_read = file
-                .cleanup_destination_bytes_read
-                .saturating_add(
+            file.cleanup_destination_bytes_read =
+                file.cleanup_destination_bytes_read.saturating_add(
                     reconciliation
                         .destination_bytes_read
                         .get(&file.id)
@@ -6601,10 +6649,7 @@ fn start_ingest(
         }
         .into(),
         cleanup_issues: Vec::new(),
-        cleanup_scope_complete: plan
-            .sources
-            .iter()
-            .all(|source| Path::new(source).is_dir()),
+        cleanup_scope_complete: plan.sources.iter().all(|source| Path::new(source).is_dir()),
         cleanup_report_path: None,
     };
     mutate_jobs(&app, &state, |jobs| {
@@ -6671,7 +6716,10 @@ fn update_cleanup_authorization(
         );
     }
     if job.cleanup_authorization_locked_revision.is_some()
-        || matches!(job.cleanup_state.as_str(), "cleanup-revalidating" | "removing")
+        || matches!(
+            job.cleanup_state.as_str(),
+            "cleanup-revalidating" | "removing"
+        )
     {
         return Err(
             "Cleanup authorization is locked because native cleanup revalidation has begun".into(),
@@ -6731,7 +6779,12 @@ fn mark_active_jobs_interrupted(jobs: &mut [IngestJob]) {
     for job in jobs {
         if matches!(
             job.state.as_str(),
-            "queued" | "copying" | "verifying" | "reconciling" | "cleanup-revalidating" | "removing"
+            "queued"
+                | "copying"
+                | "verifying"
+                | "reconciling"
+                | "cleanup-revalidating"
+                | "removing"
         ) {
             job.state = "interrupted".into();
             job.current_file = None;
@@ -6765,9 +6818,11 @@ where
                 .ok()
                 .and_then(|root| root.canonicalize().ok());
             let same_volume = root.as_ref().is_some_and(|root| {
-                file.source_volume_identity.as_deref().is_some_and(|expected| {
-                    volume_identity_for_path(root).ok().flatten().as_deref() == Some(expected)
-                })
+                file.source_volume_identity
+                    .as_deref()
+                    .is_some_and(|expected| {
+                        volume_identity_for_path(root).ok().flatten().as_deref() == Some(expected)
+                    })
             });
             let source_observation = observe(Path::new(&file.source_path));
             let confirmed_absent = source_observation
@@ -7319,6 +7374,15 @@ fn prepare_project_manifest(
         project_object.insert("tags".into(), serde_json::json!(project.tags));
         project_object.insert("mediaIds".into(), serde_json::json!(project.media_ids));
         project_object.insert("createdAt".into(), serde_json::json!(project.created_at));
+        project_object.insert(
+            "completedAt".into(),
+            serde_json::json!(project.completed_at),
+        );
+        project_object.insert("reopenedAt".into(), serde_json::json!(project.reopened_at));
+        project_object.insert(
+            "archiveVerifiedAt".into(),
+            serde_json::json!(project.archive_verified_at),
+        );
     } else {
         object.insert("id".into(), serde_json::json!(project.id));
         object.insert("name".into(), serde_json::json!(project.name));
@@ -7327,6 +7391,15 @@ fn prepare_project_manifest(
         object.insert("tags".into(), serde_json::json!(project.tags));
         object.insert("mediaIds".into(), serde_json::json!(project.media_ids));
         object.insert("createdAt".into(), serde_json::json!(project.created_at));
+        object.insert(
+            "completedAt".into(),
+            serde_json::json!(project.completed_at),
+        );
+        object.insert("reopenedAt".into(), serde_json::json!(project.reopened_at));
+        object.insert(
+            "archiveVerifiedAt".into(),
+            serde_json::json!(project.archive_verified_at),
+        );
     }
     let changed = original.as_ref() != Some(&value);
     Ok((manifest_path, value, changed))
@@ -7700,9 +7773,54 @@ struct ReturnedProjectDiscoveryResult {
     folders_inspected: usize,
     manifests_found: usize,
     reassociated: usize,
+    metadata_restored: usize,
     conflicts: usize,
     issues: Vec<String>,
     cancelled: bool,
+}
+
+fn portable_metadata_restoration_events(
+    directory: &Path,
+    expected_project_id: &str,
+    catalogue: &Catalogue,
+) -> Result<(usize, Vec<CatalogueEvent>), String> {
+    let metadata = load_portable_project_metadata(directory)?;
+    if metadata.project.id != expected_project_id {
+        return Err(format!(
+            "Portable project metadata belongs to {}, not {expected_project_id}",
+            metadata.project.id
+        ));
+    }
+    let patches = project_finalization::restoration_patches(&metadata, catalogue);
+    let restored = patches.len();
+    let mut events = Vec::new();
+    for patch in patches {
+        if !patch.tags_to_add.is_empty() {
+            events.push(CatalogueEvent::MediaTagsAdded {
+                media_id: patch.media_id.clone(),
+                values: patch.tags_to_add,
+            });
+        }
+        if !patch.projects_to_add.is_empty() {
+            events.push(CatalogueEvent::MediaProjectsAdded {
+                media_id: patch.media_id.clone(),
+                values: patch.projects_to_add,
+            });
+        }
+        if let Some(value) = patch.notes_if_empty {
+            events.push(CatalogueEvent::MediaNotesSet {
+                media_id: patch.media_id.clone(),
+                value,
+            });
+        }
+        if patch.favourite_if_false {
+            events.push(CatalogueEvent::MediaFavouriteSet {
+                media_id: patch.media_id,
+                value: true,
+            });
+        }
+    }
+    Ok((restored, events))
 }
 
 fn premiere_index_snapshot_is_current(
@@ -7734,29 +7852,87 @@ fn premiere_index_snapshot_is_current(
     modified == index.source_modified_millis
 }
 
+const MAX_AUTOMATIC_PROJECT_REINDEXES: usize = 4;
+
+fn refresh_changed_premiere_indexes(
+    app: &AppHandle,
+    settings: &DeviceSettings,
+    catalogue: &Catalogue,
+    limit: usize,
+) -> Result<usize, String> {
+    let state = app.state::<NativeState>();
+    let _index_guard = state.project_index_write.lock().unwrap();
+    let mut refreshed = 0;
+    for project in &catalogue.projects {
+        if refreshed >= limit {
+            break;
+        }
+        let index_path = premiere_index_path(app, &project.id)?;
+        let Ok(previous) = read_json::<PremiereProjectIndex>(&index_path) else {
+            continue;
+        };
+        if premiere_index_snapshot_is_current(settings, &project.id, &previous) {
+            continue;
+        }
+        let Ok(directory) = resolve_known_project_directory(settings, &project.id) else {
+            continue;
+        };
+        let Ok(source) = fs_safe::resolve_existing(&directory, &previous.source_relative_path)
+        else {
+            continue;
+        };
+        refreshed += 1;
+        let Ok(mut index) = premiere_index::index_project(
+            &source,
+            &previous.source_relative_path,
+            Utc::now().to_rfc3339(),
+        ) else {
+            // Keep the last positive index as historical evidence. A later
+            // bounded pass may retry the changed file; failure never becomes
+            // a current absence claim.
+            continue;
+        };
+        premiere_index::carry_forward_historical_evidence(&mut index, &previous);
+        associate_premiere_media(&mut index, &directory, settings, catalogue);
+        write_json(&index_path, &index)?;
+    }
+    Ok(refreshed)
+}
+
 #[tauri::command]
-fn list_project_usage_evidence(app: AppHandle) -> Result<Vec<ProjectUsageEvidence>, String> {
-    let settings = load_settings_file(&app)?;
-    let catalogue = load_catalogue_file(&settings)?;
-    let indexes = catalogue
-        .projects
-        .iter()
-        .filter_map(|project| {
-            let path = premiere_index_path(&app, &project.id).ok()?;
-            read_json::<PremiereProjectIndex>(&path).ok().map(|index| {
-                let current_snapshot =
-                    premiere_index_snapshot_is_current(&settings, &project.id, &index);
-                (
-                    project.id.clone(),
-                    ProjectUsageIndex {
-                        index,
-                        current_snapshot,
-                    },
-                )
+async fn list_project_usage_evidence(app: AppHandle) -> Result<Vec<ProjectUsageEvidence>, String> {
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = load_settings_file(&worker_app)?;
+        let catalogue = load_catalogue_file(&settings)?;
+        let _ = refresh_changed_premiere_indexes(
+            &worker_app,
+            &settings,
+            &catalogue,
+            MAX_AUTOMATIC_PROJECT_REINDEXES,
+        )?;
+        let indexes = catalogue
+            .projects
+            .iter()
+            .filter_map(|project| {
+                let path = premiere_index_path(&worker_app, &project.id).ok()?;
+                read_json::<PremiereProjectIndex>(&path).ok().map(|index| {
+                    let current_snapshot =
+                        premiere_index_snapshot_is_current(&settings, &project.id, &index);
+                    (
+                        project.id.clone(),
+                        ProjectUsageIndex {
+                            index,
+                            current_snapshot,
+                        },
+                    )
+                })
             })
-        })
-        .collect();
-    Ok(project_usage::classify_project_usage(&catalogue, &indexes))
+            .collect();
+        Ok(project_usage::classify_project_usage(&catalogue, &indexes))
+    })
+    .await
+    .map_err(|error| format!("Saved-project reindex worker failed: {error}"))?
 }
 
 fn reconcile_returned_project_candidates(
@@ -7783,7 +7959,11 @@ fn reconcile_returned_project_candidates(
             ));
             continue;
         }
-        if !catalogue.projects.iter().any(|project| project.id == project_id) {
+        if !catalogue
+            .projects
+            .iter()
+            .any(|project| project.id == project_id)
+        {
             result.issues.push(format!(
                 "Returned manifest {project_id} has no known catalogue project"
             ));
@@ -7831,7 +8011,9 @@ fn reconcile_returned_project_candidates(
 }
 
 #[tauri::command]
-async fn discover_returned_projects(app: AppHandle) -> Result<ReturnedProjectDiscoveryResult, String> {
+async fn discover_returned_projects(
+    app: AppHandle,
+) -> Result<ReturnedProjectDiscoveryResult, String> {
     let state = app.state::<NativeState>();
     {
         let mut active = state.project_discovery_active.lock().unwrap();
@@ -7988,12 +8170,65 @@ async fn discover_returned_projects(app: AppHandle) -> Result<ReturnedProjectDis
                     return Ok(ReturnedProjectDiscoveryResult {
                         folders_inspected: result.folders_inspected,
                         manifests_found: result.manifests_found,
-                        issues: vec!["Returned-project discovery was cancelled before settings were changed".into()],
+                        issues: vec![
+                            "Returned-project discovery was cancelled before settings were changed"
+                                .into(),
+                        ],
                         cancelled: true,
                         ..Default::default()
                     });
                 }
                 write_json_if_changed(&settings_path(&app)?, &settings)?;
+            }
+            if state.project_discovery_cancelled.load(Ordering::Acquire) {
+                return Ok(ReturnedProjectDiscoveryResult {
+                    folders_inspected: result.folders_inspected,
+                    manifests_found: result.manifests_found,
+                    issues: vec![
+                        "Returned-project discovery was cancelled before metadata restoration"
+                            .into(),
+                    ],
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            let mut restoration_events = Vec::new();
+            for candidate in &candidates {
+                let mapping_matches = settings
+                    .project_paths
+                    .get(&candidate.project_id)
+                    .and_then(|configured| {
+                        fs_safe::resolve_project_directory(
+                            &current_root,
+                            Path::new(configured),
+                            false,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|directory| directory == candidate.directory);
+                if !mapping_matches {
+                    continue;
+                }
+                match portable_metadata_restoration_events(
+                    &candidate.directory,
+                    &candidate.project_id,
+                    &catalogue,
+                ) {
+                    Ok((restored, events)) => {
+                        result.metadata_restored += restored;
+                        restoration_events.extend(events);
+                    }
+                    Err(error) if error.contains("Cannot inspect portable project metadata") => {}
+                    Err(error) => {
+                        result.issues.push(error);
+                    }
+                }
+            }
+            if !restoration_events.is_empty() {
+                let _catalogue_guard = state.catalogue_write.lock().unwrap();
+                append_events(&settings, restoration_events)?;
+            }
+            if result.reassociated > 0 || result.metadata_restored > 0 {
                 let _ = app.emit("catalogue-changed", ());
             }
             result
@@ -8034,6 +8269,18 @@ fn project_from_manifest(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("1970-01-01T00:00:00Z")
             .into(),
+        completed_at: project_value
+            .get("completedAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        reopened_at: project_value
+            .get("reopenedAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        archive_verified_at: project_value
+            .get("archiveVerifiedAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -8281,6 +8528,9 @@ fn create_project(
             notes: String::new(),
             tags: vec![],
             created_at: Utc::now().to_rfc3339(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         });
     validate_project_reassociation(&settings, &project.id, &directory, manifest_id.as_deref())?;
     let already_registered = catalogue
@@ -8620,6 +8870,8 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
             let relative = inventory.main_premiere_project.clone().unwrap_or_default();
             match parsed_index {
                 Ok(mut index) => {
+                    let native_state = app.state::<NativeState>();
+                    let _index_guard = native_state.project_index_write.lock().unwrap();
                     let path = premiere_index_path(&app, &project_id)?;
                     if path.is_file() {
                         if let Ok(previous) = read_json::<PremiereProjectIndex>(&path) {
@@ -8667,6 +8919,326 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
             .remove(&operation_id);
     }
     result
+}
+
+fn is_project_collection_candidate(asset: &ProjectAsset) -> bool {
+    let extension = Path::new(&asset.relative_path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "mp4"
+            | "mov"
+            | "mxf"
+            | "mkv"
+            | "avi"
+            | "wav"
+            | "aif"
+            | "aiff"
+            | "mp3"
+            | "flac"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "tif"
+            | "tiff"
+    )
+}
+
+fn project_dependency_report(
+    directory: &Path,
+    index: Option<&PremiereProjectIndex>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut unresolved = Vec::new();
+    let mut missing = Vec::new();
+    let mut issues = Vec::new();
+    let Some(index) = index else {
+        issues
+            .push("No saved Premiere index is available; dependency evidence is incomplete".into());
+        return (unresolved, missing, issues);
+    };
+    if index.status != "supported" || !index.current_evidence_complete {
+        issues.push(format!(
+            "Saved Premiere index is {}; current dependency evidence is incomplete",
+            index.status
+        ));
+    }
+    for reference in &index.media_references {
+        if reference.evidence == "previously-referenced-in-saved-project" {
+            continue;
+        }
+        let raw = PathBuf::from(&reference.path);
+        let path = if raw.is_absolute() {
+            raw
+        } else {
+            if let Err(error) = fs_safe::validate_relative(&reference.path) {
+                unresolved.push(format!("{} ({error})", reference.path));
+                continue;
+            }
+            let candidate = directory.join(raw);
+            match fs::metadata(&candidate) {
+                Ok(_) => match fs_safe::resolve_existing(directory, &reference.path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        unresolved.push(format!("{} ({error})", reference.path));
+                        continue;
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(reference.path.clone());
+                    continue;
+                }
+                Err(error) => {
+                    unresolved.push(format!("{} ({error})", reference.path));
+                    continue;
+                }
+            }
+        };
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                if reference.media_id.is_none() {
+                    unresolved.push(reference.path.clone());
+                }
+            }
+            Ok(_) => unresolved.push(format!("{} is not a regular file", reference.path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(reference.path.clone())
+            }
+            Err(error) => unresolved.push(format!("{} ({error})", reference.path)),
+        }
+    }
+    unresolved.sort();
+    unresolved.dedup();
+    missing.sort();
+    missing.dedup();
+    (unresolved, missing, issues)
+}
+
+fn load_portable_project_metadata(directory: &Path) -> Result<PortableProjectMetadata, String> {
+    let path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
+    let metadata = fs::metadata(&path)
+        .map_err(|error| format!("Cannot inspect portable project metadata: {error}"))?;
+    if !metadata.is_file() || metadata.len() > project_finalization::MAX_PORTABLE_METADATA_BYTES {
+        return Err("Portable project metadata is not a bounded regular file".into());
+    }
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("Cannot read portable project metadata: {error}"))?;
+    let value: PortableProjectMetadata = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Portable project metadata is invalid: {error}"))?;
+    if value.schema_version != project_finalization::PORTABLE_METADATA_SCHEMA_VERSION {
+        return Err(format!(
+            "Portable project metadata schema {} is unsupported",
+            value.schema_version
+        ));
+    }
+    Ok(value)
+}
+
+fn finalization_report_for_project(
+    app: &AppHandle,
+    catalogue: &Catalogue,
+    project: &ProjectRecord,
+    directory: &Path,
+) -> Result<ProjectFinalizationReport, String> {
+    let inventory = inventory_project_directory(&project.id, &project.name, directory)?;
+    let candidates = inventory
+        .items
+        .iter()
+        .filter(|asset| is_project_collection_candidate(asset))
+        .map(|asset| {
+            Ok(CollectionCandidate {
+                path: fs_safe::resolve_existing(directory, &asset.relative_path)?,
+                relative_path: asset.relative_path.clone(),
+                size_bytes: asset.size_bytes,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let state = app.state::<NativeState>();
+    let (collected_recordings, mut issues) =
+        project_finalization::match_collected_recordings(&candidates, catalogue, |candidate| {
+            let before = fs_safe::snapshot(&candidate.path)?;
+            if before.length != candidate.size_bytes {
+                return Err("File changed after project inventory".into());
+            }
+            let volume_id = volume_resource_id(&candidate.path)?;
+            let mut permit = state.volume_governor.acquire(
+                resource_governor::Request::new(
+                    format!("Project finalization: {}", candidate.relative_path),
+                    resource_governor::PRIORITY_EXPLICIT_SCAN,
+                    false,
+                    vec![resource_governor::VolumeNeed::read(volume_id.clone())],
+                ),
+                || false,
+            )?;
+            let hash = sha256(&candidate.path).map_err(|error| {
+                permit.record_error(error.clone());
+                error
+            })?;
+            permit.add_bytes_for(&volume_id, before.length, 0);
+            if fs_safe::snapshot(&candidate.path).ok().as_ref() != Some(&before) {
+                return Err("File changed while content identity was calculated".into());
+            }
+            Ok(hash)
+        });
+    let index = premiere_index_path(app, &project.id)
+        .ok()
+        .and_then(|path| read_json::<PremiereProjectIndex>(&path).ok());
+    let (unresolved_dependencies, missing_files, dependency_issues) =
+        project_dependency_report(directory, index.as_ref());
+    issues.extend(dependency_issues);
+    issues.sort();
+    issues.dedup();
+    Ok(ProjectFinalizationReport {
+        project_id: project.id.clone(),
+        generated_at: Utc::now().to_rfc3339(),
+        shared_with_unfinished_projects: project_finalization::shared_with_unfinished_projects(
+            &project.id,
+            &collected_recordings,
+            catalogue,
+        ),
+        collected_recordings,
+        unresolved_dependencies,
+        missing_files,
+        issues,
+        // Completion records user intent. Archive verification remains a
+        // separate future state and is never inferred here.
+        archive_complete: false,
+    })
+}
+
+#[tauri::command]
+async fn set_project_completion(
+    app: AppHandle,
+    project_id: String,
+    completed: bool,
+) -> Result<ProjectCompletionOutcome, String> {
+    let initial_settings = load_settings_file(&app)?;
+    let initial_catalogue = load_catalogue_file(&initial_settings)?;
+    let initial_project = initial_catalogue
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .cloned()
+        .ok_or("Unknown project")?;
+    let initial_directory = resolve_known_project_directory(&initial_settings, &project_id)?;
+    let catalogue_root = catalogue_dir(&initial_settings)?;
+    let initial_signature = catalogue::event_signature(&catalogue_root)?;
+
+    let report = if completed {
+        let worker_app = app.clone();
+        let worker_settings = initial_settings.clone();
+        let worker_catalogue = initial_catalogue.clone();
+        let worker_project = initial_project.clone();
+        let worker_directory = initial_directory.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = refresh_changed_premiere_indexes(
+                &worker_app,
+                &worker_settings,
+                &worker_catalogue,
+                MAX_AUTOMATIC_PROJECT_REINDEXES,
+            )?;
+            finalization_report_for_project(
+                &worker_app,
+                &worker_catalogue,
+                &worker_project,
+                &worker_directory,
+            )
+        })
+        .await
+        .map_err(|error| format!("Project finalization worker failed: {error}"))??
+    } else {
+        load_portable_project_metadata(&initial_directory)
+            .map(|metadata| metadata.finalization)
+            .unwrap_or(ProjectFinalizationReport {
+                project_id: project_id.clone(),
+                generated_at: Utc::now().to_rfc3339(),
+                collected_recordings: vec![],
+                unresolved_dependencies: vec![],
+                missing_files: vec![],
+                shared_with_unfinished_projects: vec![],
+                issues: vec![
+                    "Project reopened; no prior portable finalization report was available".into(),
+                ],
+                archive_complete: false,
+            })
+    };
+
+    let state = app.state::<NativeState>();
+    let _manifest_guard = state.project_manifest_write.lock().unwrap();
+    let settings = load_settings_file(&app)?;
+    let directory = resolve_known_project_directory(&settings, &project_id)?;
+    if directory != initial_directory
+        || catalogue::event_signature(&catalogue_dir(&settings)?)? != initial_signature
+    {
+        return Err(
+            "Project or catalogue state changed during finalization; no completion state was saved"
+                .into(),
+        );
+    }
+    let catalogue = {
+        let _catalogue_guard = state.catalogue_write.lock().unwrap();
+        load_catalogue_file(&settings)?
+    };
+    let mut project = catalogue
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .cloned()
+        .ok_or("Unknown project")?;
+    let now = Utc::now().to_rfc3339();
+    project_finalization::apply_completion_state(&mut project, completed, now);
+    persist_project_manifest_intents(
+        &project_manifest_sync_path(&app)?,
+        [(
+            project.id.clone(),
+            Some(directory.to_string_lossy().into_owned()),
+        )],
+    )?;
+    {
+        let _catalogue_guard = state.catalogue_write.lock().unwrap();
+        append_events(
+            &settings,
+            vec![CatalogueEvent::ProjectUpserted {
+                project: project.clone(),
+            }],
+        )?;
+    }
+    let next = load_catalogue_file(&settings)?;
+    let metadata = project_finalization::build_portable_metadata(&project, &next, report.clone());
+    let metadata_path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
+    if let Err(error) = write_json(&metadata_path, &metadata) {
+        let rollback = {
+            let _catalogue_guard = state.catalogue_write.lock().unwrap();
+            append_events(
+                &settings,
+                vec![CatalogueEvent::ProjectUpserted {
+                    project: initial_project,
+                }],
+            )
+        };
+        return match rollback {
+            Ok(()) => Err(format!(
+                "Portable finalization metadata could not be saved, so the project status change was rolled back: {error}"
+            )),
+            Err(rollback_error) => Err(format!(
+                "Portable finalization metadata could not be saved after the project event, and recovery also failed. Retry project synchronization before continuing: {error}; recovery: {rollback_error}"
+            )),
+        };
+    }
+    let _ = reconcile_project_manifests(
+        &app,
+        &settings,
+        &next,
+        std::iter::empty::<(String, Option<String>)>(),
+    )?;
+    let _ = app.emit("catalogue-changed", ());
+    Ok(ProjectCompletionOutcome {
+        project,
+        report,
+        portable_metadata_path: project_finalization::PORTABLE_METADATA_FILENAME.into(),
+    })
 }
 
 fn update_project_inventory_operation(
@@ -8755,8 +9327,7 @@ fn evidence_matches(
                 && evidence.observed_modified_millis == observed_modified_millis
                 && evidence.observed_sha256.as_deref() == observed_sha256
                 && evidence.needs_review == needs_review
-                && evidence.verification_method.as_deref().unwrap_or("deep")
-                    == verification_method
+                && evidence.verification_method.as_deref().unwrap_or("deep") == verification_method
         })
 }
 
@@ -9371,7 +9942,7 @@ fn verify_media_integrity(
         Ok(hash) => hash,
         Err(error) => {
             if !error.contains("cancelled safely") {
-            volume_permit.record_error(error.clone());
+                volume_permit.record_error(error.clone());
             }
             return Err(error);
         }
@@ -9638,14 +10209,23 @@ fn approve_media_relocation(
         }
         let snapshot = fs_safe::snapshot(&destination)?;
         if snapshot.length != item.technical.size_bytes {
-            return Err(format!("{} changed size since review", item.original_filename));
+            return Err(format!(
+                "{} changed size since review",
+                item.original_filename
+            ));
         }
         let observed_sha256 = sha256(&destination)?;
         if !observed_sha256.eq_ignore_ascii_case(&item.sha256) {
-            return Err(format!("{} no longer matches its stored SHA-256", item.original_filename));
+            return Err(format!(
+                "{} no longer matches its stored SHA-256",
+                item.original_filename
+            ));
         }
         if fs_safe::snapshot(&destination)? != snapshot {
-            return Err(format!("{} changed during relocation approval", item.original_filename));
+            return Err(format!(
+                "{} changed during relocation approval",
+                item.original_filename
+            ));
         }
         volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
         events.push(CatalogueEvent::MediaRelocated {
@@ -9781,10 +10361,7 @@ fn valid_cached_thumbnail(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !metadata.file_type().is_file()
-        || metadata.len() < 4
-        || metadata.len() > 10 * 1024 * 1024
-    {
+    if !metadata.file_type().is_file() || metadata.len() < 4 || metadata.len() > 10 * 1024 * 1024 {
         return false;
     }
     let Ok(mut file) = File::open(path) else {
@@ -11816,7 +12393,9 @@ fn validated_cleanup_reveal_path(
     if let Ok(path) = fs_safe::resolve_existing(&root, relative) {
         return Ok(path);
     }
-    let parent = Path::new(relative).parent().unwrap_or_else(|| Path::new(""));
+    let parent = Path::new(relative)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
     if parent.as_os_str().is_empty() {
         Ok(root)
     } else {
@@ -11933,8 +12512,7 @@ fn open_support_link(app: AppHandle, destination: String) -> Result<(), String> 
 }
 
 fn approved_public_installer_url(url: &str) -> bool {
-    const PREFIX: &str =
-        "https://github.com/Dubcodes/kairix-pimp/releases/download/";
+    const PREFIX: &str = "https://github.com/Dubcodes/kairix-pimp/releases/download/";
     let Some(relative) = url.strip_prefix(PREFIX) else {
         return false;
     };
@@ -11952,7 +12530,11 @@ fn approved_public_installer_url(url: &str) -> bool {
         && tag
             .bytes()
             .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'.' | b'-'))
-        && filename == format!("Kairix-PIMP-Light-{}-Windows-x64-Setup-Unsigned.exe", &tag[1..])
+        && filename
+            == format!(
+                "Kairix-PIMP-Light-{}-Windows-x64-Setup-Unsigned.exe",
+                &tag[1..]
+            )
         && filename
             .bytes()
             .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'.' | b'-'))
@@ -13321,6 +13903,7 @@ pub fn run() {
             create_project,
             retry_project_synchronization,
             inventory_project,
+            set_project_completion,
             initialize_backup_jobs,
             list_backup_jobs,
             start_project_backup,
@@ -13377,6 +13960,49 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_dependency_report_distinguishes_missing_and_unsafe_paths() {
+        let root = temporary("project-finalization-dependencies");
+        fs::write(root.join("present.mov"), b"synthetic").unwrap();
+        let index = PremiereProjectIndex {
+            parser_version: premiere_index::PARSER_VERSION.into(),
+            status: "supported".into(),
+            current_evidence_complete: true,
+            media_references: vec![
+                premiere_index::PremiereMediaReference {
+                    path: "present.mov".into(),
+                    evidence: "imported-in-saved-project".into(),
+                    media_id: None,
+                    sequence_ids: vec![],
+                    timeline_placements: 0,
+                },
+                premiere_index::PremiereMediaReference {
+                    path: "missing.mov".into(),
+                    evidence: "imported-in-saved-project".into(),
+                    media_id: None,
+                    sequence_ids: vec![],
+                    timeline_placements: 0,
+                },
+                premiere_index::PremiereMediaReference {
+                    path: "../outside.mov".into(),
+                    evidence: "imported-in-saved-project".into(),
+                    media_id: None,
+                    sequence_ids: vec![],
+                    timeline_placements: 0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (unresolved, missing, issues) = project_dependency_report(&root, Some(&index));
+        assert!(unresolved.iter().any(|value| value == "present.mov"));
+        assert!(unresolved
+            .iter()
+            .any(|value| value.starts_with("../outside.mov")));
+        assert_eq!(missing, vec!["missing.mov"]);
+        assert!(issues.is_empty());
+    }
 
     #[test]
     fn cleanup_acceptance_requires_an_independent_matching_trust_record() {
@@ -13820,10 +14446,7 @@ mod tests {
             length: snapshot.length + 1,
             modified_millis: snapshot.modified_millis,
         };
-        assert_ne!(
-            fingerprint,
-            playback_proxy_fingerprint(&item, &changed)
-        );
+        assert_ne!(fingerprint, playback_proxy_fingerprint(&item, &changed));
         assert!(playback_proxy_path(&root, &item, &fingerprint)
             .file_name()
             .unwrap()
@@ -14778,7 +15401,10 @@ mod tests {
             ),
             1
         );
-        assert_ne!(sha256(&changed_same_size).unwrap(), catalogue.media[0].sha256);
+        assert_ne!(
+            sha256(&changed_same_size).unwrap(),
+            catalogue.media[0].sha256
+        );
 
         // Identical bytes under another name are deliberately not discovered
         // as duplicates until the copy-time content hash exists.
@@ -15004,7 +15630,10 @@ mod tests {
         retained.media_id = "support-media".into();
         retained.source_path = support.to_string_lossy().into_owned();
         retained.source_relative_path = "clip.xml".into();
-        retained.destination_path = master.join("20261125/clip.xml").to_string_lossy().into_owned();
+        retained.destination_path = master
+            .join("20261125/clip.xml")
+            .to_string_lossy()
+            .into_owned();
         retained.relative_path = "20261125/clip.xml".into();
         retained.original_filename = "clip.xml".into();
         retained.media_kind = "sidecar".into();
@@ -15044,7 +15673,9 @@ mod tests {
         assert!(deep.issues.is_empty());
         assert!(deep.destination_bytes_read.is_empty());
         job.files[0].duplicate_existing_relative_path = Some("20261125/clip.mp4".into());
-        assert!(reconcile_cleanup_batch(&job, &settings, &catalogue).issues.is_empty());
+        assert!(reconcile_cleanup_batch(&job, &settings, &catalogue)
+            .issues
+            .is_empty());
         std::thread::sleep(StdDuration::from_millis(5));
         fs::write(&destination, b"recording").unwrap();
         let targeted = reconcile_cleanup_batch(&job, &settings, &catalogue);
@@ -15102,13 +15733,7 @@ mod tests {
         fs::write(&source, b"expected").unwrap();
         let modified = fs_safe::snapshot(&source).unwrap().modified_millis;
         let identity = file_identity(&source).unwrap();
-        assert!(remove_exact_source(
-            &source,
-            8,
-            modified,
-            "wrong-file-identity"
-        )
-        .is_err());
+        assert!(remove_exact_source(&source, 8, modified, "wrong-file-identity").is_err());
         assert!(source.exists());
         remove_exact_source(&source, 8, modified, &identity).unwrap();
         assert!(!source.exists());
@@ -15120,7 +15745,7 @@ mod tests {
         let root = temporary("cleanup-reveal");
         let card = root.join("card");
         let master = root.join("master");
-        fs::create_dir_all(card.join("DCIM")) .unwrap();
+        fs::create_dir_all(card.join("DCIM")).unwrap();
         fs::create_dir_all(master.join("20261125")).unwrap();
         let source = card.join("DCIM/clip.mp4");
         let destination = master.join("20261125/clip.mp4");
@@ -15310,9 +15935,15 @@ mod tests {
         let source_hash = format!("{:x}", hasher.finalize());
 
         let deep_started = Instant::now();
-        assert_eq!(verify_staged_copy(&staged, size_bytes, &source_hash, "deep").unwrap(), size_bytes);
+        assert_eq!(
+            verify_staged_copy(&staged, size_bytes, &source_hash, "deep").unwrap(),
+            size_bytes
+        );
         let deep_reread_millis = deep_started.elapsed().as_millis() as u64;
-        assert_eq!(verify_staged_copy(&staged, size_bytes, &source_hash, "fast").unwrap(), 0);
+        assert_eq!(
+            verify_staged_copy(&staged, size_bytes, &source_hash, "fast").unwrap(),
+            0
+        );
 
         let journal = root.join("benchmark-journal.json");
         let journal_started = Instant::now();
@@ -17189,6 +17820,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-22T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         assert!(write_project_manifest(&root, &project, &[]).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
@@ -17221,6 +17855,9 @@ mod tests {
             notes: "notes".into(),
             tags: vec!["tag".into()],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         write_project_manifest(&root, &project, &[]).unwrap();
         let value: serde_json::Value = read_json(&path).unwrap();
@@ -17309,8 +17946,7 @@ mod tests {
         fs::create_dir_all(&second_return).unwrap();
         let second_return = second_return.canonicalize().unwrap();
         let mut second_settings = DeviceSettings::default();
-        second_settings.working_projects_path =
-            second_projects_root.to_string_lossy().into_owned();
+        second_settings.working_projects_path = second_projects_root.to_string_lossy().into_owned();
         let second_state = root.join("second-device-manifest-sync.json");
         assert_eq!(
             project_identity_for_directory(
@@ -17355,6 +17991,9 @@ mod tests {
             notes: "newer manual notes".into(),
             tags: vec!["reviewed".into()],
             created_at: "2026-01-01T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let catalogue = Catalogue {
             projects: vec![project.clone()],
@@ -17372,7 +18011,10 @@ mod tests {
             std::slice::from_ref(&candidate),
         );
         assert_eq!(first.reassociated, 1);
-        assert_eq!(settings.project_paths["project-a"], returned.to_string_lossy());
+        assert_eq!(
+            settings.project_paths["project-a"],
+            returned.to_string_lossy()
+        );
         assert_eq!(catalogue.projects[0].name, "Newer catalogue title");
         assert_eq!(catalogue.projects[0].notes, "newer manual notes");
 
@@ -17427,6 +18069,9 @@ mod tests {
                 notes: String::new(),
                 tags: vec![],
                 created_at: String::new(),
+                completed_at: None,
+                reopened_at: None,
+                archive_verified_at: None,
             })
             .collect();
         let catalogue = Catalogue {
@@ -17539,6 +18184,9 @@ mod tests {
             notes: "newer project notes".into(),
             tags: vec!["retained".into()],
             created_at: "2026-11-25T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let thumbnail_ref = "preserved.jpg";
         catalogue::append(
@@ -17574,8 +18222,14 @@ mod tests {
             .iter()
             .find(|item| item.id == "stable-video-id")
             .unwrap();
-        assert_eq!(projected_video.attached_audio_id.as_deref(), Some("stable-audio-id"));
-        assert_eq!(projected_video.thumbnail_path.as_deref(), Some(thumbnail_ref));
+        assert_eq!(
+            projected_video.attached_audio_id.as_deref(),
+            Some("stable-audio-id")
+        );
+        assert_eq!(
+            projected_video.thumbnail_path.as_deref(),
+            Some(thumbnail_ref)
+        );
         let mut availability = AvailabilityState::default();
         availability.reconcile_catalogue(
             AvailabilityScope::new(master.clone(), catalogue_root.clone()),
@@ -17595,7 +18249,10 @@ mod tests {
         );
         assert_eq!(
             availability.finish(initial_scan, initial_started),
-            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+            RefreshFinish::Applied {
+                changed: true,
+                condition: ScanCondition::Accessible
+            }
         );
 
         fs::rename(master.join("20261125"), &away).unwrap();
@@ -17610,10 +18267,19 @@ mod tests {
         );
         assert_eq!(
             availability.finish(first_scan, first_started),
-            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+            RefreshFinish::Applied {
+                changed: true,
+                condition: ScanCondition::Accessible
+            }
         );
-        assert_eq!(availability.entry("stable-video-id").unwrap().observation, media_availability::AvailabilityObservation::ConfirmedMissing);
-        assert_eq!(availability.entry("stable-audio-id").unwrap().observation, media_availability::AvailabilityObservation::ConfirmedMissing);
+        assert_eq!(
+            availability.entry("stable-video-id").unwrap().observation,
+            media_availability::AvailabilityObservation::ConfirmedMissing
+        );
+        assert_eq!(
+            availability.entry("stable-audio-id").unwrap().observation,
+            media_availability::AvailabilityObservation::ConfirmedMissing
+        );
 
         let restarted_projection = catalogue::load(&catalogue_root).unwrap();
         assert_eq!(restarted_projection.media.len(), 2);
@@ -17626,7 +18292,10 @@ mod tests {
         assert_eq!(restarted_video.notes, "keep description");
         assert!(restarted_video.favourite);
         assert_eq!(restarted_video.project_ids, vec!["project-a"]);
-        assert_eq!(restarted_video.thumbnail_path.as_deref(), Some(thumbnail_ref));
+        assert_eq!(
+            restarted_video.thumbnail_path.as_deref(),
+            Some(thumbnail_ref)
+        );
         assert!(thumbnail.is_file());
         assert!(hover_manifest.is_file());
 
@@ -17642,9 +18311,15 @@ mod tests {
         );
         assert_eq!(
             availability.finish(return_scan, return_started),
-            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+            RefreshFinish::Applied {
+                changed: true,
+                condition: ScanCondition::Accessible
+            }
         );
-        assert_eq!(availability.entry("stable-video-id").unwrap().observation, media_availability::AvailabilityObservation::Available);
+        assert_eq!(
+            availability.entry("stable-video-id").unwrap().observation,
+            media_availability::AvailabilityObservation::Available
+        );
         let final_projection = catalogue::load(&catalogue_root).unwrap();
         assert_eq!(final_projection.media.len(), 2);
         assert_eq!(
@@ -17687,6 +18362,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-28T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let event = |device: &str, sequence: u64, event: CatalogueEvent| catalogue::EventEnvelope {
             schema_version: catalogue::EVENT_SCHEMA_VERSION,
@@ -18129,6 +18807,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let source = root.join("source.mp4");
         fs::write(&source, b"synthetic").unwrap();
@@ -18220,6 +18901,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let catalogue = Catalogue {
             projects: vec![project.clone()],
@@ -18276,6 +18960,9 @@ mod tests {
                 notes: String::new(),
                 tags: vec![],
                 created_at: "2026-10-27T00:00:00Z".into(),
+                completed_at: None,
+                reopened_at: None,
+                archive_verified_at: None,
             }],
             ..Default::default()
         };
@@ -18332,6 +19019,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let catalogue = Catalogue {
             projects: vec![project],
@@ -18395,6 +19085,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let reconcile_called = AtomicBool::new(false);
         let result = commit_project_creation_with(
@@ -18444,6 +19137,9 @@ mod tests {
                 notes: String::new(),
                 tags: vec![],
                 created_at: "2026-10-27T00:00:00Z".into(),
+                completed_at: None,
+                reopened_at: None,
+                archive_verified_at: None,
             }],
             ..Default::default()
         };

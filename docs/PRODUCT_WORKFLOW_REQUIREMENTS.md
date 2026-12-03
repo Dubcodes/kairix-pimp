@@ -35,10 +35,12 @@ These are implementation claims backed by automated tests; installed production-
 - Temporary absence/return: a single-flight background worker snapshots availability state, performs bounded metadata-only path checks outside shared locks, rejects stale results, cancels on shutdown and backs off when storage is unavailable. Device-local recording/folder indications distinguish intentional temporary absence. Same-path return keeps the existing stable record; different-path return remains explicit relocation review. There is no destructive offload operation.
 - Completed-project restoration foundation: bounded top-level `.pimp-project.json` discovery automatically rebinds a known stable project when its prior local folder is unavailable, including a changed Working Projects root/folder name. Live/duplicate identity conflicts fail closed, repeated scans are idempotent and no Premiere file is rewritten. Complete archived-media restoration remains staged.
 - Project usage: Library filtering distinguishes no known current association, unverified manual association, verified saved-bin import and verified timeline use per selected project. Historical/partial/unsupported saved-project evidence is retained without fabricating an unused claim.
+- Project completion: projects can be marked completed and reopened. Completion performs a bounded refresh of changed saved-project indexes, reports content-identified collected media, unresolved/missing dependencies and media shared with unfinished projects, and writes versioned portable metadata. Completion is explicitly not archive verification or cleanup eligibility.
+- Returned-project metadata: after manifest-proven reassociation, additive metadata restoration requires both the same stable media ID and SHA-256. It never overwrites nonempty notes or removes current metadata.
 
 ## Future planned functionality
 
-- **Mark as completed**, supported Premiere collection detection, dependency verification and project finalization.
+- Complete archive-independence verification and supported Premiere collection/export integration; current completion reports evidence but does not claim a self-contained archive.
 - Protection of footage used by unfinished projects and optional removal of verified redundant Master Bin copies/empty directories.
 - PIMP-managed collection, offload/restore, Master Bin mirror, incremental backup history and supported online backup providers.
 - Full-edition transcription, summaries, visual/audio observations, searchable evidence and storyteller workflows.

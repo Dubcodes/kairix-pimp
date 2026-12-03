@@ -12,6 +12,7 @@ import {
   Archive,
   ArrowLeft,
   ArrowUp,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock3,
@@ -28,6 +29,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   SlidersHorizontal,
@@ -61,6 +63,7 @@ import {
   type PendingVerificationItem,
   type RelocationReview,
   type ProjectInventory,
+  type ProjectCompletionOutcome,
   type ProjectUsageEvidence,
   type ProjectRecord,
   type ProvisionalMetadataPatch,
@@ -157,6 +160,70 @@ const enrichmentVideoType = (fileType: string) =>
     'braw',
   ].includes(fileType.toLocaleLowerCase());
 
+function ProjectFinalizationSummary({
+  outcome,
+}: {
+  outcome: ProjectCompletionOutcome;
+}) {
+  const report = outcome.report;
+  return (
+    <section
+      className="project-finalization-report"
+      aria-label="Project finalization report"
+    >
+      <div className="section-head">
+        <div>
+          <h3>Finalization report</h3>
+          <span>
+            Portable evidence: {outcome.portableMetadataPath} · archive
+            verification remains incomplete
+          </span>
+        </div>
+      </div>
+      <div className="project-summary-grid">
+        <div>
+          <span>Collected recordings</span>
+          <strong>{report.collectedRecordings.length}</strong>
+        </div>
+        <div>
+          <span>Unresolved dependencies</span>
+          <strong>{report.unresolvedDependencies.length}</strong>
+        </div>
+        <div>
+          <span>Missing files</span>
+          <strong>{report.missingFiles.length}</strong>
+        </div>
+        <div>
+          <span>Shared with active projects</span>
+          <strong>{report.sharedWithUnfinishedProjects.length}</strong>
+        </div>
+      </div>
+      {(report.issues.length > 0 ||
+        report.unresolvedDependencies.length > 0 ||
+        report.missingFiles.length > 0) && (
+        <details>
+          <summary>Review incomplete evidence</summary>
+          <ul>
+            {[
+              ...report.issues,
+              ...report.unresolvedDependencies.map(
+                (value) => `Unresolved: ${value}`,
+              ),
+              ...report.missingFiles.map((value) => `Missing: ${value}`),
+            ].map((value) => (
+              <li key={value}>{value}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      <p className="project-finalization-safety">
+        Completion records workflow intent only. It does not verify an
+        independent archive and never authorizes deletion.
+      </p>
+    </section>
+  );
+}
+
 const keyboardInputOwner = (target: EventTarget | null) => {
   const selector = [
     'input',
@@ -228,6 +295,9 @@ export function App() {
   const [projectInventory, setProjectInventory] = useState<ProjectInventory>();
   const [projectInventoryLoading, setProjectInventoryLoading] = useState(false);
   const [projectInventoryError, setProjectInventoryError] = useState('');
+  const [projectCompletionBusy, setProjectCompletionBusy] = useState<string>();
+  const [projectCompletionOutcome, setProjectCompletionOutcome] =
+    useState<ProjectCompletionOutcome>();
   const [selectedPremiereSequenceId, setSelectedPremiereSequenceId] =
     useState<string>();
   const [projectMediaQuery, setProjectMediaQuery] = useState('');
@@ -404,6 +474,11 @@ export function App() {
   }>();
   const [folderContextMenu, setFolderContextMenu] = useState<{
     folder: string;
+    x: number;
+    y: number;
+  }>();
+  const [projectContextMenu, setProjectContextMenu] = useState<{
+    projectId: string;
     x: number;
     y: number;
   }>();
@@ -1126,10 +1201,10 @@ export function App() {
       try {
         const result = await desktopBridge.discoverReturnedProjects();
         if (disposed) return;
-        if (result.reassociated > 0) {
+        if (result.reassociated > 0 || result.metadataRestored > 0) {
           await refresh();
           setMessage(
-            `${result.reassociated} returned project folder${result.reassociated === 1 ? '' : 's'} reconnected to existing project identities.`,
+            `${result.reassociated} returned project folder${result.reassociated === 1 ? '' : 's'} reconnected; ${result.metadataRestored} unchanged media record${result.metadataRestored === 1 ? '' : 's'} recovered portable metadata.`,
           );
         } else if (result.conflicts > 0) {
           const detail = result.issues[0];
@@ -1285,6 +1360,11 @@ export function App() {
   const selectedProject = catalogue.projects.find(
     (project) => project.id === selectedProjectId,
   );
+  const projectContextMenuProject = projectContextMenu
+    ? catalogue.projects.find(
+        (project) => project.id === projectContextMenu.projectId,
+      )
+    : undefined;
   const selectedProjectSyncIssue = catalogue.issues?.find(
     (issue) =>
       issue.code === 'project-manifest-pending' &&
@@ -1826,10 +1906,11 @@ export function App() {
     viewerMediaId,
   ]);
   useEffect(() => {
-    if (!contextMenu && !folderContextMenu) return;
+    if (!contextMenu && !folderContextMenu && !projectContextMenu) return;
     const close = () => {
       setContextMenu(undefined);
       setFolderContextMenu(undefined);
+      setProjectContextMenu(undefined);
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') close();
@@ -1840,7 +1921,7 @@ export function App() {
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', closeOnEscape);
     };
-  }, [contextMenu, folderContextMenu]);
+  }, [contextMenu, folderContextMenu, projectContextMenu]);
   const saveConfiguration = async () => {
     setError('');
     setBusy(true);
@@ -2765,6 +2846,36 @@ export function App() {
       setError(errorText(reason));
     } finally {
       setBusy(false);
+    }
+  };
+  const changeProjectCompletion = async (
+    project: ProjectRecord,
+    completed: boolean,
+  ) => {
+    setProjectContextMenu(undefined);
+    setProjectCompletionBusy(project.id);
+    setError('');
+    setMessage(
+      completed
+        ? 'Reviewing saved-project dependencies and content-identical collected media…'
+        : 'Reopening project…',
+    );
+    try {
+      const outcome = await desktopBridge.setProjectCompletion(
+        project.id,
+        completed,
+      );
+      setProjectCompletionOutcome(outcome);
+      await refresh();
+      setMessage(
+        completed
+          ? 'Project marked completed. Archive completeness remains unverified and no media was moved or deleted.'
+          : 'Project reopened. Previous finalization evidence was retained.',
+      );
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setProjectCompletionBusy(undefined);
     }
   };
   const refreshProjectInventory = async (projectId: string) => {
@@ -5993,30 +6104,32 @@ export function App() {
                             }
                             allowBackgroundPreparation={activeJobs.length === 0}
                           />
-                          <input
-                            className="media-select"
-                            type="checkbox"
-                            draggable={false}
-                            checked={selected.includes(item.id)}
-                            aria-label={`Select ${item.originalFilename}`}
-                            onPointerDown={(event) => event.stopPropagation()}
-                            onMouseDown={(event) => event.stopPropagation()}
-                            onClick={(event) => event.stopPropagation()}
-                            onKeyDown={(event) => event.stopPropagation()}
-                            onChange={() => {
-                              setContextMenu(undefined);
-                              selectRecording(item.id, {
-                                toggle: true,
-                                range: false,
-                              });
-                            }}
-                          />
-                          <span>
-                            {duration(item.technical.durationSeconds)}
-                          </span>
                         </div>
                         <div className="card-body">
-                          <strong>{item.originalFilename}</strong>
+                          <div className="media-card-heading">
+                            <input
+                              className="media-select"
+                              type="checkbox"
+                              draggable={false}
+                              checked={selected.includes(item.id)}
+                              aria-label={`Select ${item.originalFilename}`}
+                              onPointerDown={(event) => event.stopPropagation()}
+                              onMouseDown={(event) => event.stopPropagation()}
+                              onClick={(event) => event.stopPropagation()}
+                              onKeyDown={(event) => event.stopPropagation()}
+                              onChange={() => {
+                                setContextMenu(undefined);
+                                selectRecording(item.id, {
+                                  toggle: true,
+                                  range: false,
+                                });
+                              }}
+                            />
+                            <strong>{item.originalFilename}</strong>
+                            <small>
+                              {duration(item.technical.durationSeconds)}
+                            </small>
+                          </div>
                           {item.favourite && (
                             <span className="favourite" aria-label="Favourite">
                               <Star size={13} fill="currentColor" /> Favourite
@@ -6763,7 +6876,7 @@ export function App() {
             )}
           </>
         ) : view === 'Ingest' ? (
-          <section className="ingest">
+          <section className="ingest compact-ingest">
             <div className="drop">
               <button
                 type="button"
@@ -6840,13 +6953,11 @@ export function App() {
                   </div>
                 </div>
               )}
-              <UploadCloud size={42} />
+              <UploadCloud size={32} />
               <h2>Drop camera media here</h2>
               <p>
-                Files and recursive folders are copied through private staging,
-                checked using the selected verification strength, and atomically
-                promoted without overwrite. Sources remain unchanged during
-                ingest.
+                Choose files, folders, or a detected card. Sources remain
+                unchanged.
               </p>
               <div className="button-row">
                 <button onClick={addFiles}>Choose files</button>
@@ -7014,23 +7125,14 @@ export function App() {
               )}
             </div>
             <div className="mode">
-              <h3>Destination date for this ingest</h3>
-              <p>
-                Your persistent mode is{' '}
-                <b>
-                  {settings.ingestDateOrganization === 'today'
-                    ? "today's date"
-                    : 'original file dates'}
-                </b>
-                .
-              </p>
-              <fieldset className="ingest-date-choices">
-                <legend>Choose once for this batch</legend>
+              <h3>Ingest options</h3>
+              <fieldset className="ingest-date-choices segmented-control">
+                <legend>Destination date</legend>
                 {[
-                  ['today', 'Today'],
+                  ['today', "Use today's date"],
                   ['yesterday', 'Yesterday'],
                   ['choose', 'Choose date'],
-                  ['original-file-dates', 'Use clip date'],
+                  ['original-file-dates', 'Use original file dates'],
                 ].map(([value, label]) => (
                   <label key={value}>
                     <input
@@ -7063,14 +7165,9 @@ export function App() {
                 onCreate={(label) => ({ id: label, label })}
                 placeholder="Search or create batch tags…"
               />
-              <small>
-                These tags are added to eligible video, audio and image
-                recordings. You can still add file-specific tags while the job
-                is running.
-              </small>
-              <fieldset className="ingest-verification-choices">
+              <fieldset className="ingest-verification-choices segmented-control">
                 <legend>Verification strength</legend>
-                <label>
+                <label title="Hash while copying and validate the flushed staged length. A later Deep pass can strengthen assurance.">
                   <input
                     type="radio"
                     name="ingest-verification-mode"
@@ -7080,11 +7177,7 @@ export function App() {
                   />{' '}
                   Fast
                 </label>
-                <small>
-                  Retains the source SHA-256 while copying and validates the
-                  completed staged file without rereading all destination bytes.
-                </small>
-                <label>
+                <label title="Independently reread and SHA-256 verify staged destination bytes before promotion.">
                   <input
                     type="radio"
                     name="ingest-verification-mode"
@@ -7094,12 +7187,15 @@ export function App() {
                   />{' '}
                   Deep
                 </label>
-                <small>
-                  Independently rereads and SHA-256 verifies every staged
-                  destination before promotion. This remains the compatibility
-                  default.
-                </small>
               </fieldset>
+              <details className="compact-help">
+                <summary>Verification details</summary>
+                <p>
+                  Fast retains the copy-stream source SHA-256 and records lower
+                  assurance. Deep independently rereads staged destination bytes
+                  before promotion and remains the compatibility default.
+                </p>
+              </details>
               {conflicts.length > 0 && (
                 <div className="conflict-list">
                   <strong>Resolve filename conflicts</strong>
@@ -7160,12 +7256,12 @@ export function App() {
                 />{' '}
                 Automatically delete ingested files from SD card
               </label>
-              <small>
+              <small className="ingest-cleanup-warning">
                 Irreversible cleanup is a separate whole-batch phase. Fast mode
                 does not independently reread destination content.{' '}
                 {cleanupAcceptanceMode
                   ? 'This separately identified acceptance build can remove only the generated, manifest-verified fixture from its original removable volume.'
-                  : 'This ordinary build records your job-specific authorization and reconciliation result but never removes source files.'}
+                  : 'Production source deletion is unavailable. This ordinary build records review evidence but never removes source files.'}
               </small>
               <button
                 className="primary"
@@ -7230,7 +7326,9 @@ export function App() {
                       ? 'Folder unavailable'
                       : selectedProjectSyncIssue
                         ? 'Manifest synchronization pending'
-                        : 'Ready'}
+                        : selectedProject.completedAt
+                          ? 'Completed · archive not verified'
+                          : 'Active'}
                   </strong>
                 </div>
                 <div>
@@ -7290,6 +7388,27 @@ export function App() {
                   <RefreshCw aria-hidden="true" size={15} />{' '}
                   {projectInventoryLoading ? 'Scanning…' : 'Refresh inventory'}
                 </button>
+                <button
+                  type="button"
+                  disabled={projectCompletionBusy === selectedProject.id}
+                  onClick={() =>
+                    void changeProjectCompletion(
+                      selectedProject,
+                      !selectedProject.completedAt,
+                    )
+                  }
+                >
+                  {selectedProject.completedAt ? (
+                    <>
+                      <RotateCcw aria-hidden="true" size={15} /> Reopen project
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 aria-hidden="true" size={15} /> Mark as
+                      completed
+                    </>
+                  )}
+                </button>
                 {selectedProjectSyncIssue && (
                   <button
                     type="button"
@@ -7310,6 +7429,11 @@ export function App() {
                   Project folder unavailable: {projectInventoryError}. The
                   Library remains available.
                 </div>
+              )}
+              {projectCompletionOutcome?.project.id === selectedProject.id && (
+                <ProjectFinalizationSummary
+                  outcome={projectCompletionOutcome}
+                />
               )}
 
               <section className="project-info-editor">
@@ -7976,8 +8100,49 @@ export function App() {
                     <div key={project.id}>
                       <button
                         type="button"
-                        className="project-card-open"
+                        className={`project-card-open ${project.completedAt ? 'completed' : ''}`}
                         onClick={() => openProject(project)}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          setProjectContextMenu({
+                            projectId: project.id,
+                            x: Math.max(
+                              8,
+                              Math.min(event.clientX, window.innerWidth - 250),
+                            ),
+                            y: Math.max(
+                              8,
+                              Math.min(event.clientY, window.innerHeight - 180),
+                            ),
+                          });
+                        }}
+                        onKeyDown={(event) => {
+                          if (
+                            event.key !== 'ContextMenu' &&
+                            !(event.shiftKey && event.key === 'F10')
+                          )
+                            return;
+                          event.preventDefault();
+                          const bounds =
+                            event.currentTarget.getBoundingClientRect();
+                          setProjectContextMenu({
+                            projectId: project.id,
+                            x: Math.max(
+                              8,
+                              Math.min(
+                                bounds.left + 24,
+                                window.innerWidth - 250,
+                              ),
+                            ),
+                            y: Math.max(
+                              8,
+                              Math.min(
+                                bounds.top + 24,
+                                window.innerHeight - 180,
+                              ),
+                            ),
+                          });
+                        }}
                       >
                         <strong>{project.name}</strong>
                         <small>{project.workingDirectory}</small>
@@ -7987,6 +8152,11 @@ export function App() {
                             catalogue.media,
                           )}{' '}
                           assigned recordings
+                        </span>
+                        <span>
+                          {project.completedAt
+                            ? 'Completed · archive verification pending'
+                            : 'Active project'}
                         </span>
                       </button>
                       {syncIssue && (
@@ -8007,6 +8177,48 @@ export function App() {
                   );
                 })}
               </div>
+              {projectCompletionOutcome && !selectedProject && (
+                <ProjectFinalizationSummary
+                  outcome={projectCompletionOutcome}
+                />
+              )}
+              {projectContextMenu && projectContextMenuProject && (
+                <div
+                  className="context-menu"
+                  role="menu"
+                  aria-label="Project context menu"
+                  style={{
+                    left: projectContextMenu.x,
+                    top: projectContextMenu.y,
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={
+                      projectCompletionBusy === projectContextMenuProject.id
+                    }
+                    onClick={() =>
+                      void changeProjectCompletion(
+                        projectContextMenuProject,
+                        !projectContextMenuProject.completedAt,
+                      )
+                    }
+                  >
+                    {projectContextMenuProject.completedAt ? (
+                      <>
+                        <RotateCcw aria-hidden="true" size={14} /> Reopen
+                        project
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 aria-hidden="true" size={14} /> Mark as
+                        completed
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </section>
           )
         ) : (

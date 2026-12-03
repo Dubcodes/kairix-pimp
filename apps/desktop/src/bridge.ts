@@ -102,9 +102,33 @@ export interface ReturnedProjectDiscoveryResult {
   foldersInspected: number;
   manifestsFound: number;
   reassociated: number;
+  metadataRestored: number;
   conflicts: number;
   issues: string[];
   cancelled: boolean;
+}
+export interface ProjectFinalizationReport {
+  projectId: string;
+  generatedAt: string;
+  collectedRecordings: Array<{
+    mediaId: string;
+    projectRelativePath: string;
+    masterRelativePath: string;
+    sha256: string;
+  }>;
+  unresolvedDependencies: string[];
+  missingFiles: string[];
+  sharedWithUnfinishedProjects: Array<{
+    mediaId: string;
+    unfinishedProjectIds: string[];
+  }>;
+  issues: string[];
+  archiveComplete: false;
+}
+export interface ProjectCompletionOutcome {
+  project: ProjectRecord;
+  report: ProjectFinalizationReport;
+  portableMetadataPath: string;
 }
 export interface ProjectUsageEvidence {
   projectId: string;
@@ -179,6 +203,9 @@ export interface ProjectRecord {
   notes: string;
   tags: string[];
   createdAt: string;
+  completedAt?: string;
+  reopenedAt?: string;
+  archiveVerifiedAt?: string;
 }
 export interface ProjectAsset {
   relativePath: string;
@@ -842,6 +869,11 @@ export const desktopBridge = {
     }),
   inventoryProject: (projectId: string) =>
     invoke<ProjectInventory>('inventory_project', { projectId }),
+  setProjectCompletion: (projectId: string, completed: boolean) =>
+    invoke<ProjectCompletionOutcome>('set_project_completion', {
+      projectId,
+      completed,
+    }),
   initializeBackupJobs: () => invoke<BackupJob[]>('initialize_backup_jobs'),
   listBackupJobs: () => invoke<BackupJob[]>('list_backup_jobs'),
   startProjectBackup: (projectId: string, destinationRoot: string) =>

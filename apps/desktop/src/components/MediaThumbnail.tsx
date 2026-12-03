@@ -455,11 +455,9 @@ export function MediaThumbnail({
         <span className="file-kind">{fileType.toUpperCase()}</span>
       )}
       {preview && (
-        <span
-          className="preview-ready-indicator"
-          title="Scrubbable preview ready"
-          aria-label="Scrubbable preview ready"
-        />
+        <span className="sr-only" aria-label="Scrubbable preview ready">
+          Scrubbable preview ready
+        </span>
       )}
       {!preview && previewStored && (
         <span className="sr-only">

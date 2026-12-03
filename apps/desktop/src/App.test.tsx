@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -118,6 +119,7 @@ const mocks = vi.hoisted(() => ({
   installApprovedBetaUpdate: vi.fn(),
   retryProjectSynchronization: vi.fn(),
   inventoryProject: vi.fn(),
+  setProjectCompletion: vi.fn(),
   updateProject: vi.fn(),
   openProjectFolder: vi.fn(),
   revealProjectAsset: vi.fn(),
@@ -229,6 +231,7 @@ vi.mock('./bridge', () => ({
     createProject: vi.fn(),
     retryProjectSynchronization: mocks.retryProjectSynchronization,
     inventoryProject: mocks.inventoryProject,
+    setProjectCompletion: mocks.setProjectCompletion,
     initializeBackupJobs: mocks.initializeBackupJobs,
     listBackupJobs: mocks.listBackupJobs,
     startProjectBackup: mocks.startProjectBackup,
@@ -437,6 +440,7 @@ describe('native application integration', () => {
       foldersInspected: 0,
       manifestsFound: 0,
       reassociated: 0,
+      metadataRestored: 0,
       conflicts: 0,
       issues: [],
       cancelled: false,
@@ -576,6 +580,7 @@ describe('native application integration', () => {
     mocks.retryProjectSynchronization.mockReset();
     mocks.retryProjectSynchronization.mockResolvedValue([]);
     mocks.inventoryProject.mockReset();
+    mocks.setProjectCompletion.mockReset();
     mocks.updateProject.mockReset();
     mocks.updateProject.mockImplementation(async () => mocks.catalogue);
     mocks.openProjectFolder.mockReset();
@@ -861,6 +866,113 @@ describe('native application integration', () => {
     expect(
       await screen.findByText('Project manifest synchronization completed.'),
     ).toBeVisible();
+  });
+
+  it('marks projects from the keyboard-accessible context menu and shows safety evidence', async () => {
+    const project = {
+      id: 'project-a',
+      name: 'Final Cut',
+      workingDirectory: 'C:\\Projects\\Final Cut',
+      mediaIds: [],
+      notes: '',
+      tags: [],
+      createdAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.catalogue = {
+      media: [],
+      projects: [project],
+      updatedAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.setProjectCompletion.mockResolvedValue({
+      project: { ...project, completedAt: '2026-12-03T01:00:00Z' },
+      portableMetadataPath: '.pimp-project-metadata.json',
+      report: {
+        projectId: 'project-a',
+        generatedAt: '2026-12-03T01:00:00Z',
+        collectedRecordings: [],
+        unresolvedDependencies: ['offline.mov'],
+        missingFiles: [],
+        sharedWithUnfinishedProjects: [],
+        issues: [],
+        archiveComplete: false,
+      },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Projects' }));
+    const card = screen.getByRole('button', { name: /Final Cut/ });
+    card.focus();
+    await user.keyboard('{Shift>}{F10}{/Shift}');
+    const menu = screen.getByRole('menu', { name: 'Project context menu' });
+    await user.click(
+      within(menu).getByRole('menuitem', { name: /Mark as completed/ }),
+    );
+    await waitFor(() =>
+      expect(mocks.setProjectCompletion).toHaveBeenCalledWith(
+        'project-a',
+        true,
+      ),
+    );
+    expect(
+      await screen.findByRole('region', {
+        name: 'Project finalization report',
+      }),
+    ).toBeVisible();
+    expect(screen.getByText(/never authorizes deletion/i)).toBeVisible();
+  });
+
+  it('reopens completed projects without implying archive or cleanup state', async () => {
+    const project = {
+      id: 'project-a',
+      name: 'Completed Cut',
+      workingDirectory: 'C:\\Projects\\Completed Cut',
+      mediaIds: [],
+      notes: '',
+      tags: [],
+      createdAt: '2026-12-02T00:00:00Z',
+      completedAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.catalogue = {
+      media: [],
+      projects: [project],
+      updatedAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.setProjectCompletion.mockResolvedValue({
+      project: {
+        ...project,
+        completedAt: undefined,
+        reopenedAt: '2026-12-03T02:00:00Z',
+      },
+      portableMetadataPath: '.pimp-project-metadata.json',
+      report: {
+        projectId: 'project-a',
+        generatedAt: '2026-12-03T00:00:00Z',
+        collectedRecordings: [],
+        unresolvedDependencies: [],
+        missingFiles: [],
+        sharedWithUnfinishedProjects: [],
+        issues: [],
+        archiveComplete: false,
+      },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Projects' }));
+    const card = screen.getByRole('button', { name: /Completed Cut/ });
+    card.focus();
+    await user.keyboard('{Shift>}{F10}{/Shift}');
+    await user.click(
+      within(
+        screen.getByRole('menu', { name: 'Project context menu' }),
+      ).getByRole('menuitem', { name: /Reopen project/ }),
+    );
+    await waitFor(() =>
+      expect(mocks.setProjectCompletion).toHaveBeenCalledWith(
+        'project-a',
+        false,
+      ),
+    );
+    expect(screen.getByText(/never authorizes deletion/i)).toBeVisible();
   });
 
   it('opens a read-only project workspace and manages linked logical recordings', async () => {
@@ -1917,8 +2029,8 @@ describe('native application integration', () => {
   });
 
   it.each([
-    ['today', 'Today'],
-    ['original-file-dates', 'Use clip date'],
+    ['today', "Use today's date"],
+    ['original-file-dates', 'Use original file dates'],
   ] as const)(
     'keeps all one-off date choices consistent when the saved mode is %s',
     async (savedMode, initialLabel) => {
@@ -1981,14 +2093,16 @@ describe('native application integration', () => {
           '2026-10-31',
         ),
       );
-      await user.click(screen.getByRole('radio', { name: 'Use clip date' }));
+      await user.click(
+        screen.getByRole('radio', { name: 'Use original file dates' }),
+      );
       await waitFor(() =>
         expect(mocks.replanIngestDestinations).toHaveBeenLastCalledWith(
           expect.any(String),
           'original-file-dates',
         ),
       );
-      await user.click(screen.getByRole('radio', { name: 'Today' }));
+      await user.click(screen.getByRole('radio', { name: "Use today's date" }));
       await waitFor(() =>
         expect(mocks.replanIngestDestinations).toHaveBeenLastCalledWith(
           expect.any(String),
@@ -2053,7 +2167,7 @@ describe('native application integration', () => {
         'yesterday',
       ),
     );
-    await user.click(screen.getByRole('radio', { name: 'Today' }));
+    await user.click(screen.getByRole('radio', { name: "Use today's date" }));
     expect(mocks.replanIngestDestinations).toHaveBeenCalledTimes(1);
 
     resolveFirst(firstRevision);
@@ -2446,8 +2560,23 @@ describe('native application integration', () => {
     await user.keyboard(' ');
     expect(fast).toBeChecked();
     expect(deep).not.toBeChecked();
+    await user.click(screen.getByText('Verification details'));
+    expect(screen.getByText(/records lower assurance/i)).toBeVisible();
+  });
+
+  it('keeps compact ingest choices explicit and source deletion disabled', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Ingest' }));
+
     expect(
-      screen.getByText(/without rereading all destination bytes/i),
+      screen.getByRole('radio', { name: "Use today's date" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole('radio', { name: 'Use original file dates' }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/ordinary build.*never removes source files/i),
     ).toBeVisible();
   });
 
@@ -3406,6 +3535,8 @@ describe('native application integration', () => {
     expect(first).toBeChecked();
     expect(third).toBeChecked();
     expect(screen.getByText('2 selected')).toBeVisible();
+    expect(first.closest('.thumb')).toBeNull();
+    expect(third.closest('.thumb')).toBeNull();
 
     first.focus();
     await user.keyboard(' ');
@@ -3948,6 +4079,7 @@ describe('native application integration', () => {
       foldersInspected: 2,
       manifestsFound: 1,
       reassociated: 0,
+      metadataRestored: 0,
       conflicts: 0,
       issues: [
         'Returned project manifest changed after discovery',

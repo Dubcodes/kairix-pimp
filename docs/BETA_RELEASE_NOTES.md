@@ -1,6 +1,6 @@
-# Kairix PIMP Light 0.4 — Development candidate
+# Kairix PIMP Light 0.4 — Public Development release
 
-Kairix PIMP Light 0.4 is the next Windows Development candidate. Public `v0.3.0` remains the current immutable download until this source is reviewed and explicitly promoted. PIMP remains copy-only in ordinary builds: original source removal is unavailable.
+Kairix PIMP Light 0.4 is the current public Windows Development release. The project-finalization milestone continues from its immutable `v0.4.0` source baseline. PIMP remains copy-only in ordinary builds: original source removal is unavailable.
 
 ## What is working
 

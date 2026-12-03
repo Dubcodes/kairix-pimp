@@ -13,6 +13,8 @@ Read this file, `README.md`, and the documents relevant to the task. At minimum 
 - `docs/TESTING.md` for the verification matrix and exact commands.
 - `docs/SYNCTHING_DESIGN.md` for synchronization-sensitive changes.
 - `docs/RESOURCE_MANAGEMENT.md` for external-drive scanning and worker-budget changes.
+- `docs/UI_UX_GUIDELINES.md` for new or directly modified interface behavior.
+- `docs/DEVELOPMENT_STATUS.md` for the current checkpoint and acceptance gaps.
 
 Use `docs/AI_TASK_TEMPLATE.md` to frame substantial future work.
 
