@@ -5,7 +5,9 @@ mod file_continuity;
 mod fs_safe;
 mod media_availability;
 mod premiere_index;
+mod project_archive;
 mod project_discovery;
+mod project_finalization;
 mod project_usage;
 mod resource_governor;
 
@@ -17,18 +19,22 @@ use catalogue::{
 #[cfg(test)]
 use chrono::TimeZone;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
+#[cfg(test)]
+use file_continuity::verify_staged_copy;
 use file_continuity::{
     evidence_for_handle, file_identity, hash_with_evidence, open_protected_read,
     open_validated_destination, remove_exact_source, validated_ingest_verification_mode,
     verify_approved_source_hash, verify_staged_handle, ContinuityEvidence,
 };
-#[cfg(test)]
-use file_continuity::verify_staged_copy;
-use premiere_index::PremiereProjectIndex;
-use project_usage::{ProjectUsageEvidence, ProjectUsageIndex};
 use media_availability::{
     AvailabilityScope, AvailabilityState, RefreshFinish, RefreshStart, ScanCondition,
 };
+use premiere_index::PremiereProjectIndex;
+use project_finalization::{
+    CollectionCandidate, PortableDerivativeAsset, PortableDerivativeReferences,
+    PortableProjectMetadata, ProjectFinalizationReport,
+};
+use project_usage::{ProjectUsageEvidence, ProjectUsageIndex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -166,9 +172,15 @@ struct NativeState {
     integrity_cancelled: Mutex<HashSet<String>>,
     inventory_status: Mutex<Option<BackgroundOperation>>,
     project_inventory_status: Mutex<HashMap<String, BackgroundOperation>>,
+    project_index_write: Mutex<()>,
     project_discovery_active: Mutex<bool>,
     project_discovery_cancelled: Arc<AtomicBool>,
     project_discovery_status: Mutex<Option<BackgroundOperation>>,
+    project_finalization_commit: Mutex<()>,
+    project_finalization_cancelled: Arc<AtomicBool>,
+    archive_restore_store: Mutex<()>,
+    archive_restore_status: Mutex<Option<BackgroundOperation>>,
+    archive_restore_active: Mutex<Option<ActiveArchiveRestore>>,
     volume_governor: resource_governor::VolumeGovernor,
     system_load_sample: Mutex<Option<SystemLoadSample>>,
 }
@@ -352,6 +364,20 @@ struct DeviceSettings {
     background_processing_paused: bool,
     #[serde(default)]
     temporary_storage_media_ids: Vec<String>,
+    #[serde(default)]
+    external_storage_registrations: Vec<ExternalStorageRegistration>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ExternalStorageRegistration {
+    backup_id: String,
+    project_id: String,
+    generation_path: String,
+    destination_volume_id: String,
+    manifest_sha256: String,
+    verified_at: String,
+    media_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -447,6 +473,86 @@ struct ProjectUpdate {
     project_id: String,
     notes: String,
     tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectCompletionOutcome {
+    project: ProjectRecord,
+    report: ProjectFinalizationReport,
+    portable_metadata_path: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectArchiveRecoveryOutcome {
+    recovered_media: usize,
+    derivatives_restored: usize,
+    issues: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveRestoreFile {
+    media_id: String,
+    source_relative_path: String,
+    destination_relative_path: String,
+    size_bytes: u64,
+    sha256: String,
+    state: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveRestoreJob {
+    schema_version: u32,
+    id: String,
+    backup_id: String,
+    project_id: String,
+    state: String,
+    created_at: String,
+    updated_at: String,
+    files_completed: usize,
+    bytes_completed: u64,
+    bytes_total: u64,
+    files: Vec<ArchiveRestoreFile>,
+    #[serde(default)]
+    issues: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ActiveArchiveRestore {
+    id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+enum ArchiveRestoreRequest {
+    RegisteredBackup { backup_id: String },
+    ReturnedProject { project_id: String },
+}
+
+impl ArchiveRestoreRequest {
+    fn source_key(&self) -> String {
+        match self {
+            Self::RegisteredBackup { backup_id } => backup_id.clone(),
+            Self::ReturnedProject { project_id } => format!("returned-project:{project_id}"),
+        }
+    }
+}
+
+struct ResolvedArchiveRestoreSource {
+    request: ArchiveRestoreRequest,
+    root: PathBuf,
+    project_id: String,
+    portable: project_finalization::PortableProjectMetadata,
+    portable_fingerprint: Option<String>,
+    allowed_media_ids: Vec<String>,
+    registration: Option<ExternalStorageRegistration>,
+    allow_missing_identities: bool,
+    issues: Vec<String>,
 }
 fn default_true() -> bool {
     true
@@ -551,6 +657,7 @@ impl Default for DeviceSettings {
             resource_idle_delay_minutes: default_resource_idle_delay_minutes(),
             background_processing_paused: false,
             temporary_storage_media_ids: vec![],
+            external_storage_registrations: vec![],
         }
     }
 }
@@ -1445,7 +1552,8 @@ fn replan_ingest_destinations_blocking(
             if let Some(relative_path) = selection_hashes.get(hash) {
                 inventory.disposition = "already-imported".into();
                 inventory.existing_relative_path = Some(relative_path.clone());
-                inventory.detail = Some("Duplicate recording within this approved selection".into());
+                inventory.detail =
+                    Some("Duplicate recording within this approved selection".into());
             } else {
                 let candidates = hash_index.get(hash).map(Vec::as_slice).unwrap_or(&[]);
                 let (disposition, media_id, relative_path, detail) = classify_global_duplicate(
@@ -1548,6 +1656,66 @@ fn backup_jobs_path(app: &AppHandle) -> Result<PathBuf, String> {
         .parent()
         .ok_or("Invalid application configuration path")?
         .join("backup-jobs.json"))
+}
+
+fn archive_restore_jobs_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(settings_path(app)?
+        .parent()
+        .ok_or("Invalid application configuration path")?
+        .join("archive-restore-jobs.json"))
+}
+
+fn load_archive_restore_jobs_unlocked(app: &AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
+    read_json(&archive_restore_jobs_path(app)?)
+}
+
+fn save_archive_restore_job(app: &AppHandle, job: &ArchiveRestoreJob) -> Result<(), String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.archive_restore_store.lock().unwrap();
+    let mut jobs = load_archive_restore_jobs_unlocked(app)?;
+    if let Some(existing) = jobs.iter_mut().find(|existing| existing.id == job.id) {
+        *existing = job.clone();
+    } else {
+        jobs.push(job.clone());
+    }
+    write_json(&archive_restore_jobs_path(app)?, &jobs)?;
+    let _ = app.emit("archive-restore-jobs-changed", &jobs);
+    Ok(())
+}
+
+#[tauri::command]
+fn initialize_archive_restore_jobs(app: AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.archive_restore_store.lock().unwrap();
+    let mut jobs = load_archive_restore_jobs_unlocked(&app)?;
+    let changed = mark_interrupted_archive_restore_jobs(&mut jobs);
+    if changed {
+        write_json(&archive_restore_jobs_path(&app)?, &jobs)?;
+    }
+    Ok(jobs)
+}
+
+fn mark_interrupted_archive_restore_jobs(jobs: &mut [ArchiveRestoreJob]) -> bool {
+    let mut changed = false;
+    for job in jobs {
+        if matches!(job.state.as_str(), "queued" | "copying" | "verifying") {
+            job.state = "interrupted".into();
+            job.issues.push(
+                "Restoration was interrupted. Existing verified destinations will be reused on retry."
+                    .into(),
+            );
+            job.updated_at = Utc::now().to_rfc3339();
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[tauri::command]
+fn list_archive_restore_jobs(app: AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.archive_restore_store.lock().unwrap();
+    load_archive_restore_jobs_unlocked(&app)
 }
 
 fn load_backup_jobs_unlocked(app: &AppHandle) -> Result<Vec<BackupJob>, String> {
@@ -1793,6 +1961,844 @@ async fn verify_project_backup(
 }
 
 #[tauri::command]
+async fn register_verified_external_storage(
+    app: AppHandle,
+    job_id: String,
+) -> Result<ExternalStorageRegistration, String> {
+    let job = {
+        let state = app.state::<NativeState>();
+        let _guard = state.backup_job_store.lock().unwrap();
+        load_backup_jobs_unlocked(&app)?
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .ok_or("Backup job no longer exists")?
+    };
+    if job.state != "verified" {
+        return Err("Only a fully verified backup can be registered as external storage".into());
+    }
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        backup::verify_backup(&job)?;
+        let generation = PathBuf::from(&job.generation_path)
+            .canonicalize()
+            .map_err(|error| format!("Cannot resolve verified backup generation: {error}"))?;
+        let portable = load_portable_project_metadata(&generation)?;
+        if portable.project.id != job.project_id {
+            return Err("Backup portable metadata belongs to a different project".into());
+        }
+        let manifest_path = generation.join(backup::BACKUP_MANIFEST_NAME);
+        let stored_manifest: backup::BackupManifest = read_json(&manifest_path)?;
+        if stored_manifest != job.manifest {
+            return Err("Stored backup manifest does not match the verified job evidence".into());
+        }
+        let manifest_sha256 = sha256(&manifest_path)?;
+        let media_ids =
+            project_finalization::verified_external_media_ids(&portable, &stored_manifest);
+        if media_ids.is_empty() {
+            return Err(
+                "The verified generation contains no content-verified collected recordings".into(),
+            );
+        }
+        let registration = ExternalStorageRegistration {
+            backup_id: job.id.clone(),
+            project_id: job.project_id.clone(),
+            generation_path: generation.to_string_lossy().into_owned(),
+            destination_volume_id: job.destination_volume_id.clone(),
+            manifest_sha256,
+            verified_at: Utc::now().to_rfc3339(),
+            media_ids: media_ids.clone(),
+        };
+        let state = worker_app.state::<NativeState>();
+        let _guard = state.project_manifest_write.lock().unwrap();
+        let mut settings = load_settings_file(&worker_app)?;
+        settings
+            .external_storage_registrations
+            .retain(|existing| existing.backup_id != registration.backup_id);
+        settings
+            .external_storage_registrations
+            .push(registration.clone());
+        settings.temporary_storage_media_ids.extend(media_ids);
+        settings.temporary_storage_media_ids.sort();
+        settings.temporary_storage_media_ids.dedup();
+        write_json(&settings_path(&worker_app)?, &settings)?;
+        Ok(registration)
+    })
+    .await
+    .map_err(|error| format!("External storage registration worker failed: {error}"))?
+}
+
+fn update_archive_restore_status(
+    state: &NativeState,
+    job: &ArchiveRestoreJob,
+    stage: &str,
+    current_item: Option<String>,
+) {
+    let now = Utc::now().to_rfc3339();
+    *state.archive_restore_status.lock().unwrap() = Some(BackgroundOperation {
+        id: job.id.clone(),
+        kind: "archive-restore".into(),
+        title: "Restoring verified archive".into(),
+        state: job.state.clone(),
+        stage: stage.into(),
+        current_item,
+        completed_items: job.files_completed,
+        total_items: Some(job.files.len()),
+        bytes_completed: job.bytes_completed,
+        bytes_total: Some(job.bytes_total),
+        counts: OperationCounts {
+            new_files: job.files_completed,
+            attention_files: job.issues.len(),
+            ..Default::default()
+        },
+        cancellable: matches!(job.state.as_str(), "queued" | "copying" | "verifying"),
+        pausable: false,
+        retryable: matches!(
+            job.state.as_str(),
+            "interrupted" | "needs-attention" | "cancelled"
+        ),
+        error: None,
+        started_at: job.created_at.clone(),
+        updated_at: now,
+    });
+}
+
+fn restore_settings_match(
+    initial: &DeviceSettings,
+    current: &DeviceSettings,
+    registration: &ExternalStorageRegistration,
+) -> bool {
+    current.device_id == initial.device_id
+        && current.master_bin_path == initial.master_bin_path
+        && current.catalogue_in_master_bin == initial.catalogue_in_master_bin
+        && current.shared_catalogue_path == initial.shared_catalogue_path
+        && current
+            .external_storage_registrations
+            .iter()
+            .any(|value| value == registration)
+}
+
+fn restore_source_still_authorized(
+    initial: &DeviceSettings,
+    current: &DeviceSettings,
+    source: &ResolvedArchiveRestoreSource,
+) -> bool {
+    let common = current.device_id == initial.device_id
+        && current.master_bin_path == initial.master_bin_path
+        && current.catalogue_in_master_bin == initial.catalogue_in_master_bin
+        && current.shared_catalogue_path == initial.shared_catalogue_path;
+    if !common {
+        return false;
+    }
+    match (&source.request, source.registration.as_ref()) {
+        (ArchiveRestoreRequest::RegisteredBackup { .. }, Some(registration)) => {
+            restore_settings_match(initial, current, registration)
+        }
+        (ArchiveRestoreRequest::ReturnedProject { project_id }, None) => {
+            resolve_known_project_directory(current, project_id)
+                .is_ok_and(|directory| directory == source.root)
+        }
+        _ => false,
+    }
+}
+
+#[tauri::command]
+fn cancel_archive_restore(state: State<'_, NativeState>) {
+    if let Some(active) = state.archive_restore_active.lock().unwrap().as_ref() {
+        active.cancelled.store(true, Ordering::Release);
+    }
+    if let Some(operation) = state.archive_restore_status.lock().unwrap().as_mut() {
+        operation.state = "cancelling".into();
+        operation.stage = "Stopping after the current safe read".into();
+        operation.cancellable = false;
+        operation.updated_at = Utc::now().to_rfc3339();
+    }
+}
+
+fn begin_archive_restore(state: &NativeState) -> Result<ActiveArchiveRestore, String> {
+    let mut active = state.archive_restore_active.lock().unwrap();
+    if active.is_some() {
+        return Err("Another archive restoration is already running".into());
+    }
+    let operation = ActiveArchiveRestore {
+        id: Uuid::new_v4().to_string(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    *active = Some(operation.clone());
+    Ok(operation)
+}
+
+fn finish_archive_restore(state: &NativeState, operation_id: &str) {
+    let mut active = state.archive_restore_active.lock().unwrap();
+    if active
+        .as_ref()
+        .is_some_and(|operation| operation.id == operation_id)
+    {
+        *active = None;
+    }
+}
+
+fn resolve_archive_restore_source(
+    app: &AppHandle,
+    settings: &DeviceSettings,
+    request: &ArchiveRestoreRequest,
+    operation: &ActiveArchiveRestore,
+) -> Result<ResolvedArchiveRestoreSource, String> {
+    let state = app.state::<NativeState>();
+    match request {
+        ArchiveRestoreRequest::RegisteredBackup { backup_id } => {
+            let registration = settings
+                .external_storage_registrations
+                .iter()
+                .find(|value| value.backup_id == *backup_id)
+                .cloned()
+                .ok_or("Verified external storage is not registered on this device")?;
+            let backup_job = {
+                let _guard = state.backup_job_store.lock().unwrap();
+                load_backup_jobs_unlocked(app)?
+                    .into_iter()
+                    .find(|job| job.id == *backup_id)
+                    .ok_or("Backup job no longer exists")?
+            };
+            if backup_job.state != "verified" {
+                return Err("Backup verification evidence is no longer current".into());
+            }
+            let generation = backup::verify_backup_location(&backup_job)?;
+            let registered_generation = PathBuf::from(&registration.generation_path)
+                .canonicalize()
+                .map_err(|error| format!("Registered generation is unavailable: {error}"))?;
+            if generation != registered_generation
+                || backup_job.destination_volume_id != registration.destination_volume_id
+            {
+                return Err(
+                    "Registered external storage identity no longer matches the backup".into(),
+                );
+            }
+            let manifest_path = generation.join(backup::BACKUP_MANIFEST_NAME);
+            let stored_manifest: backup::BackupManifest = read_json(&manifest_path)?;
+            let manifest_volume = volume_resource_id(&manifest_path)?;
+            let manifest_size = fs_safe::snapshot(&manifest_path)?.length;
+            let mut manifest_permit = state.volume_governor.acquire(
+                resource_governor::Request::new(
+                    "Archive restore manifest verification",
+                    resource_governor::PRIORITY_RECOVERY,
+                    false,
+                    vec![resource_governor::VolumeNeed::read(manifest_volume.clone())],
+                ),
+                || operation.cancelled.load(Ordering::Acquire),
+            )?;
+            let manifest_sha256 = sha256_cancellable(&manifest_path, || {
+                operation.cancelled.load(Ordering::Acquire)
+            })?;
+            manifest_permit.add_bytes_for(&manifest_volume, manifest_size, 0);
+            if stored_manifest != backup_job.manifest
+                || manifest_sha256 != registration.manifest_sha256
+            {
+                return Err("Registered backup manifest evidence no longer matches".into());
+            }
+            let portable = load_portable_project_metadata(&generation)?;
+            if portable.project.id != registration.project_id {
+                return Err("Portable project identity does not match the registration".into());
+            }
+            let verified_ids =
+                project_finalization::verified_external_media_ids(&portable, &stored_manifest);
+            let issues = registration
+                .media_ids
+                .iter()
+                .filter(|media_id| !verified_ids.contains(media_id))
+                .map(|media_id| {
+                    format!("{media_id} is not a content-verified recording in this generation")
+                })
+                .collect();
+            let allowed_media_ids = registration
+                .media_ids
+                .iter()
+                .filter(|media_id| verified_ids.contains(media_id))
+                .cloned()
+                .collect();
+            Ok(ResolvedArchiveRestoreSource {
+                request: request.clone(),
+                portable_fingerprint: portable_metadata_fingerprint(&generation)?,
+                root: generation,
+                project_id: registration.project_id.clone(),
+                portable,
+                allowed_media_ids,
+                registration: Some(registration),
+                allow_missing_identities: false,
+                issues,
+            })
+        }
+        ArchiveRestoreRequest::ReturnedProject { project_id } => {
+            let directory = resolve_known_project_directory(settings, project_id)?;
+            let portable = load_portable_project_metadata(&directory)?;
+            if portable.project.id != *project_id {
+                return Err("Portable metadata belongs to a different project".into());
+            }
+            let allowed_media_ids = project_finalization::verified_project_media_ids(&portable);
+            Ok(ResolvedArchiveRestoreSource {
+                request: request.clone(),
+                portable_fingerprint: portable_metadata_fingerprint(&directory)?,
+                root: directory,
+                project_id: project_id.clone(),
+                portable,
+                allowed_media_ids,
+                registration: None,
+                allow_missing_identities: true,
+                issues: vec![],
+            })
+        }
+    }
+}
+
+fn restore_verified_archive_sync(
+    app: &AppHandle,
+    request: ArchiveRestoreRequest,
+    operation: &ActiveArchiveRestore,
+) -> Result<ArchiveRestoreJob, String> {
+    let state = app.state::<NativeState>();
+    let now = Utc::now().to_rfc3339();
+    let mut job = ArchiveRestoreJob {
+        schema_version: 1,
+        id: operation.id.clone(),
+        backup_id: request.source_key(),
+        state: "queued".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        ..Default::default()
+    };
+    save_archive_restore_job(app, &job)?;
+    let settings = load_settings_file(app)?;
+    configure_volume_governor(&state, &settings);
+    let restore_source = resolve_archive_restore_source(app, &settings, &request, operation)?;
+    job.project_id = restore_source.project_id.clone();
+    if operation.cancelled.load(Ordering::Acquire) {
+        job.state = "cancelled".into();
+        job.updated_at = Utc::now().to_rfc3339();
+        save_archive_restore_job(app, &job)?;
+        return Ok(job);
+    }
+    let catalogue = load_catalogue_file(&settings)?;
+    let current_revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
+    let restore_portable_metadata = project_finalization::portable_metadata_is_current(
+        &restore_source.portable,
+        &current_revision,
+    );
+    let master = PathBuf::from(&settings.master_bin_path)
+        .canonicalize()
+        .map_err(|error| format!("Cannot resolve Master Bin: {error}"))?;
+    let (planned, planning_issues) = project_archive::plan_restore_recordings(
+        &restore_source.portable,
+        &catalogue,
+        &restore_source.allowed_media_ids,
+        restore_source.allow_missing_identities,
+        restore_portable_metadata,
+    );
+    let planned_media = planned
+        .iter()
+        .map(|entry| (entry.media.id.clone(), entry.media.clone()))
+        .collect::<HashMap<_, _>>();
+    job.files = planned
+        .into_iter()
+        .map(|entry| ArchiveRestoreFile {
+            media_id: entry.media.id,
+            source_relative_path: entry.source_relative_path,
+            destination_relative_path: entry.media.relative_path,
+            size_bytes: entry.media.technical.size_bytes,
+            sha256: entry.media.sha256,
+            state: "queued".into(),
+            detail: None,
+        })
+        .collect();
+    job.issues = restore_source.issues.clone();
+    job.issues.extend(planning_issues);
+    job.bytes_total = job.files.iter().map(|file| file.size_bytes).sum();
+    job.updated_at = Utc::now().to_rfc3339();
+    save_archive_restore_job(app, &job)?;
+    if job.files.is_empty() {
+        return Err(if job.issues.is_empty() {
+            "No verified archived recordings are available to restore".into()
+        } else {
+            job.issues.join(" ")
+        });
+    }
+    update_archive_restore_status(&state, &job, "Preparing verified restore", None);
+    let staging = fs_safe::staging_root(&master, &settings.device_id)?;
+    let source_volume = volume_resource_id(&restore_source.root)?;
+    let destination_volume = volume_resource_id(&master)?;
+    let mut restored_ids = Vec::new();
+    for index in 0..job.files.len() {
+        if operation.cancelled.load(Ordering::Acquire) {
+            job.state = "cancelled".into();
+            break;
+        }
+        let file = job.files[index].clone();
+        job.state = "copying".into();
+        job.files[index].state = "copying".into();
+        job.updated_at = Utc::now().to_rfc3339();
+        save_archive_restore_job(app, &job)?;
+        update_archive_restore_status(
+            &state,
+            &job,
+            "Copying and independently verifying",
+            Some(file.destination_relative_path.clone()),
+        );
+        let source_path =
+            match fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    job.files[index].state = "needs-attention".into();
+                    job.files[index].detail = Some(error.clone());
+                    job.issues
+                        .push(format!("{}: {error}", file.source_relative_path));
+                    save_archive_restore_job(app, &job)?;
+                    continue;
+                }
+            };
+        let destination = fs_safe::resolve_for_create(&master, &file.destination_relative_path)?;
+        let mut permit = state.volume_governor.acquire(
+            resource_governor::Request::new(
+                format!("Archive restore: {}", file.destination_relative_path),
+                resource_governor::PRIORITY_RECOVERY,
+                false,
+                vec![
+                    resource_governor::VolumeNeed::read(source_volume.clone()),
+                    resource_governor::VolumeNeed::write(destination_volume.clone()),
+                ],
+            ),
+            || operation.cancelled.load(Ordering::Acquire),
+        )?;
+        if destination.exists() {
+            let existing = fs_safe::resolve_existing(&master, &file.destination_relative_path)?;
+            let existing_hash =
+                sha256_cancellable(&existing, || operation.cancelled.load(Ordering::Acquire));
+            if existing_hash
+                .as_ref()
+                .is_err_and(|error| error == "__cancelled__")
+            {
+                job.state = "cancelled".into();
+                job.files[index].state = "cancelled".into();
+                job.files[index].detail = Some("Cancelled while verifying destination".into());
+                break;
+            }
+            if fs_safe::snapshot(&existing)?.length == file.size_bytes
+                && existing_hash? == file.sha256
+            {
+                permit.add_bytes_for(&destination_volume, file.size_bytes, 0);
+                job.files[index].state = "already-restored".into();
+                job.files_completed += 1;
+                job.bytes_completed += file.size_bytes;
+                restored_ids.push(file.media_id.clone());
+                save_archive_restore_job(app, &job)?;
+                continue;
+            }
+            let detail = "Master Bin destination is occupied by different or unverified bytes";
+            job.files[index].state = "needs-attention".into();
+            job.files[index].detail = Some(detail.into());
+            job.issues
+                .push(format!("{}: {detail}", file.destination_relative_path));
+            save_archive_restore_job(app, &job)?;
+            continue;
+        }
+        let staged_name = format!("{}.part", Uuid::new_v4());
+        let staged = staging.join("files").join(&staged_name);
+        let journal_path = staging
+            .join("jobs")
+            .join(format!("{}.json", Uuid::new_v4()));
+        fs::create_dir_all(journal_path.parent().unwrap()).map_err(|error| error.to_string())?;
+        let mut journal = IngestJournal {
+            job_id: job.id.clone(),
+            source_path: source_path.to_string_lossy().into_owned(),
+            destination_path: destination.to_string_lossy().into_owned(),
+            staged_name,
+            status: "copying".into(),
+            detail: None,
+            media: planned_media.get(&file.media_id).cloned(),
+        };
+        write_json(&journal_path, &journal)?;
+        let base_bytes = job.bytes_completed;
+        let mut next_progress = 0_u64;
+        let staged_result = project_archive::stage_verified_recording(
+            &source_path,
+            &staged,
+            file.size_bytes,
+            &file.sha256,
+            || operation.cancelled.load(Ordering::Acquire),
+            |copied| {
+                if copied >= next_progress {
+                    job.bytes_completed = base_bytes.saturating_add(copied);
+                    job.updated_at = Utc::now().to_rfc3339();
+                    save_archive_restore_job(app, &job)?;
+                    update_archive_restore_status(
+                        &state,
+                        &job,
+                        "Copying and independently verifying",
+                        Some(file.destination_relative_path.clone()),
+                    );
+                    next_progress = copied.saturating_add(8 * 1024 * 1024);
+                }
+                Ok(())
+            },
+        );
+        let mut staged_copy = match staged_result {
+            Ok(copy) => copy,
+            Err(error) => {
+                let _ = fs::remove_file(&staged);
+                job.bytes_completed = base_bytes;
+                journal.status = if error == "__cancelled__" {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                journal.detail = Some(error.clone());
+                let _ = write_json(&journal_path, &journal);
+                if error == "__cancelled__" {
+                    job.state = "cancelled".into();
+                    job.files[index].state = "cancelled".into();
+                    break;
+                }
+                permit.record_error(error.clone());
+                job.files[index].state = "needs-attention".into();
+                job.files[index].detail = Some(error.clone());
+                job.issues
+                    .push(format!("{}: {error}", file.source_relative_path));
+                save_archive_restore_job(app, &job)?;
+                continue;
+            }
+        };
+        permit.add_bytes_for(&source_volume, staged_copy.bytes, 0);
+        permit.add_bytes_for(&destination_volume, staged_copy.bytes, staged_copy.bytes);
+        journal.status = "verified".into();
+        write_json(&journal_path, &journal)?;
+        job.state = "verifying".into();
+        job.files[index].state = "verifying".into();
+        update_archive_restore_status(
+            &state,
+            &job,
+            "Revalidating catalogue and destination",
+            Some(file.destination_relative_path.clone()),
+        );
+        {
+            let _settings_guard = state.project_manifest_write.lock().unwrap();
+            let current_settings = load_settings_file(app)?;
+            let _catalogue_guard = state.catalogue_write.lock().unwrap();
+            let current_catalogue = load_catalogue_file(&current_settings)?;
+            let current_media = current_catalogue
+                .media
+                .iter()
+                .find(|item| item.id == file.media_id);
+            let current_identity_matches = current_media.is_some_and(|item| {
+                item.relative_path == file.destination_relative_path && item.sha256 == file.sha256
+            });
+            let missing_identity_is_safe = current_media.is_none()
+                && restore_source.allow_missing_identities
+                && !current_catalogue.media.iter().any(|item| {
+                    item.relative_path
+                        .eq_ignore_ascii_case(&file.destination_relative_path)
+                });
+            let source_still_resolves =
+                fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path)
+                    .is_ok_and(|current| current == source_path);
+            let destination_still_resolves =
+                fs_safe::resolve_for_create(&master, &file.destination_relative_path)
+                    .is_ok_and(|current| current == destination && !current.exists());
+            if operation.cancelled.load(Ordering::Acquire)
+                || !restore_source_still_authorized(&settings, &current_settings, &restore_source)
+                || portable_metadata_fingerprint(&restore_source.root)?
+                    != restore_source.portable_fingerprint
+                || !source_still_resolves
+                || !destination_still_resolves
+                || (!current_identity_matches && !missing_identity_is_safe)
+            {
+                let _ = fs::remove_file(&staged_copy.staged_path);
+                let cancelled = operation.cancelled.load(Ordering::Acquire);
+                journal.status = if cancelled {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                journal.detail = Some(if cancelled {
+                    "Cancelled immediately before promotion".into()
+                } else {
+                    "Concurrent catalogue, source scope, destination, or storage change".into()
+                });
+                let _ = write_json(&journal_path, &journal);
+                let _ = remove_journal(&journal_path);
+                job.files[index].state = if cancelled {
+                    "cancelled".into()
+                } else {
+                    "needs-attention".into()
+                };
+                job.files[index].detail = journal.detail.clone();
+                job.issues.push(format!(
+                    "{} was not committed: {}",
+                    file.destination_relative_path,
+                    journal.detail.as_deref().unwrap_or("revalidation failed")
+                ));
+                if cancelled {
+                    job.state = "cancelled".into();
+                }
+                save_archive_restore_job(app, &job)?;
+                if cancelled {
+                    break;
+                }
+                continue;
+            }
+            if let Err(error) =
+                project_archive::promote_verified_recording(&mut staged_copy, &destination, || {
+                    operation.cancelled.load(Ordering::Acquire)
+                })
+            {
+                if error == "__cancelled__" {
+                    let _ = fs::remove_file(&staged_copy.staged_path);
+                    journal.status = "cancelled".into();
+                    journal.detail = Some("Cancelled immediately before promotion".into());
+                    let _ = write_json(&journal_path, &journal);
+                    let _ = remove_journal(&journal_path);
+                    job.state = "cancelled".into();
+                    job.files[index].state = "cancelled".into();
+                    job.files[index].detail = journal.detail.clone();
+                    save_archive_restore_job(app, &job)?;
+                    break;
+                }
+                let promotion_uncertain =
+                    !staged_copy.staged_path.is_file() && destination.is_file();
+                if promotion_uncertain {
+                    // The rename may have completed before a handle-evidence
+                    // failure. Keep the verified journal so startup recovery can
+                    // independently reconcile the promoted bytes and identity.
+                    journal.status = "verified".into();
+                    journal.detail = Some(format!("Promotion requires recovery review: {error}"));
+                    let _ = write_json(&journal_path, &journal);
+                } else {
+                    let _ = fs::remove_file(&staged_copy.staged_path);
+                    journal.status = "failed".into();
+                    journal.detail = Some(error.clone());
+                    let _ = write_json(&journal_path, &journal);
+                    let _ = remove_journal(&journal_path);
+                }
+                job.files[index].state = "needs-attention".into();
+                job.files[index].detail = Some(if promotion_uncertain {
+                    "Promotion outcome is preserved for startup recovery review".into()
+                } else {
+                    error.clone()
+                });
+                job.issues.push(format!(
+                    "{}: {}",
+                    file.destination_relative_path,
+                    job.files[index].detail.as_deref().unwrap_or(&error)
+                ));
+                save_archive_restore_job(app, &job)?;
+                continue;
+            }
+            journal.status = "committed".into();
+            write_json(&journal_path, &journal)?;
+            if current_media.is_none() {
+                let planned = planned_media
+                    .get(&file.media_id)
+                    .cloned()
+                    .ok_or("Restore plan lost its stable media identity")?;
+                let current_revision =
+                    catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
+                let recovered = if project_finalization::portable_metadata_is_current(
+                    &restore_source.portable,
+                    &current_revision,
+                ) {
+                    planned
+                } else {
+                    let snapshot = restore_source
+                        .portable
+                        .media
+                        .iter()
+                        .find(|snapshot| snapshot.id == file.media_id)
+                        .ok_or("Portable identity disappeared during restore")?;
+                    project_finalization::recovered_identity_item(snapshot)
+                };
+                append_events(
+                    &current_settings,
+                    vec![CatalogueEvent::MediaRegistered { media: recovered }],
+                )?;
+            }
+        }
+        remove_journal(&journal_path)?;
+        job.files[index].state = "restored".into();
+        job.files[index].detail = None;
+        job.files_completed += 1;
+        job.bytes_completed = base_bytes.saturating_add(file.size_bytes);
+        restored_ids.push(file.media_id.clone());
+        job.updated_at = Utc::now().to_rfc3339();
+        save_archive_restore_job(app, &job)?;
+    }
+    if job.state != "cancelled" {
+        let (_, derivative_issues) =
+            restore_portable_derivatives(&settings, &restore_source.root, &restore_source.portable);
+        job.issues.extend(derivative_issues);
+        if !job.issues.is_empty() {
+            job.state = "needs-attention".into();
+        }
+    }
+    if job.state == "cancelled" {
+        for file in &mut job.files {
+            if matches!(file.state.as_str(), "queued" | "copying" | "verifying") {
+                file.state = "cancelled".into();
+                file.detail = Some("Restoration cancelled before this file committed".into());
+            }
+        }
+    }
+    if job.state != "cancelled" {
+        job.state = if job.issues.is_empty() {
+            "completed".into()
+        } else {
+            "needs-attention".into()
+        };
+    }
+    if !restored_ids.is_empty() {
+        let _settings_guard = state.project_manifest_write.lock().unwrap();
+        let mut current_settings = load_settings_file(app)?;
+        let _catalogue_guard = state.catalogue_write.lock().unwrap();
+        let current_catalogue = load_catalogue_file(&current_settings)?;
+        if restore_source_still_authorized(&settings, &current_settings, &restore_source)
+            && restored_ids.iter().all(|media_id| {
+                current_catalogue.media.iter().any(|item| {
+                    item.id == *media_id
+                        && job.files.iter().any(|file| {
+                            file.media_id == *media_id
+                                && file.destination_relative_path == item.relative_path
+                                && file.sha256 == item.sha256
+                        })
+                })
+            })
+        {
+            current_settings
+                .temporary_storage_media_ids
+                .retain(|media_id| !restored_ids.contains(media_id));
+            write_json(&settings_path(app)?, &current_settings)?;
+        } else {
+            job.issues.push(
+                "Restored bytes are present, but temporary-storage markers need review after concurrent changes"
+                    .into(),
+            );
+            job.state = "needs-attention".into();
+        }
+    }
+    job.bytes_completed = job
+        .files
+        .iter()
+        .filter(|file| matches!(file.state.as_str(), "restored" | "already-restored"))
+        .map(|file| file.size_bytes)
+        .sum();
+    job.updated_at = Utc::now().to_rfc3339();
+    save_archive_restore_job(app, &job)?;
+    update_archive_restore_status(&state, &job, "Restore finished", None);
+    *state.archive_restore_status.lock().unwrap() = None;
+    let _ = app.emit("catalogue-changed", ());
+    Ok(job)
+}
+
+fn finalize_archive_restore_failure(
+    app: &AppHandle,
+    operation: &ActiveArchiveRestore,
+    error: &str,
+) -> Result<(), String> {
+    let state = app.state::<NativeState>();
+    let mut job = {
+        let _guard = state.archive_restore_store.lock().unwrap();
+        load_archive_restore_jobs_unlocked(app)?
+            .into_iter()
+            .find(|job| job.id == operation.id)
+    };
+    let Some(mut job) = job.take() else {
+        return Ok(());
+    };
+    let cancelled = operation.cancelled.load(Ordering::Acquire) || error == "__cancelled__";
+    apply_archive_restore_terminal_state(&mut job, cancelled, error);
+    save_archive_restore_job(app, &job)
+}
+
+fn apply_archive_restore_terminal_state(job: &mut ArchiveRestoreJob, cancelled: bool, error: &str) {
+    job.state = if cancelled {
+        "cancelled".into()
+    } else {
+        "needs-attention".into()
+    };
+    for file in &mut job.files {
+        if matches!(file.state.as_str(), "queued" | "copying" | "verifying") {
+            file.state = if cancelled {
+                "cancelled".into()
+            } else {
+                "needs-attention".into()
+            };
+            file.detail = Some(if cancelled {
+                "Restoration cancelled before this file committed".into()
+            } else {
+                error.into()
+            });
+        }
+    }
+    let issue = if cancelled {
+        "Restoration cancelled safely; external originals and uncommitted destinations were retained"
+            .to_string()
+    } else {
+        format!("Restoration stopped and requires review: {error}")
+    };
+    if !job.issues.contains(&issue) {
+        job.issues.push(issue);
+    }
+    job.updated_at = Utc::now().to_rfc3339();
+}
+
+async fn run_archive_restore(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    request: ArchiveRestoreRequest,
+) -> Result<ArchiveRestoreJob, String> {
+    let _operation = begin_critical_operation(&state.operations, "archive restore")?;
+    let active = begin_archive_restore(&state)?;
+    let worker_app = app.clone();
+    let worker_active = active.clone();
+    let result = match tauri::async_runtime::spawn_blocking(move || {
+        restore_verified_archive_sync(&worker_app, request, &worker_active)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("Archive restore worker failed: {error}")),
+    };
+    if let Err(error) = &result {
+        let _ = finalize_archive_restore_failure(&app, &active, error);
+    }
+    *state.archive_restore_status.lock().unwrap() = None;
+    finish_archive_restore(&state, &active.id);
+    result
+}
+
+#[tauri::command]
+async fn restore_verified_archive(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    backup_id: String,
+) -> Result<ArchiveRestoreJob, String> {
+    run_archive_restore(
+        app,
+        state,
+        ArchiveRestoreRequest::RegisteredBackup { backup_id },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn restore_returned_project(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    project_id: String,
+) -> Result<ArchiveRestoreJob, String> {
+    run_archive_restore(
+        app,
+        state,
+        ArchiveRestoreRequest::ReturnedProject { project_id },
+    )
+    .await
+}
+
+#[tauri::command]
 async fn test_project_backup_restore(
     app: AppHandle,
     state: State<'_, NativeState>,
@@ -2006,13 +3012,17 @@ fn snapshot_jobs(app: &AppHandle, state: &NativeState) -> Result<Vec<IngestJob>,
 }
 
 fn has_active_ingest(jobs: &[IngestJob]) -> bool {
-    jobs.iter()
-        .any(|job| {
-            matches!(
-                job.state.as_str(),
-                "queued" | "copying" | "verifying" | "reconciling" | "cleanup-revalidating" | "removing"
-            )
-        })
+    jobs.iter().any(|job| {
+        matches!(
+            job.state.as_str(),
+            "queued"
+                | "copying"
+                | "verifying"
+                | "reconciling"
+                | "cleanup-revalidating"
+                | "removing"
+        )
+    })
 }
 
 const UPDATE_OPERATION_BLOCKED: &str = "A verified update is being installed. Wait for the application to restart before starting another filesystem operation.";
@@ -2356,6 +3366,9 @@ fn save_settings(
     let current = load_settings_file(&app)?;
     settings.device_id = preserve_device_identity(&current.device_id, &settings.device_id)?;
     settings.project_paths = current.project_paths.clone();
+    // External registrations are native verification evidence, not a webview
+    // preference. Only the verified-registration command may replace them.
+    settings.external_storage_registrations = current.external_storage_registrations.clone();
     if !current.initialized_catalogue_path.is_empty()
         && current.initialized_catalogue_path != next_catalogue
         && Path::new(&current.initialized_catalogue_path).exists()
@@ -2382,9 +3395,7 @@ fn save_settings(
         .unwrap()
         .invalidate_scope(availability_scope(&settings)?);
     if availability_scope_changed || settings.background_processing_paused {
-        state
-            .availability_cancelled
-            .store(true, Ordering::Release);
+        state.availability_cancelled.store(true, Ordering::Release);
     }
     configure_volume_governor(&state, &settings);
     let autostart_result = if settings.start_with_windows {
@@ -3200,10 +4211,7 @@ fn create_approved_inventory(
             file.detail =
                 Some("Source changed while the approved inventory was being built".into());
         } else {
-            let filename = source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
+            let filename = source.file_name().unwrap_or_default().to_string_lossy();
             let possible_matches =
                 possible_catalogue_matches(&catalogue, &filename, snapshot.length);
             if possible_matches > 0 {
@@ -3214,7 +4222,8 @@ fn create_approved_inventory(
         }
         if file.disposition != "attention" {
             let destination = fs_safe::resolve_for_create(&master, &file.planned_relative_path)?;
-            let unique = planned_destinations.insert(file.planned_relative_path.to_ascii_lowercase());
+            let unique =
+                planned_destinations.insert(file.planned_relative_path.to_ascii_lowercase());
             if destination.exists() || !unique {
                 let reason = if destination.exists() {
                     "A file already occupies the planned destination"
@@ -3936,6 +4945,9 @@ fn list_background_operations(
     if let Some(project_discovery) = state.project_discovery_status.lock().unwrap().clone() {
         operations.push(project_discovery);
     }
+    if let Some(restore) = state.archive_restore_status.lock().unwrap().clone() {
+        operations.push(restore);
+    }
     operations.extend(
         state
             .playback_proxy_status
@@ -4324,13 +5336,16 @@ fn recover_staging(
                 ));
             }
         }
-        if journal.status == "verified" {
+        let promoted_verified =
+            journal.status == "verified" && journal.media.is_some() && destination.is_file();
+        if journal.status == "verified" && !promoted_verified {
             // A verified staged file is valuable and may be awaiting promotion.
-            // Without a complete committed record, preserve both files and journal.
+            // Without a promoted destination and complete media identity, preserve
+            // both files and the journal for explicit review.
             summary.needs_review += 1;
             continue;
         }
-        if journal.status == "committed" {
+        if journal.status == "committed" || promoted_verified {
             let (Some(media), Some(catalogue_root)) = (&journal.media, catalogue_root) else {
                 summary.needs_review += 1;
                 continue;
@@ -5135,7 +6150,10 @@ fn reconcile_cleanup_batch(
             ));
             continue;
         };
-        if volume_identity_for_path(&destination).ok().flatten().as_deref()
+        if volume_identity_for_path(&destination)
+            .ok()
+            .flatten()
+            .as_deref()
             != Some(expected_destination_volume)
         {
             result.issues.push(cleanup_issue(
@@ -5224,7 +6242,10 @@ fn reconcile_cleanup_batch(
             if entry.file_type().is_symlink() {
                 result.issues.push(cleanup_issue(
                     None,
-                    format!("Source tree contains a link or reparse candidate: {}", entry.path().display()),
+                    format!(
+                        "Source tree contains a link or reparse candidate: {}",
+                        entry.path().display()
+                    ),
                 ));
             } else if entry.file_type().is_file() {
                 match entry.path().canonicalize() {
@@ -5236,7 +6257,8 @@ fn reconcile_cleanup_batch(
                             expected: "Only files present in the approved inventory".into(),
                             observed: "An additional source file appeared after approval".into(),
                             reason: "Whole-batch source inventory changed".into(),
-                            action: "Retain the card and run a new source review before cleanup.".into(),
+                            action: "Retain the card and run a new source review before cleanup."
+                                .into(),
                         });
                     }
                     Err(error) => result.issues.push(cleanup_issue(
@@ -5302,11 +6324,19 @@ fn prepare_cleanup_acceptance_fixture(
         .into_iter()
         .find(|volume| {
             let root = PathBuf::from(&volume.root_path);
-            fs_safe::within(&root, &selected) && volume.identity == volume_identity_for_path(&selected).ok().flatten().unwrap_or_default()
+            fs_safe::within(&root, &selected)
+                && volume.identity
+                    == volume_identity_for_path(&selected)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
         })
         .ok_or("The selected folder is not on a currently identified Windows removable volume")?;
 
-    let app_data = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
     let workspace = app_data.join("cleanup-acceptance-workspace");
     let master = workspace.join("Master Bin");
     let projects = workspace.join("Working Projects");
@@ -5413,7 +6443,12 @@ fn validate_cleanup_acceptance_job(
     if roots.len() != 1 {
         return Err("Acceptance cleanup requires exactly one fixture root".into());
     }
-    let root = roots.into_iter().next().unwrap().canonicalize().map_err(|error| error.to_string())?;
+    let root = roots
+        .into_iter()
+        .next()
+        .unwrap()
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
     let manifest: CleanupAcceptanceManifest = read_json(&root.join(CLEANUP_ACCEPTANCE_MANIFEST))?;
     if manifest.schema_version != 1 || Uuid::parse_str(&manifest.fixture_id).is_err() {
         return Err("The cleanup acceptance manifest is invalid or unsupported".into());
@@ -5506,7 +6541,8 @@ fn validate_cleanup_acceptance_job(
         if eligible != expected_file.removable
             || file.size_bytes != expected_file.size_bytes
             || file.verified_sha256.as_deref() != Some(expected_file.sha256.as_str())
-            || file.source_volume_identity.as_deref() != Some(manifest.source_volume_identity.as_str())
+            || file.source_volume_identity.as_deref()
+                != Some(manifest.source_volume_identity.as_str())
         {
             return Err(format!("Acceptance fixture evidence changed: {relative}"));
         }
@@ -5719,10 +6755,15 @@ fn execute_cleanup_removals(
             }
             job.state = "removing".into();
             job.cleanup_state = "removing".into();
-            let target = job.files.iter_mut().find(|target| target.id == file.id).unwrap();
+            let target = job
+                .files
+                .iter_mut()
+                .find(|target| target.id == file.id)
+                .unwrap();
             target.cleanup_state = "intent-persisted".into();
             target.cleanup_intent_id = Some(intent_id.clone());
-            target.cleanup_detail = Some("Removal intent persisted before filesystem operation".into());
+            target.cleanup_detail =
+                Some("Removal intent persisted before filesystem operation".into());
             job.updated_at = Utc::now().to_rfc3339();
             Ok(())
         })?;
@@ -5736,17 +6777,26 @@ fn execute_cleanup_removals(
                 let job = jobs.iter_mut().find(|job| job.id == job_id).unwrap();
                 job.state = "needs-attention".into();
                 job.cleanup_state = "blocked".into();
-                let target = job.files.iter_mut().find(|target| target.id == file.id).unwrap();
+                let target = job
+                    .files
+                    .iter_mut()
+                    .find(|target| target.id == file.id)
+                    .unwrap();
                 target.cleanup_state = "blocked".into();
                 target.cleanup_detail = Some(error.clone());
-                job.cleanup_issues.push(cleanup_issue(Some(&file), error.clone()));
+                job.cleanup_issues
+                    .push(cleanup_issue(Some(&file), error.clone()));
                 Ok(())
             })?;
             return Err(error);
         }
         mutate_jobs(app, state, |jobs| {
             let job = jobs.iter_mut().find(|job| job.id == job_id).unwrap();
-            let target = job.files.iter_mut().find(|target| target.id == file.id).unwrap();
+            let target = job
+                .files
+                .iter_mut()
+                .find(|target| target.id == file.id)
+                .unwrap();
             target.cleanup_state = "removed".into();
             target.cleanup_detail = Some("Approved source file removal observed complete".into());
             job.updated_at = Utc::now().to_rfc3339();
@@ -5806,9 +6856,8 @@ fn run_cleanup_phase(app: &AppHandle, state: &NativeState, job_id: &str) -> Resu
     mutate_jobs(app, state, |jobs| {
         let job = jobs.iter_mut().find(|job| job.id == job_id).unwrap();
         for file in &mut job.files {
-            file.cleanup_destination_bytes_read = file
-                .cleanup_destination_bytes_read
-                .saturating_add(
+            file.cleanup_destination_bytes_read =
+                file.cleanup_destination_bytes_read.saturating_add(
                     reconciliation
                         .destination_bytes_read
                         .get(&file.id)
@@ -6601,10 +7650,7 @@ fn start_ingest(
         }
         .into(),
         cleanup_issues: Vec::new(),
-        cleanup_scope_complete: plan
-            .sources
-            .iter()
-            .all(|source| Path::new(source).is_dir()),
+        cleanup_scope_complete: plan.sources.iter().all(|source| Path::new(source).is_dir()),
         cleanup_report_path: None,
     };
     mutate_jobs(&app, &state, |jobs| {
@@ -6671,7 +7717,10 @@ fn update_cleanup_authorization(
         );
     }
     if job.cleanup_authorization_locked_revision.is_some()
-        || matches!(job.cleanup_state.as_str(), "cleanup-revalidating" | "removing")
+        || matches!(
+            job.cleanup_state.as_str(),
+            "cleanup-revalidating" | "removing"
+        )
     {
         return Err(
             "Cleanup authorization is locked because native cleanup revalidation has begun".into(),
@@ -6731,7 +7780,12 @@ fn mark_active_jobs_interrupted(jobs: &mut [IngestJob]) {
     for job in jobs {
         if matches!(
             job.state.as_str(),
-            "queued" | "copying" | "verifying" | "reconciling" | "cleanup-revalidating" | "removing"
+            "queued"
+                | "copying"
+                | "verifying"
+                | "reconciling"
+                | "cleanup-revalidating"
+                | "removing"
         ) {
             job.state = "interrupted".into();
             job.current_file = None;
@@ -6765,9 +7819,11 @@ where
                 .ok()
                 .and_then(|root| root.canonicalize().ok());
             let same_volume = root.as_ref().is_some_and(|root| {
-                file.source_volume_identity.as_deref().is_some_and(|expected| {
-                    volume_identity_for_path(root).ok().flatten().as_deref() == Some(expected)
-                })
+                file.source_volume_identity
+                    .as_deref()
+                    .is_some_and(|expected| {
+                        volume_identity_for_path(root).ok().flatten().as_deref() == Some(expected)
+                    })
             });
             let source_observation = observe(Path::new(&file.source_path));
             let confirmed_absent = source_observation
@@ -7319,6 +8375,15 @@ fn prepare_project_manifest(
         project_object.insert("tags".into(), serde_json::json!(project.tags));
         project_object.insert("mediaIds".into(), serde_json::json!(project.media_ids));
         project_object.insert("createdAt".into(), serde_json::json!(project.created_at));
+        project_object.insert(
+            "completedAt".into(),
+            serde_json::json!(project.completed_at),
+        );
+        project_object.insert("reopenedAt".into(), serde_json::json!(project.reopened_at));
+        project_object.insert(
+            "archiveVerifiedAt".into(),
+            serde_json::json!(project.archive_verified_at),
+        );
     } else {
         object.insert("id".into(), serde_json::json!(project.id));
         object.insert("name".into(), serde_json::json!(project.name));
@@ -7327,6 +8392,15 @@ fn prepare_project_manifest(
         object.insert("tags".into(), serde_json::json!(project.tags));
         object.insert("mediaIds".into(), serde_json::json!(project.media_ids));
         object.insert("createdAt".into(), serde_json::json!(project.created_at));
+        object.insert(
+            "completedAt".into(),
+            serde_json::json!(project.completed_at),
+        );
+        object.insert("reopenedAt".into(), serde_json::json!(project.reopened_at));
+        object.insert(
+            "archiveVerifiedAt".into(),
+            serde_json::json!(project.archive_verified_at),
+        );
     }
     let changed = original.as_ref() != Some(&value);
     Ok((manifest_path, value, changed))
@@ -7700,9 +8774,55 @@ struct ReturnedProjectDiscoveryResult {
     folders_inspected: usize,
     manifests_found: usize,
     reassociated: usize,
+    metadata_restored: usize,
     conflicts: usize,
     issues: Vec<String>,
     cancelled: bool,
+}
+
+fn portable_metadata_restoration_events(
+    directory: &Path,
+    expected_project_id: &str,
+    catalogue: &Catalogue,
+    current_revision: &BTreeMap<String, u64>,
+) -> Result<(usize, Vec<CatalogueEvent>), String> {
+    let metadata = load_portable_project_metadata(directory)?;
+    if metadata.project.id != expected_project_id {
+        return Err(format!(
+            "Portable project metadata belongs to {}, not {expected_project_id}",
+            metadata.project.id
+        ));
+    }
+    let patches = project_finalization::restoration_patches(&metadata, catalogue, current_revision);
+    let restored = patches.len();
+    let mut events = Vec::new();
+    for patch in patches {
+        if !patch.tags_to_add.is_empty() {
+            events.push(CatalogueEvent::MediaTagsAdded {
+                media_id: patch.media_id.clone(),
+                values: patch.tags_to_add,
+            });
+        }
+        if !patch.projects_to_add.is_empty() {
+            events.push(CatalogueEvent::MediaProjectsAdded {
+                media_id: patch.media_id.clone(),
+                values: patch.projects_to_add,
+            });
+        }
+        if let Some(value) = patch.notes_if_empty {
+            events.push(CatalogueEvent::MediaNotesSet {
+                media_id: patch.media_id.clone(),
+                value,
+            });
+        }
+        if patch.favourite_if_false {
+            events.push(CatalogueEvent::MediaFavouriteSet {
+                media_id: patch.media_id,
+                value: true,
+            });
+        }
+    }
+    Ok((restored, events))
 }
 
 fn premiere_index_snapshot_is_current(
@@ -7734,29 +8854,87 @@ fn premiere_index_snapshot_is_current(
     modified == index.source_modified_millis
 }
 
+const MAX_AUTOMATIC_PROJECT_REINDEXES: usize = 4;
+
+fn refresh_changed_premiere_indexes(
+    app: &AppHandle,
+    settings: &DeviceSettings,
+    catalogue: &Catalogue,
+    limit: usize,
+) -> Result<usize, String> {
+    let state = app.state::<NativeState>();
+    let _index_guard = state.project_index_write.lock().unwrap();
+    let mut refreshed = 0;
+    for project in &catalogue.projects {
+        if refreshed >= limit {
+            break;
+        }
+        let index_path = premiere_index_path(app, &project.id)?;
+        let Ok(previous) = read_json::<PremiereProjectIndex>(&index_path) else {
+            continue;
+        };
+        if premiere_index_snapshot_is_current(settings, &project.id, &previous) {
+            continue;
+        }
+        let Ok(directory) = resolve_known_project_directory(settings, &project.id) else {
+            continue;
+        };
+        let Ok(source) = fs_safe::resolve_existing(&directory, &previous.source_relative_path)
+        else {
+            continue;
+        };
+        refreshed += 1;
+        let Ok(mut index) = premiere_index::index_project(
+            &source,
+            &previous.source_relative_path,
+            Utc::now().to_rfc3339(),
+        ) else {
+            // Keep the last positive index as historical evidence. A later
+            // bounded pass may retry the changed file; failure never becomes
+            // a current absence claim.
+            continue;
+        };
+        premiere_index::carry_forward_historical_evidence(&mut index, &previous);
+        associate_premiere_media(&mut index, &directory, settings, catalogue);
+        write_json(&index_path, &index)?;
+    }
+    Ok(refreshed)
+}
+
 #[tauri::command]
-fn list_project_usage_evidence(app: AppHandle) -> Result<Vec<ProjectUsageEvidence>, String> {
-    let settings = load_settings_file(&app)?;
-    let catalogue = load_catalogue_file(&settings)?;
-    let indexes = catalogue
-        .projects
-        .iter()
-        .filter_map(|project| {
-            let path = premiere_index_path(&app, &project.id).ok()?;
-            read_json::<PremiereProjectIndex>(&path).ok().map(|index| {
-                let current_snapshot =
-                    premiere_index_snapshot_is_current(&settings, &project.id, &index);
-                (
-                    project.id.clone(),
-                    ProjectUsageIndex {
-                        index,
-                        current_snapshot,
-                    },
-                )
+async fn list_project_usage_evidence(app: AppHandle) -> Result<Vec<ProjectUsageEvidence>, String> {
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = load_settings_file(&worker_app)?;
+        let catalogue = load_catalogue_file(&settings)?;
+        let _ = refresh_changed_premiere_indexes(
+            &worker_app,
+            &settings,
+            &catalogue,
+            MAX_AUTOMATIC_PROJECT_REINDEXES,
+        )?;
+        let indexes = catalogue
+            .projects
+            .iter()
+            .filter_map(|project| {
+                let path = premiere_index_path(&worker_app, &project.id).ok()?;
+                read_json::<PremiereProjectIndex>(&path).ok().map(|index| {
+                    let current_snapshot =
+                        premiere_index_snapshot_is_current(&settings, &project.id, &index);
+                    (
+                        project.id.clone(),
+                        ProjectUsageIndex {
+                            index,
+                            current_snapshot,
+                        },
+                    )
+                })
             })
-        })
-        .collect();
-    Ok(project_usage::classify_project_usage(&catalogue, &indexes))
+            .collect();
+        Ok(project_usage::classify_project_usage(&catalogue, &indexes))
+    })
+    .await
+    .map_err(|error| format!("Saved-project reindex worker failed: {error}"))?
 }
 
 fn reconcile_returned_project_candidates(
@@ -7783,7 +8961,11 @@ fn reconcile_returned_project_candidates(
             ));
             continue;
         }
-        if !catalogue.projects.iter().any(|project| project.id == project_id) {
+        if !catalogue
+            .projects
+            .iter()
+            .any(|project| project.id == project_id)
+        {
             result.issues.push(format!(
                 "Returned manifest {project_id} has no known catalogue project"
             ));
@@ -7831,7 +9013,9 @@ fn reconcile_returned_project_candidates(
 }
 
 #[tauri::command]
-async fn discover_returned_projects(app: AppHandle) -> Result<ReturnedProjectDiscoveryResult, String> {
+async fn discover_returned_projects(
+    app: AppHandle,
+) -> Result<ReturnedProjectDiscoveryResult, String> {
     let state = app.state::<NativeState>();
     {
         let mut active = state.project_discovery_active.lock().unwrap();
@@ -7988,12 +9172,67 @@ async fn discover_returned_projects(app: AppHandle) -> Result<ReturnedProjectDis
                     return Ok(ReturnedProjectDiscoveryResult {
                         folders_inspected: result.folders_inspected,
                         manifests_found: result.manifests_found,
-                        issues: vec!["Returned-project discovery was cancelled before settings were changed".into()],
+                        issues: vec![
+                            "Returned-project discovery was cancelled before settings were changed"
+                                .into(),
+                        ],
                         cancelled: true,
                         ..Default::default()
                     });
                 }
                 write_json_if_changed(&settings_path(&app)?, &settings)?;
+            }
+            if state.project_discovery_cancelled.load(Ordering::Acquire) {
+                return Ok(ReturnedProjectDiscoveryResult {
+                    folders_inspected: result.folders_inspected,
+                    manifests_found: result.manifests_found,
+                    issues: vec![
+                        "Returned-project discovery was cancelled before metadata restoration"
+                            .into(),
+                    ],
+                    cancelled: true,
+                    ..Default::default()
+                });
+            }
+            let mut restoration_events = Vec::new();
+            let current_revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
+            for candidate in &candidates {
+                let mapping_matches = settings
+                    .project_paths
+                    .get(&candidate.project_id)
+                    .and_then(|configured| {
+                        fs_safe::resolve_project_directory(
+                            &current_root,
+                            Path::new(configured),
+                            false,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|directory| directory == candidate.directory);
+                if !mapping_matches {
+                    continue;
+                }
+                match portable_metadata_restoration_events(
+                    &candidate.directory,
+                    &candidate.project_id,
+                    &catalogue,
+                    &current_revision,
+                ) {
+                    Ok((restored, events)) => {
+                        result.metadata_restored += restored;
+                        restoration_events.extend(events);
+                    }
+                    Err(error) if error.contains("Cannot inspect portable project metadata") => {}
+                    Err(error) => {
+                        result.issues.push(error);
+                    }
+                }
+            }
+            if !restoration_events.is_empty() {
+                let _catalogue_guard = state.catalogue_write.lock().unwrap();
+                append_events(&settings, restoration_events)?;
+            }
+            if result.reassociated > 0 || result.metadata_restored > 0 {
                 let _ = app.emit("catalogue-changed", ());
             }
             result
@@ -8034,6 +9273,18 @@ fn project_from_manifest(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("1970-01-01T00:00:00Z")
             .into(),
+        completed_at: project_value
+            .get("completedAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        reopened_at: project_value
+            .get("reopenedAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        archive_verified_at: project_value
+            .get("archiveVerifiedAt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -8281,6 +9532,9 @@ fn create_project(
             notes: String::new(),
             tags: vec![],
             created_at: Utc::now().to_rfc3339(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         });
     validate_project_reassociation(&settings, &project.id, &directory, manifest_id.as_deref())?;
     let already_registered = catalogue
@@ -8620,6 +9874,8 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
             let relative = inventory.main_premiere_project.clone().unwrap_or_default();
             match parsed_index {
                 Ok(mut index) => {
+                    let native_state = app.state::<NativeState>();
+                    let _index_guard = native_state.project_index_write.lock().unwrap();
                     let path = premiere_index_path(&app, &project_id)?;
                     if path.is_file() {
                         if let Ok(previous) = read_json::<PremiereProjectIndex>(&path) {
@@ -8667,6 +9923,866 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
             .remove(&operation_id);
     }
     result
+}
+
+fn is_project_collection_candidate(asset: &ProjectAsset) -> bool {
+    if asset
+        .relative_path
+        .replace('\\', "/")
+        .starts_with(".pimp-portable/")
+    {
+        return false;
+    }
+    let extension = Path::new(&asset.relative_path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "mp4"
+            | "mov"
+            | "mxf"
+            | "mkv"
+            | "avi"
+            | "wav"
+            | "aif"
+            | "aiff"
+            | "mp3"
+            | "flac"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "tif"
+            | "tiff"
+    )
+}
+
+fn project_dependency_report(
+    directory: &Path,
+    index: Option<&PremiereProjectIndex>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut unresolved = Vec::new();
+    let mut missing = Vec::new();
+    let mut issues = Vec::new();
+    let Some(index) = index else {
+        issues
+            .push("No saved Premiere index is available; dependency evidence is incomplete".into());
+        return (unresolved, missing, issues);
+    };
+    if index.status != "supported" || !index.current_evidence_complete {
+        issues.push(format!(
+            "Saved Premiere index is {}; current dependency evidence is incomplete",
+            index.status
+        ));
+    }
+    for reference in &index.media_references {
+        if reference.evidence == "previously-referenced-in-saved-project" {
+            continue;
+        }
+        let raw = PathBuf::from(&reference.path);
+        let path = if raw.is_absolute() {
+            raw
+        } else {
+            if let Err(error) = fs_safe::validate_relative(&reference.path) {
+                unresolved.push(format!("{} ({error})", reference.path));
+                continue;
+            }
+            let candidate = directory.join(raw);
+            match fs::metadata(&candidate) {
+                Ok(_) => match fs_safe::resolve_existing(directory, &reference.path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        unresolved.push(format!("{} ({error})", reference.path));
+                        continue;
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing.push(reference.path.clone());
+                    continue;
+                }
+                Err(error) => {
+                    unresolved.push(format!("{} ({error})", reference.path));
+                    continue;
+                }
+            }
+        };
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                if reference.media_id.is_none() {
+                    unresolved.push(reference.path.clone());
+                }
+            }
+            Ok(_) => unresolved.push(format!("{} is not a regular file", reference.path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(reference.path.clone())
+            }
+            Err(error) => unresolved.push(format!("{} ({error})", reference.path)),
+        }
+    }
+    unresolved.sort();
+    unresolved.dedup();
+    missing.sort();
+    missing.dedup();
+    (unresolved, missing, issues)
+}
+
+fn load_portable_project_metadata(directory: &Path) -> Result<PortableProjectMetadata, String> {
+    let path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
+    let metadata = fs::metadata(&path)
+        .map_err(|error| format!("Cannot inspect portable project metadata: {error}"))?;
+    if !metadata.is_file() || metadata.len() > project_finalization::MAX_PORTABLE_METADATA_BYTES {
+        return Err("Portable project metadata is not a bounded regular file".into());
+    }
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("Cannot read portable project metadata: {error}"))?;
+    let value: PortableProjectMetadata = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Portable project metadata is invalid: {error}"))?;
+    if value.schema_version == 0
+        || value.schema_version > project_finalization::PORTABLE_METADATA_SCHEMA_VERSION
+    {
+        return Err(format!(
+            "Portable project metadata schema {} is unsupported",
+            value.schema_version
+        ));
+    }
+    Ok(value)
+}
+
+fn load_optional_portable_project_metadata(
+    directory: &Path,
+) -> Result<Option<PortableProjectMetadata>, String> {
+    let path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => load_portable_project_metadata(directory).map(Some),
+        Ok(_) => Err("Portable project metadata is not a regular file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Cannot inspect portable project metadata: {error}")),
+    }
+}
+
+fn portable_metadata_fingerprint(directory: &Path) -> Result<Option<String>, String> {
+    let path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => sha256(&path).map(Some),
+        Ok(_) => Err("Portable project metadata is not a regular file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Cannot inspect portable project metadata: {error}")),
+    }
+}
+
+fn preserve_project_derivatives(
+    settings: &DeviceSettings,
+    directory: &Path,
+    catalogue: &Catalogue,
+    project_id: &str,
+    collected_media_ids: &HashSet<String>,
+) -> (HashMap<String, PortableDerivativeReferences>, Vec<String>) {
+    let mut preserved = HashMap::new();
+    let mut issues = Vec::new();
+    let thumbnail_root = shared_thumbnail_root(settings).ok();
+    let hover_root = hover_preview_root(settings).ok();
+    for item in catalogue.media.iter().filter(|item| {
+        item.project_ids.iter().any(|value| value == project_id)
+            || collected_media_ids.contains(&item.id)
+    }) {
+        let mut references = PortableDerivativeReferences {
+            static_thumbnail: item.thumbnail_path.clone(),
+            shared_hover_preview_key: None,
+            archived_static_thumbnail: None,
+            archived_hover_preview: vec![],
+        };
+        if let (Some(root), Some(reference)) = (&thumbnail_root, item.thumbnail_path.as_deref()) {
+            if catalogue::safe_cache_reference(reference) {
+                let source = root.join(reference);
+                if valid_cached_thumbnail(&source) {
+                    let relative = format!(
+                        ".pimp-portable/v1/derivatives/{}/static/{reference}",
+                        item.id
+                    );
+                    match project_archive::preserve_asset(directory, &source, &relative) {
+                        Ok((size_bytes, sha256)) => {
+                            references.archived_static_thumbnail = Some(PortableDerivativeAsset {
+                                relative_path: relative,
+                                size_bytes,
+                                sha256,
+                            });
+                        }
+                        Err(error) => issues.push(format!("{} thumbnail: {error}", item.id)),
+                    }
+                } else {
+                    issues.push(format!(
+                        "{} has no valid shared thumbnail to preserve",
+                        item.id
+                    ));
+                }
+            }
+        }
+        if let (Some(root), Ok(fingerprint)) = (&hover_root, hover_preview_fingerprint(item)) {
+            references.shared_hover_preview_key = Some(fingerprint.clone());
+            let source_directory = root.join(&fingerprint);
+            if let Ok(manifest) = validate_hover_preview(&source_directory, &fingerprint) {
+                let files = std::iter::once("manifest.json".to_string())
+                    .chain(manifest.frame_files)
+                    .collect::<Vec<_>>();
+                for file in files {
+                    let relative = format!(
+                        ".pimp-portable/v1/derivatives/{}/hover/{fingerprint}/{file}",
+                        item.id
+                    );
+                    match project_archive::preserve_asset(
+                        directory,
+                        &source_directory.join(&file),
+                        &relative,
+                    ) {
+                        Ok((size_bytes, sha256)) => {
+                            references
+                                .archived_hover_preview
+                                .push(PortableDerivativeAsset {
+                                    relative_path: relative,
+                                    size_bytes,
+                                    sha256,
+                                })
+                        }
+                        Err(error) => issues.push(format!("{} hover preview: {error}", item.id)),
+                    }
+                }
+            }
+        }
+        if references.archived_static_thumbnail.is_some()
+            || !references.archived_hover_preview.is_empty()
+        {
+            preserved.insert(item.id.clone(), references);
+        }
+    }
+    (preserved, issues)
+}
+
+fn finalization_report_for_project(
+    app: &AppHandle,
+    settings: &DeviceSettings,
+    catalogue: &Catalogue,
+    project: &ProjectRecord,
+    directory: &Path,
+) -> Result<ProjectFinalizationReport, String> {
+    let previous = load_optional_portable_project_metadata(directory)?;
+    let previous_recordings = previous
+        .as_ref()
+        .map(|metadata| {
+            metadata
+                .finalization
+                .collected_recordings
+                .iter()
+                .map(|recording| (recording.project_relative_path.clone(), recording.clone()))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+    let inventory = inventory_project_directory(&project.id, &project.name, directory)?;
+    let candidates = inventory
+        .items
+        .iter()
+        .filter(|asset| is_project_collection_candidate(asset))
+        .map(|asset| {
+            let path = fs_safe::resolve_existing(directory, &asset.relative_path)?;
+            let snapshot = fs_safe::snapshot(&path)?;
+            Ok(CollectionCandidate {
+                file_identity: file_identity(&path)?,
+                modified_millis: snapshot
+                    .modified_millis
+                    .map(|value| value.min(u128::from(u64::MAX)) as u64),
+                path,
+                relative_path: asset.relative_path.clone(),
+                size_bytes: asset.size_bytes,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let state = app.state::<NativeState>();
+    state
+        .project_finalization_cancelled
+        .store(false, Ordering::Release);
+    let (collected_recordings, mut issues) =
+        project_finalization::match_collected_recordings(&candidates, catalogue, |candidate| {
+            if let Some(previous) = previous_recordings.get(&candidate.relative_path) {
+                if previous.size_bytes == candidate.size_bytes
+                    && previous.project_file_modified_millis == candidate.modified_millis
+                    && previous.project_file_identity == candidate.file_identity
+                    && !previous.sha256.is_empty()
+                {
+                    return Ok(previous.sha256.clone());
+                }
+            }
+            let before = fs_safe::snapshot(&candidate.path)?;
+            if before.length != candidate.size_bytes {
+                return Err("File changed after project inventory".into());
+            }
+            let volume_id = volume_resource_id(&candidate.path)?;
+            let mut permit = state.volume_governor.acquire(
+                resource_governor::Request::new(
+                    format!("Project finalization: {}", candidate.relative_path),
+                    resource_governor::PRIORITY_EXPLICIT_SCAN,
+                    false,
+                    vec![resource_governor::VolumeNeed::read(volume_id.clone())],
+                ),
+                || state.project_finalization_cancelled.load(Ordering::Acquire),
+            )?;
+            let hash = sha256_cancellable(&candidate.path, || {
+                state.project_finalization_cancelled.load(Ordering::Acquire)
+            })
+            .map_err(|error| {
+                permit.record_error(error.clone());
+                error
+            })?;
+            permit.add_bytes_for(&volume_id, before.length, 0);
+            if fs_safe::snapshot(&candidate.path).ok().as_ref() != Some(&before) {
+                return Err("File changed while content identity was calculated".into());
+            }
+            Ok(hash)
+        });
+    let index = premiere_index_path(app, &project.id)
+        .ok()
+        .and_then(|path| read_json::<PremiereProjectIndex>(&path).ok());
+    let premiere_evidence_state = match index.as_ref() {
+        None => "missing",
+        Some(index) if index.status != "supported" => "unsupported",
+        Some(index) if !premiere_index_snapshot_is_current(settings, &project.id, index) => "stale",
+        Some(index) if !index.current_evidence_complete => "incomplete",
+        Some(_) => "current",
+    }
+    .to_string();
+    let (unresolved_dependencies, missing_files, dependency_issues) =
+        project_dependency_report(directory, index.as_ref());
+    issues.extend(dependency_issues);
+    if premiere_evidence_state != "current" {
+        issues.push(format!(
+            "Selected project's saved Premiere evidence is {premiere_evidence_state}; finalization remains uncertain"
+        ));
+    }
+    issues.sort();
+    issues.dedup();
+    Ok(ProjectFinalizationReport {
+        project_id: project.id.clone(),
+        generated_at: Utc::now().to_rfc3339(),
+        shared_with_unfinished_projects: project_finalization::shared_with_unfinished_projects(
+            &project.id,
+            &collected_recordings,
+            catalogue,
+        ),
+        collected_recordings,
+        unresolved_dependencies,
+        missing_files,
+        issues,
+        premiere_evidence_state,
+        // Completion records user intent. Archive verification remains a
+        // separate future state and is never inferred here.
+        archive_complete: false,
+    })
+}
+
+fn ensure_finalization_commit_allowed(
+    cancelled: &AtomicBool,
+    completed: bool,
+) -> Result<(), String> {
+    if completed && cancelled.load(Ordering::Acquire) {
+        Err("Project finalization was cancelled; no completion state was saved".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn set_project_completion(
+    app: AppHandle,
+    project_id: String,
+    completed: bool,
+) -> Result<ProjectCompletionOutcome, String> {
+    let initial_settings = load_settings_file(&app)?;
+    let initial_catalogue = load_catalogue_file(&initial_settings)?;
+    let initial_project = initial_catalogue
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .cloned()
+        .ok_or("Unknown project")?;
+    let initial_directory = resolve_known_project_directory(&initial_settings, &project_id)?;
+    let initial_portable = load_optional_portable_project_metadata(&initial_directory)?;
+    let initial_portable_fingerprint = portable_metadata_fingerprint(&initial_directory)?;
+    let catalogue_root = catalogue_dir(&initial_settings)?;
+    let initial_signature = catalogue::event_signature(&catalogue_root)?;
+
+    let mut report = if completed {
+        let worker_app = app.clone();
+        let worker_settings = initial_settings.clone();
+        let worker_catalogue = initial_catalogue.clone();
+        let worker_project = initial_project.clone();
+        let worker_directory = initial_directory.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut selected_catalogue = worker_catalogue.clone();
+            selected_catalogue
+                .projects
+                .retain(|project| project.id == worker_project.id);
+            let _ = refresh_changed_premiere_indexes(
+                &worker_app,
+                &worker_settings,
+                &selected_catalogue,
+                1,
+            )?;
+            finalization_report_for_project(
+                &worker_app,
+                &worker_settings,
+                &worker_catalogue,
+                &worker_project,
+                &worker_directory,
+            )
+        })
+        .await
+        .map_err(|error| format!("Project finalization worker failed: {error}"))??
+    } else {
+        initial_portable
+            .as_ref()
+            .map(|metadata| metadata.finalization.clone())
+            .unwrap_or(ProjectFinalizationReport {
+                project_id: project_id.clone(),
+                generated_at: Utc::now().to_rfc3339(),
+                collected_recordings: vec![],
+                unresolved_dependencies: vec![],
+                missing_files: vec![],
+                shared_with_unfinished_projects: vec![],
+                issues: vec![
+                    "Project reopened; no prior portable finalization report was available".into(),
+                ],
+                premiere_evidence_state: "missing".into(),
+                archive_complete: false,
+            })
+    };
+
+    let state = app.state::<NativeState>();
+    ensure_finalization_commit_allowed(&state.project_finalization_cancelled, completed)?;
+    let _manifest_guard = state.project_manifest_write.lock().unwrap();
+    let settings = load_settings_file(&app)?;
+    let directory = resolve_known_project_directory(&settings, &project_id)?;
+    if directory != initial_directory
+        || catalogue::event_signature(&catalogue_dir(&settings)?)? != initial_signature
+        || portable_metadata_fingerprint(&directory)? != initial_portable_fingerprint
+    {
+        return Err(
+            "Project or catalogue state changed during finalization; no completion state was saved"
+                .into(),
+        );
+    }
+    let catalogue = {
+        let _catalogue_guard = state.catalogue_write.lock().unwrap();
+        load_catalogue_file(&settings)?
+    };
+    let mut project = catalogue
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .cloned()
+        .ok_or("Unknown project")?;
+    let now = Utc::now().to_rfc3339();
+    project_finalization::apply_completion_state(&mut project, completed, now);
+    persist_project_manifest_intents(
+        &project_manifest_sync_path(&app)?,
+        [(
+            project.id.clone(),
+            Some(directory.to_string_lossy().into_owned()),
+        )],
+    )?;
+    {
+        // Serialize the final cancellation observation with the completion
+        // append. A cancellation that acquires this gate first prevents the
+        // completion event; one that waits acquired after the commit boundary.
+        let _completion_guard = state.project_finalization_commit.lock().unwrap();
+        ensure_finalization_commit_allowed(&state.project_finalization_cancelled, completed)?;
+        let _catalogue_guard = state.catalogue_write.lock().unwrap();
+        append_events(
+            &settings,
+            vec![CatalogueEvent::ProjectUpserted {
+                project: project.clone(),
+            }],
+        )?;
+    }
+    let next = load_catalogue_file(&settings)?;
+    let collected_media_ids = report
+        .collected_recordings
+        .iter()
+        .map(|recording| recording.media_id.clone())
+        .collect::<HashSet<_>>();
+    let (mut derivative_archives, derivative_issues) = preserve_project_derivatives(
+        &settings,
+        &directory,
+        &next,
+        &project.id,
+        &collected_media_ids,
+    );
+    report.issues.extend(derivative_issues);
+    report.issues.sort();
+    report.issues.dedup();
+    let prior_metadata = initial_portable;
+    if let Some(previous) = prior_metadata.as_ref() {
+        for portable in &previous.media {
+            let references = derivative_archives
+                .entry(portable.id.clone())
+                .or_insert_with(|| PortableDerivativeReferences {
+                    static_thumbnail: portable.derivatives.static_thumbnail.clone(),
+                    shared_hover_preview_key: portable.derivatives.shared_hover_preview_key.clone(),
+                    archived_static_thumbnail: None,
+                    archived_hover_preview: vec![],
+                });
+            if references.archived_static_thumbnail.is_none() {
+                if let Some(asset) = portable.derivatives.archived_static_thumbnail.as_ref() {
+                    let valid = fs_safe::resolve_existing(&directory, &asset.relative_path)
+                        .ok()
+                        .and_then(|path| {
+                            fs_safe::snapshot(&path)
+                                .ok()
+                                .filter(|snapshot| snapshot.length == asset.size_bytes)
+                                .and_then(|_| sha256(&path).ok())
+                        })
+                        .is_some_and(|hash| hash == asset.sha256);
+                    if valid {
+                        references.archived_static_thumbnail = Some(asset.clone());
+                    } else {
+                        report.issues.push(format!(
+                            "{} portable thumbnail is missing or changed",
+                            portable.id
+                        ));
+                    }
+                }
+            }
+            if references.archived_hover_preview.is_empty()
+                && !portable.derivatives.archived_hover_preview.is_empty()
+            {
+                let all_valid = portable
+                    .derivatives
+                    .archived_hover_preview
+                    .iter()
+                    .all(|asset| {
+                        fs_safe::resolve_existing(&directory, &asset.relative_path)
+                            .ok()
+                            .and_then(|path| {
+                                fs_safe::snapshot(&path)
+                                    .ok()
+                                    .filter(|snapshot| snapshot.length == asset.size_bytes)
+                                    .and_then(|_| sha256(&path).ok())
+                            })
+                            .is_some_and(|hash| hash == asset.sha256)
+                    });
+                if all_valid {
+                    references.archived_hover_preview =
+                        portable.derivatives.archived_hover_preview.clone();
+                } else {
+                    report.issues.push(format!(
+                        "{} portable hover preview is incomplete or changed",
+                        portable.id
+                    ));
+                }
+            }
+        }
+    }
+    report.issues.sort();
+    report.issues.dedup();
+    let extensions = prior_metadata
+        .as_ref()
+        .map(|metadata| metadata.extensions.clone())
+        .unwrap_or_default();
+    let revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
+    let metadata = project_finalization::build_portable_metadata(
+        &project,
+        &next,
+        report.clone(),
+        revision,
+        extensions,
+        &derivative_archives,
+    );
+    let metadata_path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
+    if let Err(error) = write_json(&metadata_path, &metadata) {
+        let rollback = {
+            let _catalogue_guard = state.catalogue_write.lock().unwrap();
+            append_events(
+                &settings,
+                vec![CatalogueEvent::ProjectUpserted {
+                    project: initial_project,
+                }],
+            )
+        };
+        return match rollback {
+            Ok(()) => Err(format!(
+                "Portable finalization metadata could not be saved, so the project status change was rolled back: {error}"
+            )),
+            Err(rollback_error) => Err(format!(
+                "Portable finalization metadata could not be saved after the project event, and recovery also failed. Retry project synchronization before continuing: {error}; recovery: {rollback_error}"
+            )),
+        };
+    }
+    let _ = reconcile_project_manifests(
+        &app,
+        &settings,
+        &next,
+        std::iter::empty::<(String, Option<String>)>(),
+    )?;
+    let _ = app.emit("catalogue-changed", ());
+    Ok(ProjectCompletionOutcome {
+        project,
+        report,
+        portable_metadata_path: project_finalization::PORTABLE_METADATA_FILENAME.into(),
+    })
+}
+
+#[tauri::command]
+fn cancel_project_finalization(state: State<'_, NativeState>) {
+    let _completion_guard = state.project_finalization_commit.lock().unwrap();
+    state
+        .project_finalization_cancelled
+        .store(true, Ordering::Release);
+}
+
+fn restore_portable_derivatives(
+    settings: &DeviceSettings,
+    portable_root: &Path,
+    metadata: &project_finalization::PortableProjectMetadata,
+) -> (usize, Vec<String>) {
+    let mut restored = 0;
+    let mut issues = Vec::new();
+    let thumbnail_root = match shared_thumbnail_root(settings) {
+        Ok(root) => Some(root),
+        Err(error) => {
+            issues.push(format!("Thumbnail restoration needs review: {error}"));
+            None
+        }
+    };
+    let hover_root = match hover_preview_root(settings) {
+        Ok(root) => Some(root),
+        Err(error) => {
+            issues.push(format!("Hover-preview restoration needs review: {error}"));
+            None
+        }
+    };
+    for portable in &metadata.media {
+        if let (Some(asset), Some(reference)) = (
+            portable.derivatives.archived_static_thumbnail.as_ref(),
+            portable.derivatives.static_thumbnail.as_deref(),
+        ) {
+            if catalogue::safe_cache_reference(reference) {
+                if let Some(root) = thumbnail_root.as_ref() {
+                    match project_archive::restore_asset(
+                        portable_root,
+                        &asset.relative_path,
+                        asset.size_bytes,
+                        &asset.sha256,
+                        root,
+                        reference,
+                    ) {
+                        Ok(()) => restored += 1,
+                        Err(error) => {
+                            issues.push(format!("{} thumbnail needs review: {error}", portable.id))
+                        }
+                    }
+                }
+            } else {
+                issues.push(format!(
+                    "{} thumbnail reference is unsafe and was not restored",
+                    portable.id
+                ));
+            }
+        }
+        for asset in &portable.derivatives.archived_hover_preview {
+            let marker = format!(
+                "/hover/{}/",
+                portable
+                    .derivatives
+                    .shared_hover_preview_key
+                    .as_deref()
+                    .unwrap_or_default()
+            );
+            let normalized = asset.relative_path.replace('\\', "/");
+            let Some((_, suffix)) = normalized.split_once(&marker) else {
+                issues.push(format!(
+                    "{} hover preview path is incompatible and was not restored",
+                    portable.id
+                ));
+                continue;
+            };
+            let Some(fingerprint) = portable.derivatives.shared_hover_preview_key.as_deref() else {
+                issues.push(format!(
+                    "{} hover preview fingerprint is missing and was not restored",
+                    portable.id
+                ));
+                continue;
+            };
+            let target = format!("{fingerprint}/{suffix}");
+            if let Some(root) = hover_root.as_ref() {
+                match project_archive::restore_asset(
+                    portable_root,
+                    &asset.relative_path,
+                    asset.size_bytes,
+                    &asset.sha256,
+                    root,
+                    &target,
+                ) {
+                    Ok(()) => restored += 1,
+                    Err(error) => issues.push(format!(
+                        "{} hover preview needs review: {error}",
+                        portable.id
+                    )),
+                }
+            }
+        }
+    }
+    issues.sort();
+    issues.dedup();
+    (restored, issues)
+}
+
+fn recover_project_archive_sync(
+    app: &AppHandle,
+    project_id: &str,
+) -> Result<ProjectArchiveRecoveryOutcome, String> {
+    let settings = load_settings_file(app)?;
+    let directory = resolve_known_project_directory(&settings, project_id)?;
+    let metadata = load_portable_project_metadata(&directory)?;
+    if metadata.project.id != project_id {
+        return Err("Portable metadata belongs to a different project".into());
+    }
+    let catalogue = load_catalogue_file(&settings)?;
+    let initial_metadata_fingerprint = portable_metadata_fingerprint(&directory)?;
+    let (recoverable, mut issues) = project_finalization::recoverable_media(&metadata, &catalogue);
+    let state = app.state::<NativeState>();
+    configure_volume_governor(&state, &settings);
+    state
+        .project_finalization_cancelled
+        .store(false, Ordering::Release);
+    let mut verified_ids = Vec::new();
+    for portable in recoverable {
+        if state.project_finalization_cancelled.load(Ordering::Acquire) {
+            return Err("Archive recovery cancelled safely before catalogue update".into());
+        }
+        let verification = project_finalization::verify_recovery_recording(
+            &metadata,
+            portable,
+            &directory,
+            |path| {
+                let snapshot = fs_safe::snapshot(path)?;
+                let volume_id = volume_resource_id(path)?;
+                let mut permit = state.volume_governor.acquire(
+                    resource_governor::Request::new(
+                        format!("Archive recovery: {}", portable.original_filename),
+                        resource_governor::PRIORITY_RECOVERY,
+                        false,
+                        vec![resource_governor::VolumeNeed::read(volume_id.clone())],
+                    ),
+                    || state.project_finalization_cancelled.load(Ordering::Acquire),
+                )?;
+                let hash = sha256_cancellable(path, || {
+                    state.project_finalization_cancelled.load(Ordering::Acquire)
+                })
+                .map_err(|error| {
+                    permit.record_error(error.clone());
+                    error
+                })?;
+                permit.add_bytes_for(&volume_id, snapshot.length, 0);
+                Ok(hash)
+            },
+        );
+        if let Err(error) = verification {
+            if state.project_finalization_cancelled.load(Ordering::Acquire) {
+                return Err("Archive recovery cancelled safely before catalogue update".into());
+            }
+            issues.push(format!("{error}; identity was not recovered"));
+            continue;
+        }
+        verified_ids.push(portable.id.clone());
+    }
+    let mut recovered_ids = Vec::new();
+    if !verified_ids.is_empty() {
+        let _settings_guard = state.project_manifest_write.lock().unwrap();
+        let current_settings = load_settings_file(app)?;
+        let current_directory = resolve_known_project_directory(&current_settings, project_id)?;
+        if current_settings.device_id != settings.device_id
+            || current_settings.master_bin_path != settings.master_bin_path
+            || current_settings.catalogue_in_master_bin != settings.catalogue_in_master_bin
+            || current_settings.shared_catalogue_path != settings.shared_catalogue_path
+            || current_directory != directory
+            || portable_metadata_fingerprint(&current_directory)? != initial_metadata_fingerprint
+        {
+            return Err(
+                "Storage settings or portable metadata changed during recovery; no identities were committed"
+                    .into(),
+            );
+        }
+        let _guard = state.catalogue_write.lock().unwrap();
+        let current_catalogue = load_catalogue_file(&current_settings)?;
+        let (still_recoverable, concurrent_issues) =
+            project_finalization::recoverable_media(&metadata, &current_catalogue);
+        issues.extend(concurrent_issues);
+        let current_revision = catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
+        let metadata_is_current =
+            project_finalization::portable_metadata_is_current(&metadata, &current_revision);
+        let mut events = Vec::new();
+        for media_id in verified_ids {
+            let Some(portable) = still_recoverable
+                .iter()
+                .copied()
+                .find(|portable| portable.id == media_id)
+            else {
+                issues.push(format!(
+                    "{media_id} changed concurrently or conflicts with the current catalogue; identity was not recovered"
+                ));
+                continue;
+            };
+            let media = if metadata_is_current {
+                project_finalization::recovered_media_item(portable)
+            } else {
+                project_finalization::recovered_identity_item(portable)
+            };
+            events.push(CatalogueEvent::MediaRegistered { media });
+            recovered_ids.push(media_id);
+        }
+        if !events.is_empty() {
+            append_events(&current_settings, events)?;
+        }
+        if !metadata_is_current && !recovered_ids.is_empty() {
+            issues.push(
+                "Missing identities were recovered, but portable tags, notes, favourites, projects and derivative references were not restored because the catalogue revision is newer or different"
+                    .into(),
+            );
+        }
+    }
+    let (derivatives_restored, derivative_issues) =
+        restore_portable_derivatives(&settings, &directory, &metadata);
+    issues.extend(derivative_issues);
+    let recovered_media = recovered_ids.len();
+    if !recovered_ids.is_empty() {
+        let _settings_guard = state.project_manifest_write.lock().unwrap();
+        let mut next_settings = load_settings_file(app)?;
+        next_settings
+            .temporary_storage_media_ids
+            .extend(recovered_ids);
+        next_settings.temporary_storage_media_ids.sort();
+        next_settings.temporary_storage_media_ids.dedup();
+        write_json(&settings_path(app)?, &next_settings)?;
+        let _ = app.emit("catalogue-changed", ());
+    }
+    issues.sort();
+    issues.dedup();
+    Ok(ProjectArchiveRecoveryOutcome {
+        recovered_media,
+        derivatives_restored,
+        issues,
+    })
+}
+
+#[tauri::command]
+async fn recover_project_archive(
+    app: AppHandle,
+    project_id: String,
+) -> Result<ProjectArchiveRecoveryOutcome, String> {
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        recover_project_archive_sync(&worker_app, &project_id)
+    })
+    .await
+    .map_err(|error| format!("Archive recovery worker failed: {error}"))?
 }
 
 fn update_project_inventory_operation(
@@ -8755,8 +10871,7 @@ fn evidence_matches(
                 && evidence.observed_modified_millis == observed_modified_millis
                 && evidence.observed_sha256.as_deref() == observed_sha256
                 && evidence.needs_review == needs_review
-                && evidence.verification_method.as_deref().unwrap_or("deep")
-                    == verification_method
+                && evidence.verification_method.as_deref().unwrap_or("deep") == verification_method
         })
 }
 
@@ -9371,7 +11486,7 @@ fn verify_media_integrity(
         Ok(hash) => hash,
         Err(error) => {
             if !error.contains("cancelled safely") {
-            volume_permit.record_error(error.clone());
+                volume_permit.record_error(error.clone());
             }
             return Err(error);
         }
@@ -9638,14 +11753,23 @@ fn approve_media_relocation(
         }
         let snapshot = fs_safe::snapshot(&destination)?;
         if snapshot.length != item.technical.size_bytes {
-            return Err(format!("{} changed size since review", item.original_filename));
+            return Err(format!(
+                "{} changed size since review",
+                item.original_filename
+            ));
         }
         let observed_sha256 = sha256(&destination)?;
         if !observed_sha256.eq_ignore_ascii_case(&item.sha256) {
-            return Err(format!("{} no longer matches its stored SHA-256", item.original_filename));
+            return Err(format!(
+                "{} no longer matches its stored SHA-256",
+                item.original_filename
+            ));
         }
         if fs_safe::snapshot(&destination)? != snapshot {
-            return Err(format!("{} changed during relocation approval", item.original_filename));
+            return Err(format!(
+                "{} changed during relocation approval",
+                item.original_filename
+            ));
         }
         volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
         events.push(CatalogueEvent::MediaRelocated {
@@ -9781,10 +11905,7 @@ fn valid_cached_thumbnail(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !metadata.file_type().is_file()
-        || metadata.len() < 4
-        || metadata.len() > 10 * 1024 * 1024
-    {
+    if !metadata.file_type().is_file() || metadata.len() < 4 || metadata.len() > 10 * 1024 * 1024 {
         return false;
     }
     let Ok(mut file) = File::open(path) else {
@@ -11816,7 +13937,9 @@ fn validated_cleanup_reveal_path(
     if let Ok(path) = fs_safe::resolve_existing(&root, relative) {
         return Ok(path);
     }
-    let parent = Path::new(relative).parent().unwrap_or_else(|| Path::new(""));
+    let parent = Path::new(relative)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
     if parent.as_os_str().is_empty() {
         Ok(root)
     } else {
@@ -11933,8 +14056,7 @@ fn open_support_link(app: AppHandle, destination: String) -> Result<(), String> 
 }
 
 fn approved_public_installer_url(url: &str) -> bool {
-    const PREFIX: &str =
-        "https://github.com/Dubcodes/kairix-pimp/releases/download/";
+    const PREFIX: &str = "https://github.com/Dubcodes/kairix-pimp/releases/download/";
     let Some(relative) = url.strip_prefix(PREFIX) else {
         return false;
     };
@@ -11952,7 +14074,11 @@ fn approved_public_installer_url(url: &str) -> bool {
         && tag
             .bytes()
             .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'.' | b'-'))
-        && filename == format!("Kairix-PIMP-Light-{}-Windows-x64-Setup-Unsigned.exe", &tag[1..])
+        && filename
+            == format!(
+                "Kairix-PIMP-Light-{}-Windows-x64-Setup-Unsigned.exe",
+                &tag[1..]
+            )
         && filename
             .bytes()
             .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'.' | b'-'))
@@ -13321,11 +15447,20 @@ pub fn run() {
             create_project,
             retry_project_synchronization,
             inventory_project,
+            set_project_completion,
+            cancel_project_finalization,
+            recover_project_archive,
             initialize_backup_jobs,
+            initialize_archive_restore_jobs,
+            list_archive_restore_jobs,
             list_backup_jobs,
             start_project_backup,
             retry_project_backup,
             verify_project_backup,
+            register_verified_external_storage,
+            restore_verified_archive,
+            restore_returned_project,
+            cancel_archive_restore,
             test_project_backup_restore,
             open_project_folder,
             reveal_project_asset,
@@ -13377,6 +15512,182 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_finalization_never_allows_completion_commit() {
+        let cancelled = AtomicBool::new(true);
+        assert!(ensure_finalization_commit_allowed(&cancelled, true).is_err());
+        assert!(ensure_finalization_commit_allowed(&cancelled, false).is_ok());
+        cancelled.store(false, Ordering::Release);
+        assert!(ensure_finalization_commit_allowed(&cancelled, true).is_ok());
+    }
+
+    #[test]
+    fn unsupported_portable_schema_is_rejected_without_rewrite() {
+        let root = temporary("unsupported-portable-schema");
+        let path = root.join(project_finalization::PORTABLE_METADATA_FILENAME);
+        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "schemaVersion": 999,
+            "generatedAt": "now",
+            "project": {
+                "id": "project-a", "name": "Project", "notes": "", "tags": [],
+                "createdAt": "now", "completedAt": null, "reopenedAt": null,
+                "archiveVerifiedAt": null
+            },
+            "media": [],
+            "finalization": {
+                "projectId": "project-a", "generatedAt": "now", "collectedRecordings": [],
+                "unresolvedDependencies": [], "missingFiles": [],
+                "sharedWithUnfinishedProjects": [], "issues": [],
+                "premiereEvidenceState": "missing", "archiveComplete": false
+            },
+            "catalogueRevision": {"device-a": 1},
+            "extensions": {"future.analysis": {"preserve": true}}
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(load_optional_portable_project_metadata(&root).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_restore_is_recoverable_and_repeated_marking_is_idempotent() {
+        let mut jobs = vec![ArchiveRestoreJob {
+            state: "copying".into(),
+            ..Default::default()
+        }];
+        assert!(mark_interrupted_archive_restore_jobs(&mut jobs));
+        assert_eq!(jobs[0].state, "interrupted");
+        assert_eq!(jobs[0].issues.len(), 1);
+        assert!(!mark_interrupted_archive_restore_jobs(&mut jobs));
+        assert_eq!(jobs[0].issues.len(), 1);
+    }
+
+    #[test]
+    fn restore_commit_revalidation_rejects_storage_setting_changes() {
+        let mut initial = DeviceSettings::default();
+        initial.device_id = "device-a".into();
+        initial.master_bin_path = "C:/Master".into();
+        initial.shared_catalogue_path = "C:/Master/.pimp".into();
+        let registration = ExternalStorageRegistration {
+            backup_id: "backup-a".into(),
+            project_id: "project-a".into(),
+            generation_path: "E:/verified/project-a".into(),
+            destination_volume_id: "volume-e".into(),
+            manifest_sha256: "manifest-hash".into(),
+            verified_at: "now".into(),
+            media_ids: vec!["media-a".into()],
+        };
+        initial
+            .external_storage_registrations
+            .push(registration.clone());
+        assert!(restore_settings_match(&initial, &initial, &registration));
+
+        let mut changed = initial.clone();
+        changed.master_bin_path = "D:/Different Master".into();
+        assert!(!restore_settings_match(&initial, &changed, &registration));
+
+        let mut removed = initial.clone();
+        removed.external_storage_registrations.clear();
+        assert!(!restore_settings_match(&initial, &removed, &registration));
+    }
+
+    #[test]
+    fn archive_restore_single_flight_owns_its_cancellation_token() {
+        let state = NativeState::default();
+        let first = begin_archive_restore(&state).unwrap();
+        assert!(begin_archive_restore(&state).is_err());
+        assert!(!first.cancelled.load(Ordering::Acquire));
+        state
+            .archive_restore_active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .cancelled
+            .store(true, Ordering::Release);
+        assert!(first.cancelled.load(Ordering::Acquire));
+        finish_archive_restore(&state, "another-operation");
+        assert!(begin_archive_restore(&state).is_err());
+        finish_archive_restore(&state, &first.id);
+        assert!(begin_archive_restore(&state).is_ok());
+    }
+
+    #[test]
+    fn archive_restore_terminal_state_preserves_committed_files() {
+        let restored = ArchiveRestoreFile {
+            state: "restored".into(),
+            ..Default::default()
+        };
+        let active = ArchiveRestoreFile {
+            state: "verifying".into(),
+            ..Default::default()
+        };
+        let mut cancelled = ArchiveRestoreJob {
+            state: "verifying".into(),
+            files: vec![restored.clone(), active.clone()],
+            ..Default::default()
+        };
+        apply_archive_restore_terminal_state(&mut cancelled, true, "__cancelled__");
+        assert_eq!(cancelled.state, "cancelled");
+        assert_eq!(cancelled.files[0].state, "restored");
+        assert_eq!(cancelled.files[1].state, "cancelled");
+
+        let mut failed = ArchiveRestoreJob {
+            state: "copying".into(),
+            files: vec![restored, active],
+            ..Default::default()
+        };
+        apply_archive_restore_terminal_state(&mut failed, false, "synthetic failure");
+        assert_eq!(failed.state, "needs-attention");
+        assert_eq!(failed.files[0].state, "restored");
+        assert_eq!(failed.files[1].state, "needs-attention");
+        assert_eq!(failed.files[1].detail.as_deref(), Some("synthetic failure"));
+    }
+
+    #[test]
+    fn project_dependency_report_distinguishes_missing_and_unsafe_paths() {
+        let root = temporary("project-finalization-dependencies");
+        fs::write(root.join("present.mov"), b"synthetic").unwrap();
+        let index = PremiereProjectIndex {
+            parser_version: premiere_index::PARSER_VERSION.into(),
+            status: "supported".into(),
+            current_evidence_complete: true,
+            media_references: vec![
+                premiere_index::PremiereMediaReference {
+                    path: "present.mov".into(),
+                    evidence: "imported-in-saved-project".into(),
+                    media_id: None,
+                    sequence_ids: vec![],
+                    timeline_placements: 0,
+                },
+                premiere_index::PremiereMediaReference {
+                    path: "missing.mov".into(),
+                    evidence: "imported-in-saved-project".into(),
+                    media_id: None,
+                    sequence_ids: vec![],
+                    timeline_placements: 0,
+                },
+                premiere_index::PremiereMediaReference {
+                    path: "../outside.mov".into(),
+                    evidence: "imported-in-saved-project".into(),
+                    media_id: None,
+                    sequence_ids: vec![],
+                    timeline_placements: 0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (unresolved, missing, issues) = project_dependency_report(&root, Some(&index));
+        assert!(unresolved.iter().any(|value| value == "present.mov"));
+        assert!(unresolved
+            .iter()
+            .any(|value| value.starts_with("../outside.mov")));
+        assert_eq!(missing, vec!["missing.mov"]);
+        assert!(issues.is_empty());
+    }
 
     #[test]
     fn cleanup_acceptance_requires_an_independent_matching_trust_record() {
@@ -13820,10 +16131,7 @@ mod tests {
             length: snapshot.length + 1,
             modified_millis: snapshot.modified_millis,
         };
-        assert_ne!(
-            fingerprint,
-            playback_proxy_fingerprint(&item, &changed)
-        );
+        assert_ne!(fingerprint, playback_proxy_fingerprint(&item, &changed));
         assert!(playback_proxy_path(&root, &item, &fingerprint)
             .file_name()
             .unwrap()
@@ -14778,7 +17086,10 @@ mod tests {
             ),
             1
         );
-        assert_ne!(sha256(&changed_same_size).unwrap(), catalogue.media[0].sha256);
+        assert_ne!(
+            sha256(&changed_same_size).unwrap(),
+            catalogue.media[0].sha256
+        );
 
         // Identical bytes under another name are deliberately not discovered
         // as duplicates until the copy-time content hash exists.
@@ -15004,7 +17315,10 @@ mod tests {
         retained.media_id = "support-media".into();
         retained.source_path = support.to_string_lossy().into_owned();
         retained.source_relative_path = "clip.xml".into();
-        retained.destination_path = master.join("20261125/clip.xml").to_string_lossy().into_owned();
+        retained.destination_path = master
+            .join("20261125/clip.xml")
+            .to_string_lossy()
+            .into_owned();
         retained.relative_path = "20261125/clip.xml".into();
         retained.original_filename = "clip.xml".into();
         retained.media_kind = "sidecar".into();
@@ -15044,7 +17358,9 @@ mod tests {
         assert!(deep.issues.is_empty());
         assert!(deep.destination_bytes_read.is_empty());
         job.files[0].duplicate_existing_relative_path = Some("20261125/clip.mp4".into());
-        assert!(reconcile_cleanup_batch(&job, &settings, &catalogue).issues.is_empty());
+        assert!(reconcile_cleanup_batch(&job, &settings, &catalogue)
+            .issues
+            .is_empty());
         std::thread::sleep(StdDuration::from_millis(5));
         fs::write(&destination, b"recording").unwrap();
         let targeted = reconcile_cleanup_batch(&job, &settings, &catalogue);
@@ -15102,13 +17418,7 @@ mod tests {
         fs::write(&source, b"expected").unwrap();
         let modified = fs_safe::snapshot(&source).unwrap().modified_millis;
         let identity = file_identity(&source).unwrap();
-        assert!(remove_exact_source(
-            &source,
-            8,
-            modified,
-            "wrong-file-identity"
-        )
-        .is_err());
+        assert!(remove_exact_source(&source, 8, modified, "wrong-file-identity").is_err());
         assert!(source.exists());
         remove_exact_source(&source, 8, modified, &identity).unwrap();
         assert!(!source.exists());
@@ -15120,7 +17430,7 @@ mod tests {
         let root = temporary("cleanup-reveal");
         let card = root.join("card");
         let master = root.join("master");
-        fs::create_dir_all(card.join("DCIM")) .unwrap();
+        fs::create_dir_all(card.join("DCIM")).unwrap();
         fs::create_dir_all(master.join("20261125")).unwrap();
         let source = card.join("DCIM/clip.mp4");
         let destination = master.join("20261125/clip.mp4");
@@ -15310,9 +17620,15 @@ mod tests {
         let source_hash = format!("{:x}", hasher.finalize());
 
         let deep_started = Instant::now();
-        assert_eq!(verify_staged_copy(&staged, size_bytes, &source_hash, "deep").unwrap(), size_bytes);
+        assert_eq!(
+            verify_staged_copy(&staged, size_bytes, &source_hash, "deep").unwrap(),
+            size_bytes
+        );
         let deep_reread_millis = deep_started.elapsed().as_millis() as u64;
-        assert_eq!(verify_staged_copy(&staged, size_bytes, &source_hash, "fast").unwrap(), 0);
+        assert_eq!(
+            verify_staged_copy(&staged, size_bytes, &source_hash, "fast").unwrap(),
+            0
+        );
 
         let journal = root.join("benchmark-journal.json");
         let journal_started = Instant::now();
@@ -16158,7 +18474,7 @@ mod tests {
 
     #[test]
     fn updater_is_a_development_release_and_fails_closed_without_a_public_key() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.4.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.0");
         let configuration =
             updater_configuration_for_key(option_env!("PIMP_UPDATER_PUBLIC_KEY"), "development");
         assert_eq!(configuration.channel, "Development");
@@ -16990,6 +19306,52 @@ mod tests {
     }
 
     #[test]
+    fn recovery_reconciles_verified_journal_after_atomic_promotion() {
+        let root = temporary("verified-promoted-recovery");
+        let master = root.join("master");
+        fs::create_dir(&master).unwrap();
+        let destination = master.join("2026-10-23").join("clip.mp4");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(&destination, b"verified-media").unwrap();
+        let media = new_media(
+            &destination,
+            "2026-10-23/clip.mp4".into(),
+            None,
+            sha256(&destination).unwrap(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        let staging = fs_safe::staging_root(&master, "device-a").unwrap();
+        let journal_path = staging.join("jobs").join("verified.json");
+        write_json(
+            &journal_path,
+            &IngestJournal {
+                job_id: "job".into(),
+                source_path: "source".into(),
+                destination_path: destination.to_string_lossy().into(),
+                staged_name: "promoted.part".into(),
+                status: "verified".into(),
+                detail: None,
+                media: Some(media.clone()),
+            },
+        )
+        .unwrap();
+        let catalogue_root = master.join(".pimp");
+        let recovery = recover_staging(&master, "device-a", Some(&catalogue_root)).unwrap();
+        assert_eq!(recovery.recovered, 1);
+        assert_eq!(recovery.needs_review, 0);
+        assert!(!journal_path.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"verified-media");
+        assert_eq!(
+            catalogue::load(&catalogue_root).unwrap().media[0].id,
+            media.id
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn recovery_preserves_a_committed_journal_when_promoted_bytes_changed() {
         let root = temporary("corrupt-promoted-recovery");
         let master = root.join("master");
@@ -17189,6 +19551,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-22T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         assert!(write_project_manifest(&root, &project, &[]).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
@@ -17221,6 +19586,9 @@ mod tests {
             notes: "notes".into(),
             tags: vec!["tag".into()],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         write_project_manifest(&root, &project, &[]).unwrap();
         let value: serde_json::Value = read_json(&path).unwrap();
@@ -17309,8 +19677,7 @@ mod tests {
         fs::create_dir_all(&second_return).unwrap();
         let second_return = second_return.canonicalize().unwrap();
         let mut second_settings = DeviceSettings::default();
-        second_settings.working_projects_path =
-            second_projects_root.to_string_lossy().into_owned();
+        second_settings.working_projects_path = second_projects_root.to_string_lossy().into_owned();
         let second_state = root.join("second-device-manifest-sync.json");
         assert_eq!(
             project_identity_for_directory(
@@ -17355,6 +19722,9 @@ mod tests {
             notes: "newer manual notes".into(),
             tags: vec!["reviewed".into()],
             created_at: "2026-01-01T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let catalogue = Catalogue {
             projects: vec![project.clone()],
@@ -17372,7 +19742,10 @@ mod tests {
             std::slice::from_ref(&candidate),
         );
         assert_eq!(first.reassociated, 1);
-        assert_eq!(settings.project_paths["project-a"], returned.to_string_lossy());
+        assert_eq!(
+            settings.project_paths["project-a"],
+            returned.to_string_lossy()
+        );
         assert_eq!(catalogue.projects[0].name, "Newer catalogue title");
         assert_eq!(catalogue.projects[0].notes, "newer manual notes");
 
@@ -17427,6 +19800,9 @@ mod tests {
                 notes: String::new(),
                 tags: vec![],
                 created_at: String::new(),
+                completed_at: None,
+                reopened_at: None,
+                archive_verified_at: None,
             })
             .collect();
         let catalogue = Catalogue {
@@ -17539,6 +19915,9 @@ mod tests {
             notes: "newer project notes".into(),
             tags: vec!["retained".into()],
             created_at: "2026-11-25T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let thumbnail_ref = "preserved.jpg";
         catalogue::append(
@@ -17574,8 +19953,14 @@ mod tests {
             .iter()
             .find(|item| item.id == "stable-video-id")
             .unwrap();
-        assert_eq!(projected_video.attached_audio_id.as_deref(), Some("stable-audio-id"));
-        assert_eq!(projected_video.thumbnail_path.as_deref(), Some(thumbnail_ref));
+        assert_eq!(
+            projected_video.attached_audio_id.as_deref(),
+            Some("stable-audio-id")
+        );
+        assert_eq!(
+            projected_video.thumbnail_path.as_deref(),
+            Some(thumbnail_ref)
+        );
         let mut availability = AvailabilityState::default();
         availability.reconcile_catalogue(
             AvailabilityScope::new(master.clone(), catalogue_root.clone()),
@@ -17595,7 +19980,10 @@ mod tests {
         );
         assert_eq!(
             availability.finish(initial_scan, initial_started),
-            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+            RefreshFinish::Applied {
+                changed: true,
+                condition: ScanCondition::Accessible
+            }
         );
 
         fs::rename(master.join("20261125"), &away).unwrap();
@@ -17610,10 +19998,19 @@ mod tests {
         );
         assert_eq!(
             availability.finish(first_scan, first_started),
-            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+            RefreshFinish::Applied {
+                changed: true,
+                condition: ScanCondition::Accessible
+            }
         );
-        assert_eq!(availability.entry("stable-video-id").unwrap().observation, media_availability::AvailabilityObservation::ConfirmedMissing);
-        assert_eq!(availability.entry("stable-audio-id").unwrap().observation, media_availability::AvailabilityObservation::ConfirmedMissing);
+        assert_eq!(
+            availability.entry("stable-video-id").unwrap().observation,
+            media_availability::AvailabilityObservation::ConfirmedMissing
+        );
+        assert_eq!(
+            availability.entry("stable-audio-id").unwrap().observation,
+            media_availability::AvailabilityObservation::ConfirmedMissing
+        );
 
         let restarted_projection = catalogue::load(&catalogue_root).unwrap();
         assert_eq!(restarted_projection.media.len(), 2);
@@ -17626,7 +20023,10 @@ mod tests {
         assert_eq!(restarted_video.notes, "keep description");
         assert!(restarted_video.favourite);
         assert_eq!(restarted_video.project_ids, vec!["project-a"]);
-        assert_eq!(restarted_video.thumbnail_path.as_deref(), Some(thumbnail_ref));
+        assert_eq!(
+            restarted_video.thumbnail_path.as_deref(),
+            Some(thumbnail_ref)
+        );
         assert!(thumbnail.is_file());
         assert!(hover_manifest.is_file());
 
@@ -17642,9 +20042,15 @@ mod tests {
         );
         assert_eq!(
             availability.finish(return_scan, return_started),
-            RefreshFinish::Applied { changed: true, condition: ScanCondition::Accessible }
+            RefreshFinish::Applied {
+                changed: true,
+                condition: ScanCondition::Accessible
+            }
         );
-        assert_eq!(availability.entry("stable-video-id").unwrap().observation, media_availability::AvailabilityObservation::Available);
+        assert_eq!(
+            availability.entry("stable-video-id").unwrap().observation,
+            media_availability::AvailabilityObservation::Available
+        );
         let final_projection = catalogue::load(&catalogue_root).unwrap();
         assert_eq!(final_projection.media.len(), 2);
         assert_eq!(
@@ -17687,6 +20093,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-28T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let event = |device: &str, sequence: u64, event: CatalogueEvent| catalogue::EventEnvelope {
             schema_version: catalogue::EVENT_SCHEMA_VERSION,
@@ -18129,6 +20538,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let source = root.join("source.mp4");
         fs::write(&source, b"synthetic").unwrap();
@@ -18220,6 +20632,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let catalogue = Catalogue {
             projects: vec![project.clone()],
@@ -18276,6 +20691,9 @@ mod tests {
                 notes: String::new(),
                 tags: vec![],
                 created_at: "2026-10-27T00:00:00Z".into(),
+                completed_at: None,
+                reopened_at: None,
+                archive_verified_at: None,
             }],
             ..Default::default()
         };
@@ -18332,6 +20750,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let catalogue = Catalogue {
             projects: vec![project],
@@ -18395,6 +20816,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-27T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let reconcile_called = AtomicBool::new(false);
         let result = commit_project_creation_with(
@@ -18444,6 +20868,9 @@ mod tests {
                 notes: String::new(),
                 tags: vec![],
                 created_at: "2026-10-27T00:00:00Z".into(),
+                completed_at: None,
+                reopened_at: None,
+                archive_verified_at: None,
             }],
             ..Default::default()
         };

@@ -215,10 +215,8 @@ pub fn execute_backup(
         .join(".pimp-generation-root")
         .to_string_lossy()
         .replace('\\', "/");
-    let generation_marker = fs_safe::resolve_for_create(
-        &destination_root,
-        &generation_marker_relative,
-    )?;
+    let generation_marker =
+        fs_safe::resolve_for_create(&destination_root, &generation_marker_relative)?;
     let generation = generation_marker
         .parent()
         .ok_or("Backup generation has no parent directory")?
@@ -250,7 +248,10 @@ pub fn execute_backup(
             return fail_job(
                 job,
                 "needs-attention",
-                &format!("Source changed after backup planning: {}", asset.relative_path),
+                &format!(
+                    "Source changed after backup planning: {}",
+                    asset.relative_path
+                ),
                 &mut checkpoint,
             );
         }
@@ -349,6 +350,29 @@ pub fn execute_backup(
 }
 
 pub fn verify_backup(job: &BackupJob) -> Result<(), String> {
+    let generation = verify_backup_location(job)?;
+    for asset in &job.manifest.assets {
+        let destination = fs_safe::resolve_existing(&generation, &asset.relative_path)?;
+        if destination
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .len()
+            != asset.size_bytes
+            || sha256(&destination)? != asset.sha256
+        {
+            return Err(format!(
+                "Backup verification failed for {}",
+                asset.relative_path
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Revalidate only the registered volume and canonical generation boundary.
+/// Restore performs an independent cancellable SHA-256 pass for each selected
+/// recording, so this avoids an otherwise redundant full-generation read.
+pub fn verify_backup_location(job: &BackupJob) -> Result<PathBuf, String> {
     let destination_root = PathBuf::from(&job.destination_root)
         .canonicalize()
         .map_err(|error| format!("Backup destination is unavailable: {error}"))?;
@@ -361,18 +385,7 @@ pub fn verify_backup(job: &BackupJob) -> Result<(), String> {
     if !fs_safe::within(&destination_root, &generation) {
         return Err("Backup generation escaped the destination root".into());
     }
-    for asset in &job.manifest.assets {
-        let destination = fs_safe::resolve_existing(&generation, &asset.relative_path)?;
-        if destination.metadata().map_err(|error| error.to_string())?.len() != asset.size_bytes
-            || sha256(&destination)? != asset.sha256
-        {
-            return Err(format!(
-                "Backup verification failed for {}",
-                asset.relative_path
-            ));
-        }
-    }
-    Ok(())
+    Ok(generation)
 }
 
 pub fn restore_backup_test(
@@ -399,9 +412,7 @@ pub fn restore_backup_test(
     {
         return Err("Choose an empty folder for the restore test".into());
     }
-    if fs_safe::within(&generation, &restore_root)
-        || fs_safe::within(&restore_root, &generation)
-    {
+    if fs_safe::within(&generation, &restore_root) || fs_safe::within(&restore_root, &generation) {
         return Err("Restore-test destination must be independent of the backup".into());
     }
     let staging_marker = fs_safe::resolve_for_create(
@@ -442,7 +453,11 @@ pub fn restore_backup_test(
     }
     for asset in &job.manifest.assets {
         let restored = fs_safe::resolve_existing(&restore_root, &asset.relative_path)?;
-        if restored.metadata().map_err(|error| error.to_string())?.len() != asset.size_bytes
+        if restored
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .len()
+            != asset.size_bytes
             || sha256(&restored)? != asset.sha256
         {
             return Err(format!(
@@ -528,7 +543,10 @@ fn destination_volume_identity(path: &Path) -> Result<String, String> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut root = vec![0_u16; 1024];
     if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
-        return Err(format!("Cannot identify backup volume: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "Cannot identify backup volume: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let mut serial = 0_u32;
     let mut filesystem = vec![0_u16; 64];
@@ -545,7 +563,10 @@ fn destination_volume_identity(path: &Path) -> Result<String, String> {
         )
     } == 0
     {
-        return Err(format!("Cannot read backup volume identity: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "Cannot read backup volume identity: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     let fs_end = filesystem
         .iter()
@@ -559,7 +580,12 @@ fn destination_volume_identity(path: &Path) -> Result<String, String> {
 
 #[cfg(not(windows))]
 fn destination_volume_identity(path: &Path) -> Result<String, String> {
-    Ok(format!("path:{}", path.canonicalize().map_err(|error| error.to_string())?.display()))
+    Ok(format!(
+        "path:{}",
+        path.canonicalize()
+            .map_err(|error| error.to_string())?
+            .display()
+    ))
 }
 
 #[cfg(test)]
@@ -598,8 +624,13 @@ mod tests {
         assert_eq!(job.state, "verified");
         assert!(!job.manifest.collection_complete);
         assert_eq!(job.files_completed, 3);
-        assert!(Path::new(&job.generation_path).join(BACKUP_MANIFEST_NAME).is_file());
-        assert_eq!(sha256(&source.join("Media/カード 1/clip.mxf")).unwrap(), source_before);
+        assert!(Path::new(&job.generation_path)
+            .join(BACKUP_MANIFEST_NAME)
+            .is_file());
+        assert_eq!(
+            sha256(&source.join("Media/カード 1/clip.mxf")).unwrap(),
+            source_before
+        );
         assert!(checkpoints.contains(&"copying".into()));
         assert!(checkpoints.contains(&"verifying".into()));
         verify_backup(&job).unwrap();
@@ -634,7 +665,12 @@ mod tests {
         fs::write(source.join("clip.mp4"), b"original").unwrap();
         let mut job = plan_backup("project-1", "Proof", &source, &destination).unwrap();
         execute_backup(&mut job, |_| Ok(())).unwrap();
-        fs::write(Path::new(&job.generation_path).join("clip.mp4"), b"tampered").unwrap();
+        fs::write(
+            Path::new(&job.generation_path).join("clip.mp4"),
+            b"tampered",
+        )
+        .unwrap();
+        assert!(verify_backup_location(&job).is_ok());
         assert!(verify_backup(&job).is_err());
         fs::remove_dir_all(root).unwrap();
     }
@@ -650,14 +686,19 @@ mod tests {
         let mut job = plan_backup("project-1", "Proof", &source, &destination).unwrap();
         let result = execute_backup(&mut job, |snapshot| {
             if snapshot.state == "verifying" {
-                fs::write(Path::new(&snapshot.source_root).join("clip.mp4"), b"changed")
-                    .unwrap();
+                fs::write(
+                    Path::new(&snapshot.source_root).join("clip.mp4"),
+                    b"changed",
+                )
+                .unwrap();
             }
             Ok(())
         });
         assert!(result.is_err());
         assert_eq!(job.state, "needs-attention");
-        assert!(!Path::new(&job.generation_path).join(BACKUP_MANIFEST_NAME).exists());
+        assert!(!Path::new(&job.generation_path)
+            .join(BACKUP_MANIFEST_NAME)
+            .exists());
         fs::remove_dir_all(root).unwrap();
     }
 

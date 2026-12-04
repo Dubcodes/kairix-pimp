@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -118,6 +119,9 @@ const mocks = vi.hoisted(() => ({
   installApprovedBetaUpdate: vi.fn(),
   retryProjectSynchronization: vi.fn(),
   inventoryProject: vi.fn(),
+  setProjectCompletion: vi.fn(),
+  cancelProjectFinalization: vi.fn(),
+  recoverProjectArchive: vi.fn(),
   updateProject: vi.fn(),
   openProjectFolder: vi.fn(),
   revealProjectAsset: vi.fn(),
@@ -138,7 +142,15 @@ const mocks = vi.hoisted(() => ({
   startProjectBackup: vi.fn(),
   retryProjectBackup: vi.fn(),
   verifyProjectBackup: vi.fn(),
+  registerVerifiedExternalStorage: vi.fn(),
   testProjectBackupRestore: vi.fn(),
+  archiveRestoreJobs: [] as import('./bridge').ArchiveRestoreJob[],
+  initializeArchiveRestoreJobs: vi.fn(),
+  listArchiveRestoreJobs: vi.fn(),
+  restoreVerifiedArchive: vi.fn(),
+  restoreReturnedProject: vi.fn(),
+  cancelArchiveRestore: vi.fn(),
+  onArchiveRestoreJobsChanged: vi.fn(),
 }));
 
 vi.mock('./bridge', () => ({
@@ -229,12 +241,22 @@ vi.mock('./bridge', () => ({
     createProject: vi.fn(),
     retryProjectSynchronization: mocks.retryProjectSynchronization,
     inventoryProject: mocks.inventoryProject,
+    setProjectCompletion: mocks.setProjectCompletion,
+    cancelProjectFinalization: mocks.cancelProjectFinalization,
+    recoverProjectArchive: mocks.recoverProjectArchive,
     initializeBackupJobs: mocks.initializeBackupJobs,
     listBackupJobs: mocks.listBackupJobs,
     startProjectBackup: mocks.startProjectBackup,
     retryProjectBackup: mocks.retryProjectBackup,
     verifyProjectBackup: mocks.verifyProjectBackup,
+    registerVerifiedExternalStorage: mocks.registerVerifiedExternalStorage,
     testProjectBackupRestore: mocks.testProjectBackupRestore,
+    initializeArchiveRestoreJobs: mocks.initializeArchiveRestoreJobs,
+    listArchiveRestoreJobs: mocks.listArchiveRestoreJobs,
+    restoreVerifiedArchive: mocks.restoreVerifiedArchive,
+    restoreReturnedProject: mocks.restoreReturnedProject,
+    cancelArchiveRestore: mocks.cancelArchiveRestore,
+    onArchiveRestoreJobsChanged: mocks.onArchiveRestoreJobsChanged,
     openProjectFolder: mocks.openProjectFolder,
     revealProjectAsset: mocks.revealProjectAsset,
     rescan: mocks.rescan,
@@ -334,8 +356,135 @@ describe('native application integration', () => {
       screen.getByRole('button', { name: 'Start verified backup' }),
     ).toBeDisabled();
     expect(
+      screen.getByRole('button', {
+        name: 'Recover portable project metadata',
+      }),
+    ).toBeDisabled();
+    expect(
       screen.getByRole('button', { name: 'Open official Degoo web app' }),
     ).toBeTruthy();
+  });
+
+  it('offers registered verified restoration by keyboard and retains external originals', async () => {
+    const backup: import('./bridge').BackupJob = {
+      schemaVersion: 1,
+      id: 'backup-a',
+      projectId: 'project-a',
+      projectName: 'Archive Project',
+      sourceRoot: 'C:\\Projects\\Archive',
+      destinationRoot: 'E:\\Backups',
+      generationPath: 'E:\\Backups\\generation-a',
+      generationRelativePath: 'generation-a',
+      destinationVolumeId: 'volume-e',
+      state: 'verified',
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:00:00Z',
+      filesCompleted: 1,
+      bytesCompleted: 4,
+      manifest: {
+        schemaVersion: 1,
+        backupId: 'backup-a',
+        projectId: 'project-a',
+        createdAt: '2026-12-04T00:00:00Z',
+        sourceFileCount: 1,
+        sourceBytes: 4,
+        collectionComplete: false,
+        assets: [],
+      },
+    };
+    mocks.backupJobs = [backup];
+    mocks.settings.externalStorageRegistrations = [
+      {
+        backupId: 'backup-a',
+        projectId: 'project-a',
+        generationPath: backup.generationPath,
+        destinationVolumeId: 'volume-e',
+        manifestSha256: 'manifest-hash',
+        verifiedAt: '2026-12-04T00:00:00Z',
+        mediaIds: ['media-a'],
+      },
+    ];
+    const restored: import('./bridge').ArchiveRestoreJob = {
+      schemaVersion: 1,
+      id: 'restore-a',
+      backupId: 'backup-a',
+      projectId: 'project-a',
+      state: 'completed',
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:01:00Z',
+      filesCompleted: 1,
+      bytesCompleted: 4,
+      bytesTotal: 4,
+      files: [],
+      issues: [],
+    };
+    mocks.archiveRestoreJobs = [restored];
+    mocks.restoreVerifiedArchive.mockResolvedValue(restored);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    const restore = await screen.findByRole('button', {
+      name: 'Restore to Master Bin',
+    });
+    restore.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.restoreVerifiedArchive).toHaveBeenCalledWith('backup-a'),
+    );
+    expect(
+      await screen.findByText(/External originals were retained/),
+    ).toBeVisible();
+  });
+
+  it('restores verified recordings directly from the selected returned project by keyboard', async () => {
+    mocks.catalogue = {
+      media: [],
+      projects: [
+        {
+          id: 'project-a',
+          name: 'Project Alpha',
+          workingDirectory: 'C:\\Projects\\Project Alpha',
+          mediaIds: [],
+          notes: '',
+          tags: [],
+          createdAt: '2026-12-04T00:00:00Z',
+        },
+      ],
+      updatedAt: '2026-12-04T00:00:00Z',
+    };
+    const restored: import('./bridge').ArchiveRestoreJob = {
+      schemaVersion: 1,
+      id: 'returned-restore-a',
+      backupId: 'returned-project:project-a',
+      projectId: 'project-a',
+      state: 'completed',
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:01:00Z',
+      filesCompleted: 1,
+      bytesCompleted: 4,
+      bytesTotal: 4,
+      files: [],
+      issues: [],
+    };
+    mocks.restoreReturnedProject.mockResolvedValue(restored);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    await user.click(
+      screen.getByRole('combobox', { name: 'Project to back up' }),
+    );
+    await user.click(screen.getByRole('option', { name: /Project Alpha/ }));
+    const restore = screen.getByRole('button', {
+      name: 'Restore returned recordings to Master Bin',
+    });
+    restore.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.restoreReturnedProject).toHaveBeenCalledWith('project-a'),
+    );
+    expect(
+      await screen.findByText(/Returned-project originals were retained/),
+    ).toBeVisible();
   });
   it('previews date, 24-hour and 12-hour folder tokens', () => {
     const now = new Date(2026, 9, 23, 17, 42, 9);
@@ -410,6 +559,21 @@ describe('native application integration', () => {
     mocks.retryProjectBackup.mockReset();
     mocks.verifyProjectBackup.mockReset();
     mocks.testProjectBackupRestore.mockReset();
+    mocks.archiveRestoreJobs = [];
+    mocks.initializeArchiveRestoreJobs.mockReset();
+    mocks.initializeArchiveRestoreJobs.mockImplementation(
+      async () => mocks.archiveRestoreJobs,
+    );
+    mocks.listArchiveRestoreJobs.mockReset();
+    mocks.listArchiveRestoreJobs.mockImplementation(
+      async () => mocks.archiveRestoreJobs,
+    );
+    mocks.restoreVerifiedArchive.mockReset();
+    mocks.restoreReturnedProject.mockReset();
+    mocks.cancelArchiveRestore.mockReset();
+    mocks.cancelArchiveRestore.mockResolvedValue(undefined);
+    mocks.onArchiveRestoreJobsChanged.mockReset();
+    mocks.onArchiveRestoreJobsChanged.mockResolvedValue(() => undefined);
     mocks.clearCompletedIngestJobs.mockReset();
     mocks.clearCompletedIngestJobs.mockImplementation(
       async (jobId?: string) => {
@@ -437,6 +601,7 @@ describe('native application integration', () => {
       foldersInspected: 0,
       manifestsFound: 0,
       reassociated: 0,
+      metadataRestored: 0,
       conflicts: 0,
       issues: [],
       cancelled: false,
@@ -576,6 +741,7 @@ describe('native application integration', () => {
     mocks.retryProjectSynchronization.mockReset();
     mocks.retryProjectSynchronization.mockResolvedValue([]);
     mocks.inventoryProject.mockReset();
+    mocks.setProjectCompletion.mockReset();
     mocks.updateProject.mockReset();
     mocks.updateProject.mockImplementation(async () => mocks.catalogue);
     mocks.openProjectFolder.mockReset();
@@ -861,6 +1027,113 @@ describe('native application integration', () => {
     expect(
       await screen.findByText('Project manifest synchronization completed.'),
     ).toBeVisible();
+  });
+
+  it('marks projects from the keyboard-accessible context menu and shows safety evidence', async () => {
+    const project = {
+      id: 'project-a',
+      name: 'Final Cut',
+      workingDirectory: 'C:\\Projects\\Final Cut',
+      mediaIds: [],
+      notes: '',
+      tags: [],
+      createdAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.catalogue = {
+      media: [],
+      projects: [project],
+      updatedAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.setProjectCompletion.mockResolvedValue({
+      project: { ...project, completedAt: '2026-12-03T01:00:00Z' },
+      portableMetadataPath: '.pimp-project-metadata.json',
+      report: {
+        projectId: 'project-a',
+        generatedAt: '2026-12-03T01:00:00Z',
+        collectedRecordings: [],
+        unresolvedDependencies: ['offline.mov'],
+        missingFiles: [],
+        sharedWithUnfinishedProjects: [],
+        issues: [],
+        archiveComplete: false,
+      },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Projects' }));
+    const card = screen.getByRole('button', { name: /Final Cut/ });
+    card.focus();
+    await user.keyboard('{Shift>}{F10}{/Shift}');
+    const menu = screen.getByRole('menu', { name: 'Project context menu' });
+    await user.click(
+      within(menu).getByRole('menuitem', { name: /Mark as completed/ }),
+    );
+    await waitFor(() =>
+      expect(mocks.setProjectCompletion).toHaveBeenCalledWith(
+        'project-a',
+        true,
+      ),
+    );
+    expect(
+      await screen.findByRole('region', {
+        name: 'Project finalization report',
+      }),
+    ).toBeVisible();
+    expect(screen.getByText(/never authorizes deletion/i)).toBeVisible();
+  });
+
+  it('reopens completed projects without implying archive or cleanup state', async () => {
+    const project = {
+      id: 'project-a',
+      name: 'Completed Cut',
+      workingDirectory: 'C:\\Projects\\Completed Cut',
+      mediaIds: [],
+      notes: '',
+      tags: [],
+      createdAt: '2026-12-02T00:00:00Z',
+      completedAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.catalogue = {
+      media: [],
+      projects: [project],
+      updatedAt: '2026-12-03T00:00:00Z',
+    };
+    mocks.setProjectCompletion.mockResolvedValue({
+      project: {
+        ...project,
+        completedAt: undefined,
+        reopenedAt: '2026-12-03T02:00:00Z',
+      },
+      portableMetadataPath: '.pimp-project-metadata.json',
+      report: {
+        projectId: 'project-a',
+        generatedAt: '2026-12-03T00:00:00Z',
+        collectedRecordings: [],
+        unresolvedDependencies: [],
+        missingFiles: [],
+        sharedWithUnfinishedProjects: [],
+        issues: [],
+        archiveComplete: false,
+      },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Projects' }));
+    const card = screen.getByRole('button', { name: /Completed Cut/ });
+    card.focus();
+    await user.keyboard('{Shift>}{F10}{/Shift}');
+    await user.click(
+      within(
+        screen.getByRole('menu', { name: 'Project context menu' }),
+      ).getByRole('menuitem', { name: /Reopen project/ }),
+    );
+    await waitFor(() =>
+      expect(mocks.setProjectCompletion).toHaveBeenCalledWith(
+        'project-a',
+        false,
+      ),
+    );
+    expect(screen.getByText(/never authorizes deletion/i)).toBeVisible();
   });
 
   it('opens a read-only project workspace and manages linked logical recordings', async () => {
@@ -1917,8 +2190,8 @@ describe('native application integration', () => {
   });
 
   it.each([
-    ['today', 'Today'],
-    ['original-file-dates', 'Use clip date'],
+    ['today', "Use today's date"],
+    ['original-file-dates', 'Use original file dates'],
   ] as const)(
     'keeps all one-off date choices consistent when the saved mode is %s',
     async (savedMode, initialLabel) => {
@@ -1981,14 +2254,16 @@ describe('native application integration', () => {
           '2026-10-31',
         ),
       );
-      await user.click(screen.getByRole('radio', { name: 'Use clip date' }));
+      await user.click(
+        screen.getByRole('radio', { name: 'Use original file dates' }),
+      );
       await waitFor(() =>
         expect(mocks.replanIngestDestinations).toHaveBeenLastCalledWith(
           expect.any(String),
           'original-file-dates',
         ),
       );
-      await user.click(screen.getByRole('radio', { name: 'Today' }));
+      await user.click(screen.getByRole('radio', { name: "Use today's date" }));
       await waitFor(() =>
         expect(mocks.replanIngestDestinations).toHaveBeenLastCalledWith(
           expect.any(String),
@@ -2053,7 +2328,7 @@ describe('native application integration', () => {
         'yesterday',
       ),
     );
-    await user.click(screen.getByRole('radio', { name: 'Today' }));
+    await user.click(screen.getByRole('radio', { name: "Use today's date" }));
     expect(mocks.replanIngestDestinations).toHaveBeenCalledTimes(1);
 
     resolveFirst(firstRevision);
@@ -2446,8 +2721,23 @@ describe('native application integration', () => {
     await user.keyboard(' ');
     expect(fast).toBeChecked();
     expect(deep).not.toBeChecked();
+    await user.click(screen.getByText('Verification details'));
+    expect(screen.getByText(/records lower assurance/i)).toBeVisible();
+  });
+
+  it('keeps compact ingest choices explicit and source deletion disabled', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Ingest' }));
+
     expect(
-      screen.getByText(/without rereading all destination bytes/i),
+      screen.getByRole('radio', { name: "Use today's date" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole('radio', { name: 'Use original file dates' }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/ordinary build.*never removes source files/i),
     ).toBeVisible();
   });
 
@@ -3406,6 +3696,8 @@ describe('native application integration', () => {
     expect(first).toBeChecked();
     expect(third).toBeChecked();
     expect(screen.getByText('2 selected')).toBeVisible();
+    expect(first.closest('.thumb')).toBeNull();
+    expect(third.closest('.thumb')).toBeNull();
 
     first.focus();
     await user.keyboard(' ');
@@ -3948,6 +4240,7 @@ describe('native application integration', () => {
       foldersInspected: 2,
       manifestsFound: 1,
       reassociated: 0,
+      metadataRestored: 0,
       conflicts: 0,
       issues: [
         'Returned project manifest changed after discovery',
