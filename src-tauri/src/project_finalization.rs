@@ -331,11 +331,7 @@ pub fn restoration_patches(
     catalogue: &Catalogue,
     current_revision: &BTreeMap<String, u64>,
 ) -> Vec<RestorationPatch> {
-    if metadata.schema_version == 0
-        || metadata.schema_version > PORTABLE_METADATA_SCHEMA_VERSION
-        || metadata.catalogue_revision.is_empty()
-        || metadata.catalogue_revision != *current_revision
-    {
+    if !portable_metadata_is_current(metadata, current_revision) {
         return vec![];
     }
     metadata
@@ -379,6 +375,16 @@ pub fn restoration_patches(
                 })
         })
         .collect()
+}
+
+pub fn portable_metadata_is_current(
+    metadata: &PortableProjectMetadata,
+    current_revision: &BTreeMap<String, u64>,
+) -> bool {
+    metadata.schema_version > 0
+        && metadata.schema_version <= PORTABLE_METADATA_SCHEMA_VERSION
+        && !metadata.catalogue_revision.is_empty()
+        && metadata.catalogue_revision == *current_revision
 }
 
 /// Missing identities are recovered only by an explicit archive action. An
@@ -451,6 +457,20 @@ pub fn recovered_media_item(snapshot: &PortableMediaSnapshot) -> MediaItem {
     }
 }
 
+/// Recover only immutable identity and technical fields when portable metadata
+/// is not at the current catalogue revision. This deliberately excludes tags,
+/// notes, favourites, projects and derivative references so newer removals or
+/// edits cannot be resurrected by identity recovery.
+pub fn recovered_identity_item(snapshot: &PortableMediaSnapshot) -> MediaItem {
+    let mut media = recovered_media_item(snapshot);
+    media.tags.clear();
+    media.project_ids.clear();
+    media.notes.clear();
+    media.favourite = false;
+    media.thumbnail_path = None;
+    media
+}
+
 pub fn verify_recovery_recording(
     metadata: &PortableProjectMetadata,
     portable: &PortableMediaSnapshot,
@@ -516,6 +536,28 @@ pub fn verified_external_media_ids(
     ids
 }
 
+pub fn verified_project_media_ids(metadata: &PortableProjectMetadata) -> Vec<String> {
+    let mut ids = metadata
+        .media
+        .iter()
+        .filter(|portable| {
+            metadata
+                .finalization
+                .collected_recordings
+                .iter()
+                .any(|recording| {
+                    recording.media_id == portable.id
+                        && recording.sha256 == portable.sha256
+                        && recording.size_bytes == portable.technical.size_bytes
+                })
+        })
+        .map(|portable| portable.id.clone())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +575,20 @@ mod tests {
             completed_at: completed.then(|| "now".into()),
             reopened_at: None,
             archive_verified_at: None,
+        }
+    }
+
+    fn report(project_id: &str) -> ProjectFinalizationReport {
+        ProjectFinalizationReport {
+            project_id: project_id.into(),
+            generated_at: "now".into(),
+            collected_recordings: vec![],
+            unresolved_dependencies: vec![],
+            missing_files: vec![],
+            shared_with_unfinished_projects: vec![],
+            issues: vec![],
+            premiere_evidence_state: "current".into(),
+            archive_complete: false,
         }
     }
 
@@ -812,6 +868,41 @@ mod tests {
     }
 
     #[test]
+    fn missing_identity_remains_recoverable_after_unrelated_catalogue_change() {
+        let source = Catalogue {
+            media: vec![media("missing", "missing-hash", &["project-a"])],
+            projects: vec![project("project-a", true)],
+            ..Default::default()
+        };
+        let metadata = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            report("project-a"),
+            BTreeMap::from([("device-a".into(), 4)]),
+            BTreeMap::new(),
+            &HashMap::new(),
+        );
+        let changed_catalogue = Catalogue {
+            media: vec![media("unrelated", "other-hash", &[])],
+            ..Default::default()
+        };
+        let unrelated_revision = BTreeMap::from([("device-b".into(), 1)]);
+        assert!(!portable_metadata_is_current(
+            &metadata,
+            &unrelated_revision
+        ));
+        let (recoverable, issues) = recoverable_media(&metadata, &changed_catalogue);
+        assert_eq!(
+            recoverable
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["missing"]
+        );
+        assert!(issues.is_empty());
+    }
+
+    #[test]
     fn archive_recovery_rejects_changed_and_missing_project_bytes() {
         let root = std::env::temp_dir().join(format!("kairix-recovery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("Collected")).unwrap();
@@ -932,5 +1023,42 @@ mod tests {
             verified_external_media_ids(&metadata, &manifest),
             vec!["first"]
         );
+        assert_eq!(
+            verified_project_media_ids(&metadata),
+            vec!["first", "second"]
+        );
+    }
+
+    #[test]
+    fn stale_portable_identity_recovery_excludes_mutable_metadata() {
+        let mut item = media("first", "hash-a", &["project-a"]);
+        item.tags = vec!["portable-tag".into()];
+        item.notes = "portable notes".into();
+        item.favourite = true;
+        item.thumbnail_path = Some("thumb.jpg".into());
+        let source = Catalogue {
+            media: vec![item.clone()],
+            projects: vec![project("project-a", true)],
+            ..Default::default()
+        };
+        let snapshot = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            report("project-a"),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            &HashMap::new(),
+        )
+        .media
+        .remove(0);
+        let recovered = recovered_identity_item(&snapshot);
+        assert_eq!(recovered.id, item.id);
+        assert_eq!(recovered.relative_path, item.relative_path);
+        assert_eq!(recovered.sha256, item.sha256);
+        assert!(recovered.tags.is_empty());
+        assert!(recovered.project_ids.is_empty());
+        assert!(recovered.notes.is_empty());
+        assert!(!recovered.favourite);
+        assert!(recovered.thumbnail_path.is_none());
     }
 }

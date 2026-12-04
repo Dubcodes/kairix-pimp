@@ -16,6 +16,8 @@ Completed checkpoints in this milestone:
 - Explicit verified recovery of missing catalogue identities plus available project-local thumbnail and hover-preview assets.
 - Device-local registration of freshly reverified external-drive generations and forward-compatible extension preservation.
 - Explicit **Restore to Master Bin** for content-verified registered recordings, with durable progress, cancellation, no-overwrite staging, independent SHA-256 verification, stable identity reuse and recoverable interruption journals.
+- The same single-flight restore worker accepts an authorized returned-project folder with verified collected recordings; cancellation is owned by that restore operation and rechecked with canonical source/destination authorization immediately before promotion.
+- Missing-identity recovery is independent of unrelated catalogue revisions. Mutable portable tags, notes, favourites, project links and derivative references remain exact-revision gated, so newer edits and removals are not resurrected.
 - Verified restoration of portable thumbnail/hover assets; missing, changed or conflicting derivatives remain review issues and do not roll back successfully restored recordings.
 - Compact Ingest controls and unobstructed Library scrub surfaces.
 - Permanent UI/UX standards and shared motion tokens.
@@ -24,7 +26,7 @@ Completed checkpoints in this milestone:
 
 - Finalization produces review evidence; it does not prove a self-contained archive or authorize cleanup. Missing, stale or incomplete Premiere evidence remains uncertain.
 - Automatic reindexing is bounded to previously indexed projects. Newly discovered project files still require Project inventory.
-- Catalogue recovery and Master Bin restoration are separate explicit operations: identity recovery is required before a registered external recording can be returned to its stable relative path.
+- Registered external generations require an existing exact catalogue identity. Authorized returned projects may recover a missing identity during explicit restoration, using identity-only fields whenever portable metadata is not at the current catalogue revision.
 - External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved.
 - Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.

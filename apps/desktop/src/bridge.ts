@@ -964,6 +964,8 @@ export const desktopBridge = {
     }),
   restoreVerifiedArchive: (backupId: string) =>
     invoke<ArchiveRestoreJob>('restore_verified_archive', { backupId }),
+  restoreReturnedProject: (projectId: string) =>
+    invoke<ArchiveRestoreJob>('restore_returned_project', { projectId }),
   cancelArchiveRestore: () => invoke<void>('cancel_archive_restore'),
   testProjectBackupRestore: (jobId: string, restoreRoot: string) =>
     invoke<RestoreTestResult>('test_project_backup_restore', {

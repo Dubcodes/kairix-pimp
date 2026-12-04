@@ -1,9 +1,10 @@
 use crate::{
+    catalogue::{Catalogue, MediaItem},
     file_continuity::{
         create_staging_file, evidence_for_handle, open_protected_read, verify_staged_handle,
         ContinuityEvidence,
     },
-    fs_safe, sha256,
+    fs_safe, project_finalization, sha256,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,6 +13,77 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+#[derive(Clone, Debug)]
+pub struct PlannedRestoreRecording {
+    pub media: MediaItem,
+    pub source_relative_path: String,
+}
+
+pub fn plan_restore_recordings(
+    metadata: &project_finalization::PortableProjectMetadata,
+    catalogue: &Catalogue,
+    allowed_media_ids: &[String],
+    allow_missing_identities: bool,
+    restore_portable_metadata: bool,
+) -> (Vec<PlannedRestoreRecording>, Vec<String>) {
+    let mut recordings = Vec::new();
+    let mut issues = Vec::new();
+    for media_id in allowed_media_ids {
+        let Some(snapshot) = metadata.media.iter().find(|item| item.id == *media_id) else {
+            issues.push(format!("{media_id} is missing from portable metadata"));
+            continue;
+        };
+        let Some(recording) = metadata
+            .finalization
+            .collected_recordings
+            .iter()
+            .find(|recording| {
+                recording.media_id == *media_id
+                    && recording.sha256 == snapshot.sha256
+                    && recording.size_bytes == snapshot.technical.size_bytes
+            })
+        else {
+            issues.push(format!("{media_id} has no verified collected recording"));
+            continue;
+        };
+        let media = if let Some(current) = catalogue.media.iter().find(|item| item.id == *media_id)
+        {
+            if current.relative_path != snapshot.relative_path || current.sha256 != snapshot.sha256
+            {
+                issues.push(format!(
+                    "{} catalogue identity or path changed and was not restored",
+                    current.original_filename
+                ));
+                continue;
+            }
+            current.clone()
+        } else if !allow_missing_identities {
+            issues.push(format!(
+                "{media_id} is missing from the current catalogue; recover its identity first"
+            ));
+            continue;
+        } else if catalogue.media.iter().any(|item| {
+            item.relative_path
+                .eq_ignore_ascii_case(&snapshot.relative_path)
+        }) {
+            issues.push(format!(
+                "Master Bin path {} is already assigned to another identity",
+                snapshot.relative_path
+            ));
+            continue;
+        } else if restore_portable_metadata {
+            project_finalization::recovered_media_item(snapshot)
+        } else {
+            project_finalization::recovered_identity_item(snapshot)
+        };
+        recordings.push(PlannedRestoreRecording {
+            media,
+            source_relative_path: recording.project_relative_path.clone(),
+        });
+    }
+    (recordings, issues)
+}
 
 /// Copy a derivative into the project-owned portable area without replacing
 /// an existing object. Existing bytes are reusable only when their SHA-256
@@ -170,7 +242,11 @@ pub(crate) fn stage_verified_recording(
 pub(crate) fn promote_verified_recording(
     copy: &mut VerifiedRestoreCopy,
     destination: &Path,
+    cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
+    if cancelled() {
+        return Err("__cancelled__".into());
+    }
     fs_safe::promote_no_overwrite(&copy.staged_path, destination)?;
     let handle = copy
         .staged_handle
@@ -248,6 +324,18 @@ mod tests {
                 .as_deref(),
             Some("__cancelled__")
         );
+        let _ = fs::remove_file(&staged);
+        let hash = sha256(&source).unwrap();
+        let mut verified =
+            stage_verified_recording(&source, &staged, 15, &hash, || false, |_| Ok(())).unwrap();
+        let destination = root.join("destination.mp4");
+        assert_eq!(
+            promote_verified_recording(&mut verified, &destination, || true)
+                .err()
+                .as_deref(),
+            Some("__cancelled__")
+        );
+        assert!(!destination.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

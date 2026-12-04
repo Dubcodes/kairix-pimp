@@ -148,6 +148,7 @@ const mocks = vi.hoisted(() => ({
   initializeArchiveRestoreJobs: vi.fn(),
   listArchiveRestoreJobs: vi.fn(),
   restoreVerifiedArchive: vi.fn(),
+  restoreReturnedProject: vi.fn(),
   cancelArchiveRestore: vi.fn(),
   onArchiveRestoreJobsChanged: vi.fn(),
 }));
@@ -253,6 +254,7 @@ vi.mock('./bridge', () => ({
     initializeArchiveRestoreJobs: mocks.initializeArchiveRestoreJobs,
     listArchiveRestoreJobs: mocks.listArchiveRestoreJobs,
     restoreVerifiedArchive: mocks.restoreVerifiedArchive,
+    restoreReturnedProject: mocks.restoreReturnedProject,
     cancelArchiveRestore: mocks.cancelArchiveRestore,
     onArchiveRestoreJobsChanged: mocks.onArchiveRestoreJobsChanged,
     openProjectFolder: mocks.openProjectFolder,
@@ -433,6 +435,57 @@ describe('native application integration', () => {
       await screen.findByText(/External originals were retained/),
     ).toBeVisible();
   });
+
+  it('restores verified recordings directly from the selected returned project by keyboard', async () => {
+    mocks.catalogue = {
+      media: [],
+      projects: [
+        {
+          id: 'project-a',
+          name: 'Project Alpha',
+          workingDirectory: 'C:\\Projects\\Project Alpha',
+          mediaIds: [],
+          notes: '',
+          tags: [],
+          createdAt: '2026-12-04T00:00:00Z',
+        },
+      ],
+      updatedAt: '2026-12-04T00:00:00Z',
+    };
+    const restored: import('./bridge').ArchiveRestoreJob = {
+      schemaVersion: 1,
+      id: 'returned-restore-a',
+      backupId: 'returned-project:project-a',
+      projectId: 'project-a',
+      state: 'completed',
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:01:00Z',
+      filesCompleted: 1,
+      bytesCompleted: 4,
+      bytesTotal: 4,
+      files: [],
+      issues: [],
+    };
+    mocks.restoreReturnedProject.mockResolvedValue(restored);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    await user.click(
+      screen.getByRole('combobox', { name: 'Project to back up' }),
+    );
+    await user.click(screen.getByRole('option', { name: /Project Alpha/ }));
+    const restore = screen.getByRole('button', {
+      name: 'Restore returned recordings to Master Bin',
+    });
+    restore.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.restoreReturnedProject).toHaveBeenCalledWith('project-a'),
+    );
+    expect(
+      await screen.findByText(/Returned-project originals were retained/),
+    ).toBeVisible();
+  });
   it('previews date, 24-hour and 12-hour folder tokens', () => {
     const now = new Date(2026, 9, 23, 17, 42, 9);
     expect(datePatternPreview('yyyymmdd', now)).toBe('20261023');
@@ -516,6 +569,7 @@ describe('native application integration', () => {
       async () => mocks.archiveRestoreJobs,
     );
     mocks.restoreVerifiedArchive.mockReset();
+    mocks.restoreReturnedProject.mockReset();
     mocks.cancelArchiveRestore.mockReset();
     mocks.cancelArchiveRestore.mockResolvedValue(undefined);
     mocks.onArchiveRestoreJobsChanged.mockReset();

@@ -3152,6 +3152,35 @@ export function App() {
       setArchiveRestoreBusy(false);
     }
   };
+  const restoreReturnedProject = async () => {
+    if (!backupProjectId) return;
+    setArchiveRestoreBusy(true);
+    setError('');
+    setMessage(
+      'Restoring verified returned-project recordings through safe staging…',
+    );
+    try {
+      const job = await desktopBridge.restoreReturnedProject(backupProjectId);
+      setArchiveRestoreJobs(await desktopBridge.listArchiveRestoreJobs());
+      const refreshed = await desktopBridge.loadSettings();
+      settingsRef.current = refreshed;
+      setSettings(refreshed);
+      await refresh();
+      setMessage(
+        `Restore ${job.state}: ${job.filesCompleted} of ${job.files.length} recordings verified in Master Bin. Returned-project originals were retained.`,
+      );
+      if (job.issues.length) setError(job.issues.join(' '));
+    } catch (reason) {
+      setArchiveRestoreJobs(
+        await desktopBridge
+          .listArchiveRestoreJobs()
+          .catch(() => archiveRestoreJobs),
+      );
+      setError(errorText(reason));
+    } finally {
+      setArchiveRestoreBusy(false);
+    }
+  };
   const recoverPortableProject = async () => {
     if (!backupProjectId) return;
     setBackupBusy(true);
@@ -8347,10 +8376,17 @@ export function App() {
             />
             <button
               type="button"
-              disabled={backupBusy || !backupProjectId}
+              disabled={backupBusy || archiveRestoreBusy || !backupProjectId}
               onClick={() => void recoverPortableProject()}
             >
               Recover portable project metadata
+            </button>
+            <button
+              type="button"
+              disabled={backupBusy || archiveRestoreBusy || !backupProjectId}
+              onClick={() => void restoreReturnedProject()}
+            >
+              Restore returned recordings to Master Bin
             </button>
             <button
               type="button"

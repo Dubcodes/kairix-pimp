@@ -4,6 +4,8 @@ The 0.5 source milestone adds portable project recovery and non-destructive rest
 
 External registration now includes only recordings proven present in the verified generation. Recovery revalidates catalogue identity, paths, storage settings, portable metadata revision and concurrent edits immediately before commits. Unsupported portable schemas remain untouched. Project completion cannot be committed after cancellation.
 
+Final 0.5 corrections separate missing-identity recovery from mutable metadata restoration, so unrelated catalogue activity no longer blocks a verified identity while newer edits and removals remain protected. Restore to Master Bin can also use the authorized returned-project folder directly. Native restore execution is single-flight with per-operation cancellation, immediate pre-promotion scope checks and accurate durable terminal states; registered restores avoid a redundant full-generation content pass while retaining independent per-recording verification.
+
 This is still Development source, not a published 0.5 release. It does not authorize cleanup, prove Premiere archive independence, schedule backups or settle Syncthing/retention policy. Installed removable-drive, interruption, low-space and two-device acceptance remains required.
 
 ## Public 0.4 baseline

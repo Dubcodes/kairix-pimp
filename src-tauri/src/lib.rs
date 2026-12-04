@@ -180,7 +180,7 @@ struct NativeState {
     project_finalization_cancelled: Arc<AtomicBool>,
     archive_restore_store: Mutex<()>,
     archive_restore_status: Mutex<Option<BackgroundOperation>>,
-    archive_restore_cancelled: Arc<AtomicBool>,
+    archive_restore_active: Mutex<Option<ActiveArchiveRestore>>,
     volume_governor: resource_governor::VolumeGovernor,
     system_load_sample: Mutex<Option<SystemLoadSample>>,
 }
@@ -519,6 +519,39 @@ struct ArchiveRestoreJob {
     bytes_total: u64,
     files: Vec<ArchiveRestoreFile>,
     #[serde(default)]
+    issues: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ActiveArchiveRestore {
+    id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+enum ArchiveRestoreRequest {
+    RegisteredBackup { backup_id: String },
+    ReturnedProject { project_id: String },
+}
+
+impl ArchiveRestoreRequest {
+    fn source_key(&self) -> String {
+        match self {
+            Self::RegisteredBackup { backup_id } => backup_id.clone(),
+            Self::ReturnedProject { project_id } => format!("returned-project:{project_id}"),
+        }
+    }
+}
+
+struct ResolvedArchiveRestoreSource {
+    request: ArchiveRestoreRequest,
+    root: PathBuf,
+    project_id: String,
+    portable: project_finalization::PortableProjectMetadata,
+    portable_fingerprint: Option<String>,
+    allowed_media_ids: Vec<String>,
+    registration: Option<ExternalStorageRegistration>,
+    allow_missing_identities: bool,
     issues: Vec<String>,
 }
 fn default_true() -> bool {
@@ -2044,11 +2077,35 @@ fn restore_settings_match(
             .any(|value| value == registration)
 }
 
+fn restore_source_still_authorized(
+    initial: &DeviceSettings,
+    current: &DeviceSettings,
+    source: &ResolvedArchiveRestoreSource,
+) -> bool {
+    let common = current.device_id == initial.device_id
+        && current.master_bin_path == initial.master_bin_path
+        && current.catalogue_in_master_bin == initial.catalogue_in_master_bin
+        && current.shared_catalogue_path == initial.shared_catalogue_path;
+    if !common {
+        return false;
+    }
+    match (&source.request, source.registration.as_ref()) {
+        (ArchiveRestoreRequest::RegisteredBackup { .. }, Some(registration)) => {
+            restore_settings_match(initial, current, registration)
+        }
+        (ArchiveRestoreRequest::ReturnedProject { project_id }, None) => {
+            resolve_known_project_directory(current, project_id)
+                .is_ok_and(|directory| directory == source.root)
+        }
+        _ => false,
+    }
+}
+
 #[tauri::command]
 fn cancel_archive_restore(state: State<'_, NativeState>) {
-    state
-        .archive_restore_cancelled
-        .store(true, Ordering::Release);
+    if let Some(active) = state.archive_restore_active.lock().unwrap().as_ref() {
+        active.cancelled.store(true, Ordering::Release);
+    }
     if let Some(operation) = state.archive_restore_status.lock().unwrap().as_mut() {
         operation.state = "cancelling".into();
         operation.stage = "Stopping after the current safe read".into();
@@ -2057,135 +2114,219 @@ fn cancel_archive_restore(state: State<'_, NativeState>) {
     }
 }
 
+fn begin_archive_restore(state: &NativeState) -> Result<ActiveArchiveRestore, String> {
+    let mut active = state.archive_restore_active.lock().unwrap();
+    if active.is_some() {
+        return Err("Another archive restoration is already running".into());
+    }
+    let operation = ActiveArchiveRestore {
+        id: Uuid::new_v4().to_string(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    *active = Some(operation.clone());
+    Ok(operation)
+}
+
+fn finish_archive_restore(state: &NativeState, operation_id: &str) {
+    let mut active = state.archive_restore_active.lock().unwrap();
+    if active
+        .as_ref()
+        .is_some_and(|operation| operation.id == operation_id)
+    {
+        *active = None;
+    }
+}
+
+fn resolve_archive_restore_source(
+    app: &AppHandle,
+    settings: &DeviceSettings,
+    request: &ArchiveRestoreRequest,
+    operation: &ActiveArchiveRestore,
+) -> Result<ResolvedArchiveRestoreSource, String> {
+    let state = app.state::<NativeState>();
+    match request {
+        ArchiveRestoreRequest::RegisteredBackup { backup_id } => {
+            let registration = settings
+                .external_storage_registrations
+                .iter()
+                .find(|value| value.backup_id == *backup_id)
+                .cloned()
+                .ok_or("Verified external storage is not registered on this device")?;
+            let backup_job = {
+                let _guard = state.backup_job_store.lock().unwrap();
+                load_backup_jobs_unlocked(app)?
+                    .into_iter()
+                    .find(|job| job.id == *backup_id)
+                    .ok_or("Backup job no longer exists")?
+            };
+            if backup_job.state != "verified" {
+                return Err("Backup verification evidence is no longer current".into());
+            }
+            let generation = backup::verify_backup_location(&backup_job)?;
+            let registered_generation = PathBuf::from(&registration.generation_path)
+                .canonicalize()
+                .map_err(|error| format!("Registered generation is unavailable: {error}"))?;
+            if generation != registered_generation
+                || backup_job.destination_volume_id != registration.destination_volume_id
+            {
+                return Err(
+                    "Registered external storage identity no longer matches the backup".into(),
+                );
+            }
+            let manifest_path = generation.join(backup::BACKUP_MANIFEST_NAME);
+            let stored_manifest: backup::BackupManifest = read_json(&manifest_path)?;
+            let manifest_volume = volume_resource_id(&manifest_path)?;
+            let manifest_size = fs_safe::snapshot(&manifest_path)?.length;
+            let mut manifest_permit = state.volume_governor.acquire(
+                resource_governor::Request::new(
+                    "Archive restore manifest verification",
+                    resource_governor::PRIORITY_RECOVERY,
+                    false,
+                    vec![resource_governor::VolumeNeed::read(manifest_volume.clone())],
+                ),
+                || operation.cancelled.load(Ordering::Acquire),
+            )?;
+            let manifest_sha256 = sha256_cancellable(&manifest_path, || {
+                operation.cancelled.load(Ordering::Acquire)
+            })?;
+            manifest_permit.add_bytes_for(&manifest_volume, manifest_size, 0);
+            if stored_manifest != backup_job.manifest
+                || manifest_sha256 != registration.manifest_sha256
+            {
+                return Err("Registered backup manifest evidence no longer matches".into());
+            }
+            let portable = load_portable_project_metadata(&generation)?;
+            if portable.project.id != registration.project_id {
+                return Err("Portable project identity does not match the registration".into());
+            }
+            let verified_ids =
+                project_finalization::verified_external_media_ids(&portable, &stored_manifest);
+            let issues = registration
+                .media_ids
+                .iter()
+                .filter(|media_id| !verified_ids.contains(media_id))
+                .map(|media_id| {
+                    format!("{media_id} is not a content-verified recording in this generation")
+                })
+                .collect();
+            let allowed_media_ids = registration
+                .media_ids
+                .iter()
+                .filter(|media_id| verified_ids.contains(media_id))
+                .cloned()
+                .collect();
+            Ok(ResolvedArchiveRestoreSource {
+                request: request.clone(),
+                portable_fingerprint: portable_metadata_fingerprint(&generation)?,
+                root: generation,
+                project_id: registration.project_id.clone(),
+                portable,
+                allowed_media_ids,
+                registration: Some(registration),
+                allow_missing_identities: false,
+                issues,
+            })
+        }
+        ArchiveRestoreRequest::ReturnedProject { project_id } => {
+            let directory = resolve_known_project_directory(settings, project_id)?;
+            let portable = load_portable_project_metadata(&directory)?;
+            if portable.project.id != *project_id {
+                return Err("Portable metadata belongs to a different project".into());
+            }
+            let allowed_media_ids = project_finalization::verified_project_media_ids(&portable);
+            Ok(ResolvedArchiveRestoreSource {
+                request: request.clone(),
+                portable_fingerprint: portable_metadata_fingerprint(&directory)?,
+                root: directory,
+                project_id: project_id.clone(),
+                portable,
+                allowed_media_ids,
+                registration: None,
+                allow_missing_identities: true,
+                issues: vec![],
+            })
+        }
+    }
+}
+
 fn restore_verified_archive_sync(
     app: &AppHandle,
-    backup_id: &str,
+    request: ArchiveRestoreRequest,
+    operation: &ActiveArchiveRestore,
 ) -> Result<ArchiveRestoreJob, String> {
     let state = app.state::<NativeState>();
-    state
-        .archive_restore_cancelled
-        .store(false, Ordering::Release);
-    let settings = load_settings_file(app)?;
-    let registration = settings
-        .external_storage_registrations
-        .iter()
-        .find(|value| value.backup_id == backup_id)
-        .cloned()
-        .ok_or("Verified external storage is not registered on this device")?;
-    let backup_job = {
-        let _guard = state.backup_job_store.lock().unwrap();
-        load_backup_jobs_unlocked(app)?
-            .into_iter()
-            .find(|job| job.id == backup_id)
-            .ok_or("Backup job no longer exists")?
-    };
-    backup::verify_backup(&backup_job)?;
-    let generation = PathBuf::from(&backup_job.generation_path)
-        .canonicalize()
-        .map_err(|error| format!("Cannot resolve verified generation: {error}"))?;
-    let registered_generation = PathBuf::from(&registration.generation_path)
-        .canonicalize()
-        .map_err(|error| format!("Registered generation is unavailable: {error}"))?;
-    if generation != registered_generation
-        || backup_job.destination_volume_id != registration.destination_volume_id
-    {
-        return Err("Registered external storage identity no longer matches the backup".into());
-    }
-    let manifest_path = generation.join(backup::BACKUP_MANIFEST_NAME);
-    let stored_manifest: backup::BackupManifest = read_json(&manifest_path)?;
-    if stored_manifest != backup_job.manifest
-        || sha256(&manifest_path)? != registration.manifest_sha256
-    {
-        return Err("Registered backup manifest evidence no longer matches".into());
-    }
-    let portable = load_portable_project_metadata(&generation)?;
-    let portable_fingerprint = portable_metadata_fingerprint(&generation)?;
-    if portable.project.id != registration.project_id {
-        return Err("Portable project identity does not match the registration".into());
-    }
-    let verified_ids =
-        project_finalization::verified_external_media_ids(&portable, &stored_manifest)
-            .into_iter()
-            .collect::<HashSet<_>>();
-    let catalogue = load_catalogue_file(&settings)?;
-    let catalogue_root = catalogue_dir(&settings)?;
-    let initial_signature = catalogue::event_signature(&catalogue_root)?;
-    let master = PathBuf::from(&settings.master_bin_path)
-        .canonicalize()
-        .map_err(|error| format!("Cannot resolve Master Bin: {error}"))?;
-    let mut files = Vec::new();
-    let mut planning_issues = Vec::new();
-    for media_id in &registration.media_ids {
-        if !verified_ids.contains(media_id) {
-            planning_issues.push(format!(
-                "{media_id} is not a content-verified recording in this generation"
-            ));
-            continue;
-        }
-        let Some(media) = catalogue.media.iter().find(|item| item.id == *media_id) else {
-            planning_issues.push(format!(
-                "{media_id} is missing from the current catalogue; recover its identity first"
-            ));
-            continue;
-        };
-        let Some(snapshot) = portable.media.iter().find(|item| item.id == *media_id) else {
-            planning_issues.push(format!("{media_id} is missing from portable metadata"));
-            continue;
-        };
-        if media.relative_path != snapshot.relative_path || media.sha256 != snapshot.sha256 {
-            planning_issues.push(format!(
-                "{} catalogue identity or path changed and was not restored",
-                media.original_filename
-            ));
-            continue;
-        }
-        let recording = portable
-            .finalization
-            .collected_recordings
-            .iter()
-            .find(|value| value.media_id == *media_id)
-            .ok_or("Verified recording mapping is incomplete")?;
-        files.push(ArchiveRestoreFile {
-            media_id: media_id.clone(),
-            source_relative_path: recording.project_relative_path.clone(),
-            destination_relative_path: media.relative_path.clone(),
-            size_bytes: media.technical.size_bytes,
-            sha256: media.sha256.clone(),
-            state: "queued".into(),
-            detail: None,
-        });
-    }
-    if files.is_empty() {
-        return Err(if planning_issues.is_empty() {
-            "No verified archived recordings are available to restore".into()
-        } else {
-            planning_issues.join(" ")
-        });
-    }
     let now = Utc::now().to_rfc3339();
     let mut job = ArchiveRestoreJob {
         schema_version: 1,
-        id: Uuid::new_v4().to_string(),
-        backup_id: backup_id.into(),
-        project_id: registration.project_id.clone(),
+        id: operation.id.clone(),
+        backup_id: request.source_key(),
         state: "queued".into(),
         created_at: now.clone(),
         updated_at: now,
-        files_completed: 0,
-        bytes_completed: 0,
-        bytes_total: files.iter().map(|file| file.size_bytes).sum(),
-        files,
-        issues: planning_issues,
+        ..Default::default()
     };
     save_archive_restore_job(app, &job)?;
-    update_archive_restore_status(&state, &job, "Preparing verified restore", None);
+    let settings = load_settings_file(app)?;
     configure_volume_governor(&state, &settings);
+    let restore_source = resolve_archive_restore_source(app, &settings, &request, operation)?;
+    job.project_id = restore_source.project_id.clone();
+    if operation.cancelled.load(Ordering::Acquire) {
+        job.state = "cancelled".into();
+        job.updated_at = Utc::now().to_rfc3339();
+        save_archive_restore_job(app, &job)?;
+        return Ok(job);
+    }
+    let catalogue = load_catalogue_file(&settings)?;
+    let current_revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
+    let restore_portable_metadata = project_finalization::portable_metadata_is_current(
+        &restore_source.portable,
+        &current_revision,
+    );
+    let master = PathBuf::from(&settings.master_bin_path)
+        .canonicalize()
+        .map_err(|error| format!("Cannot resolve Master Bin: {error}"))?;
+    let (planned, planning_issues) = project_archive::plan_restore_recordings(
+        &restore_source.portable,
+        &catalogue,
+        &restore_source.allowed_media_ids,
+        restore_source.allow_missing_identities,
+        restore_portable_metadata,
+    );
+    let planned_media = planned
+        .iter()
+        .map(|entry| (entry.media.id.clone(), entry.media.clone()))
+        .collect::<HashMap<_, _>>();
+    job.files = planned
+        .into_iter()
+        .map(|entry| ArchiveRestoreFile {
+            media_id: entry.media.id,
+            source_relative_path: entry.source_relative_path,
+            destination_relative_path: entry.media.relative_path,
+            size_bytes: entry.media.technical.size_bytes,
+            sha256: entry.media.sha256,
+            state: "queued".into(),
+            detail: None,
+        })
+        .collect();
+    job.issues = restore_source.issues.clone();
+    job.issues.extend(planning_issues);
+    job.bytes_total = job.files.iter().map(|file| file.size_bytes).sum();
+    job.updated_at = Utc::now().to_rfc3339();
+    save_archive_restore_job(app, &job)?;
+    if job.files.is_empty() {
+        return Err(if job.issues.is_empty() {
+            "No verified archived recordings are available to restore".into()
+        } else {
+            job.issues.join(" ")
+        });
+    }
+    update_archive_restore_status(&state, &job, "Preparing verified restore", None);
     let staging = fs_safe::staging_root(&master, &settings.device_id)?;
-    let source_volume = volume_resource_id(&generation)?;
+    let source_volume = volume_resource_id(&restore_source.root)?;
     let destination_volume = volume_resource_id(&master)?;
     let mut restored_ids = Vec::new();
     for index in 0..job.files.len() {
-        if state.archive_restore_cancelled.load(Ordering::Acquire) {
+        if operation.cancelled.load(Ordering::Acquire) {
             job.state = "cancelled".into();
             break;
         }
@@ -2200,23 +2341,48 @@ fn restore_verified_archive_sync(
             "Copying and independently verifying",
             Some(file.destination_relative_path.clone()),
         );
-        let source = match fs_safe::resolve_existing(&generation, &file.source_relative_path) {
-            Ok(path) => path,
-            Err(error) => {
-                job.files[index].state = "needs-attention".into();
-                job.files[index].detail = Some(error.clone());
-                job.issues
-                    .push(format!("{}: {error}", file.source_relative_path));
-                save_archive_restore_job(app, &job)?;
-                continue;
-            }
-        };
+        let source_path =
+            match fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    job.files[index].state = "needs-attention".into();
+                    job.files[index].detail = Some(error.clone());
+                    job.issues
+                        .push(format!("{}: {error}", file.source_relative_path));
+                    save_archive_restore_job(app, &job)?;
+                    continue;
+                }
+            };
         let destination = fs_safe::resolve_for_create(&master, &file.destination_relative_path)?;
+        let mut permit = state.volume_governor.acquire(
+            resource_governor::Request::new(
+                format!("Archive restore: {}", file.destination_relative_path),
+                resource_governor::PRIORITY_RECOVERY,
+                false,
+                vec![
+                    resource_governor::VolumeNeed::read(source_volume.clone()),
+                    resource_governor::VolumeNeed::write(destination_volume.clone()),
+                ],
+            ),
+            || operation.cancelled.load(Ordering::Acquire),
+        )?;
         if destination.exists() {
             let existing = fs_safe::resolve_existing(&master, &file.destination_relative_path)?;
-            if fs_safe::snapshot(&existing)?.length == file.size_bytes
-                && sha256(&existing)? == file.sha256
+            let existing_hash =
+                sha256_cancellable(&existing, || operation.cancelled.load(Ordering::Acquire));
+            if existing_hash
+                .as_ref()
+                .is_err_and(|error| error == "__cancelled__")
             {
+                job.state = "cancelled".into();
+                job.files[index].state = "cancelled".into();
+                job.files[index].detail = Some("Cancelled while verifying destination".into());
+                break;
+            }
+            if fs_safe::snapshot(&existing)?.length == file.size_bytes
+                && existing_hash? == file.sha256
+            {
+                permit.add_bytes_for(&destination_volume, file.size_bytes, 0);
                 job.files[index].state = "already-restored".into();
                 job.files_completed += 1;
                 job.bytes_completed += file.size_bytes;
@@ -2240,38 +2406,22 @@ fn restore_verified_archive_sync(
         fs::create_dir_all(journal_path.parent().unwrap()).map_err(|error| error.to_string())?;
         let mut journal = IngestJournal {
             job_id: job.id.clone(),
-            source_path: source.to_string_lossy().into_owned(),
+            source_path: source_path.to_string_lossy().into_owned(),
             destination_path: destination.to_string_lossy().into_owned(),
             staged_name,
             status: "copying".into(),
             detail: None,
-            media: catalogue
-                .media
-                .iter()
-                .find(|item| item.id == file.media_id)
-                .cloned(),
+            media: planned_media.get(&file.media_id).cloned(),
         };
         write_json(&journal_path, &journal)?;
-        let mut permit = state.volume_governor.acquire(
-            resource_governor::Request::new(
-                format!("Archive restore: {}", file.destination_relative_path),
-                resource_governor::PRIORITY_RECOVERY,
-                false,
-                vec![
-                    resource_governor::VolumeNeed::read(source_volume.clone()),
-                    resource_governor::VolumeNeed::write(destination_volume.clone()),
-                ],
-            ),
-            || state.archive_restore_cancelled.load(Ordering::Acquire),
-        )?;
         let base_bytes = job.bytes_completed;
         let mut next_progress = 0_u64;
         let staged_result = project_archive::stage_verified_recording(
-            &source,
+            &source_path,
             &staged,
             file.size_bytes,
             &file.sha256,
-            || state.archive_restore_cancelled.load(Ordering::Acquire),
+            || operation.cancelled.load(Ordering::Acquire),
             |copied| {
                 if copied >= next_progress {
                     job.bytes_completed = base_bytes.saturating_add(copied);
@@ -2335,34 +2485,80 @@ fn restore_verified_archive_sync(
                 .media
                 .iter()
                 .find(|item| item.id == file.media_id);
-            if !restore_settings_match(&settings, &current_settings, &registration)
-                || catalogue::event_signature(&catalogue_dir(&current_settings)?)?
-                    != initial_signature
-                || portable_metadata_fingerprint(&generation)? != portable_fingerprint
-                || !current_media.is_some_and(|item| {
-                    item.relative_path == file.destination_relative_path
-                        && item.sha256 == file.sha256
-                })
+            let current_identity_matches = current_media.is_some_and(|item| {
+                item.relative_path == file.destination_relative_path && item.sha256 == file.sha256
+            });
+            let missing_identity_is_safe = current_media.is_none()
+                && restore_source.allow_missing_identities
+                && !current_catalogue.media.iter().any(|item| {
+                    item.relative_path
+                        .eq_ignore_ascii_case(&file.destination_relative_path)
+                });
+            let source_still_resolves =
+                fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path)
+                    .is_ok_and(|current| current == source_path);
+            let destination_still_resolves =
+                fs_safe::resolve_for_create(&master, &file.destination_relative_path)
+                    .is_ok_and(|current| current == destination && !current.exists());
+            if operation.cancelled.load(Ordering::Acquire)
+                || !restore_source_still_authorized(&settings, &current_settings, &restore_source)
+                || portable_metadata_fingerprint(&restore_source.root)?
+                    != restore_source.portable_fingerprint
+                || !source_still_resolves
+                || !destination_still_resolves
+                || (!current_identity_matches && !missing_identity_is_safe)
             {
                 let _ = fs::remove_file(&staged_copy.staged_path);
-                journal.status = "failed".into();
-                journal.detail = Some("Concurrent catalogue or storage change".into());
+                let cancelled = operation.cancelled.load(Ordering::Acquire);
+                journal.status = if cancelled {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                journal.detail = Some(if cancelled {
+                    "Cancelled immediately before promotion".into()
+                } else {
+                    "Concurrent catalogue, source scope, destination, or storage change".into()
+                });
                 let _ = write_json(&journal_path, &journal);
                 let _ = remove_journal(&journal_path);
-                job.files[index].state = "needs-attention".into();
-                job.files[index].detail = Some(
-                    "Catalogue identities, paths, or storage settings changed before commit".into(),
-                );
+                job.files[index].state = if cancelled {
+                    "cancelled".into()
+                } else {
+                    "needs-attention".into()
+                };
+                job.files[index].detail = journal.detail.clone();
                 job.issues.push(format!(
-                    "{} changed concurrently and was not committed",
-                    file.destination_relative_path
+                    "{} was not committed: {}",
+                    file.destination_relative_path,
+                    journal.detail.as_deref().unwrap_or("revalidation failed")
                 ));
+                if cancelled {
+                    job.state = "cancelled".into();
+                }
                 save_archive_restore_job(app, &job)?;
+                if cancelled {
+                    break;
+                }
                 continue;
             }
             if let Err(error) =
-                project_archive::promote_verified_recording(&mut staged_copy, &destination)
+                project_archive::promote_verified_recording(&mut staged_copy, &destination, || {
+                    operation.cancelled.load(Ordering::Acquire)
+                })
             {
+                if error == "__cancelled__" {
+                    let _ = fs::remove_file(&staged_copy.staged_path);
+                    journal.status = "cancelled".into();
+                    journal.detail = Some("Cancelled immediately before promotion".into());
+                    let _ = write_json(&journal_path, &journal);
+                    let _ = remove_journal(&journal_path);
+                    job.state = "cancelled".into();
+                    job.files[index].state = "cancelled".into();
+                    job.files[index].detail = journal.detail.clone();
+                    save_archive_restore_job(app, &job)?;
+                    break;
+                }
                 let promotion_uncertain =
                     !staged_copy.staged_path.is_file() && destination.is_file();
                 if promotion_uncertain {
@@ -2393,9 +2589,35 @@ fn restore_verified_archive_sync(
                 save_archive_restore_job(app, &job)?;
                 continue;
             }
+            journal.status = "committed".into();
+            write_json(&journal_path, &journal)?;
+            if current_media.is_none() {
+                let planned = planned_media
+                    .get(&file.media_id)
+                    .cloned()
+                    .ok_or("Restore plan lost its stable media identity")?;
+                let current_revision =
+                    catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
+                let recovered = if project_finalization::portable_metadata_is_current(
+                    &restore_source.portable,
+                    &current_revision,
+                ) {
+                    planned
+                } else {
+                    let snapshot = restore_source
+                        .portable
+                        .media
+                        .iter()
+                        .find(|snapshot| snapshot.id == file.media_id)
+                        .ok_or("Portable identity disappeared during restore")?;
+                    project_finalization::recovered_identity_item(snapshot)
+                };
+                append_events(
+                    &current_settings,
+                    vec![CatalogueEvent::MediaRegistered { media: recovered }],
+                )?;
+            }
         }
-        journal.status = "committed".into();
-        write_json(&journal_path, &journal)?;
         remove_journal(&journal_path)?;
         job.files[index].state = "restored".into();
         job.files[index].detail = None;
@@ -2407,10 +2629,18 @@ fn restore_verified_archive_sync(
     }
     if job.state != "cancelled" {
         let (_, derivative_issues) =
-            restore_portable_derivatives(&settings, &generation, &portable);
+            restore_portable_derivatives(&settings, &restore_source.root, &restore_source.portable);
         job.issues.extend(derivative_issues);
         if !job.issues.is_empty() {
             job.state = "needs-attention".into();
+        }
+    }
+    if job.state == "cancelled" {
+        for file in &mut job.files {
+            if matches!(file.state.as_str(), "queued" | "copying" | "verifying") {
+                file.state = "cancelled".into();
+                file.detail = Some("Restoration cancelled before this file committed".into());
+            }
         }
     }
     if job.state != "cancelled" {
@@ -2425,7 +2655,7 @@ fn restore_verified_archive_sync(
         let mut current_settings = load_settings_file(app)?;
         let _catalogue_guard = state.catalogue_write.lock().unwrap();
         let current_catalogue = load_catalogue_file(&current_settings)?;
-        if restore_settings_match(&settings, &current_settings, &registration)
+        if restore_source_still_authorized(&settings, &current_settings, &restore_source)
             && restored_ids.iter().all(|media_id| {
                 current_catalogue.media.iter().any(|item| {
                     item.id == *media_id
@@ -2463,23 +2693,109 @@ fn restore_verified_archive_sync(
     Ok(job)
 }
 
+fn finalize_archive_restore_failure(
+    app: &AppHandle,
+    operation: &ActiveArchiveRestore,
+    error: &str,
+) -> Result<(), String> {
+    let state = app.state::<NativeState>();
+    let mut job = {
+        let _guard = state.archive_restore_store.lock().unwrap();
+        load_archive_restore_jobs_unlocked(app)?
+            .into_iter()
+            .find(|job| job.id == operation.id)
+    };
+    let Some(mut job) = job.take() else {
+        return Ok(());
+    };
+    let cancelled = operation.cancelled.load(Ordering::Acquire) || error == "__cancelled__";
+    apply_archive_restore_terminal_state(&mut job, cancelled, error);
+    save_archive_restore_job(app, &job)
+}
+
+fn apply_archive_restore_terminal_state(job: &mut ArchiveRestoreJob, cancelled: bool, error: &str) {
+    job.state = if cancelled {
+        "cancelled".into()
+    } else {
+        "needs-attention".into()
+    };
+    for file in &mut job.files {
+        if matches!(file.state.as_str(), "queued" | "copying" | "verifying") {
+            file.state = if cancelled {
+                "cancelled".into()
+            } else {
+                "needs-attention".into()
+            };
+            file.detail = Some(if cancelled {
+                "Restoration cancelled before this file committed".into()
+            } else {
+                error.into()
+            });
+        }
+    }
+    let issue = if cancelled {
+        "Restoration cancelled safely; external originals and uncommitted destinations were retained"
+            .to_string()
+    } else {
+        format!("Restoration stopped and requires review: {error}")
+    };
+    if !job.issues.contains(&issue) {
+        job.issues.push(issue);
+    }
+    job.updated_at = Utc::now().to_rfc3339();
+}
+
+async fn run_archive_restore(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    request: ArchiveRestoreRequest,
+) -> Result<ArchiveRestoreJob, String> {
+    let _operation = begin_critical_operation(&state.operations, "archive restore")?;
+    let active = begin_archive_restore(&state)?;
+    let worker_app = app.clone();
+    let worker_active = active.clone();
+    let result = match tauri::async_runtime::spawn_blocking(move || {
+        restore_verified_archive_sync(&worker_app, request, &worker_active)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(format!("Archive restore worker failed: {error}")),
+    };
+    if let Err(error) = &result {
+        let _ = finalize_archive_restore_failure(&app, &active, error);
+    }
+    *state.archive_restore_status.lock().unwrap() = None;
+    finish_archive_restore(&state, &active.id);
+    result
+}
+
 #[tauri::command]
 async fn restore_verified_archive(
     app: AppHandle,
     state: State<'_, NativeState>,
     backup_id: String,
 ) -> Result<ArchiveRestoreJob, String> {
-    let _operation = begin_critical_operation(&state.operations, "archive restore")?;
-    let worker_app = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        restore_verified_archive_sync(&worker_app, &backup_id)
-    })
+    run_archive_restore(
+        app,
+        state,
+        ArchiveRestoreRequest::RegisteredBackup { backup_id },
+    )
     .await
-    .map_err(|error| format!("Archive restore worker failed: {error}"))?;
-    if result.is_err() {
-        *state.archive_restore_status.lock().unwrap() = None;
-    }
-    result
+}
+
+#[tauri::command]
+async fn restore_returned_project(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    project_id: String,
+) -> Result<ArchiveRestoreJob, String> {
+    run_archive_restore(
+        app,
+        state,
+        ArchiveRestoreRequest::ReturnedProject { project_id },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -10329,15 +10645,6 @@ fn recover_project_archive_sync(
         return Err("Portable metadata belongs to a different project".into());
     }
     let catalogue = load_catalogue_file(&settings)?;
-    let catalogue_root = catalogue_dir(&settings)?;
-    let initial_signature = catalogue::event_signature(&catalogue_root)?;
-    let initial_revision = catalogue::read_events(&catalogue_root)?.vector;
-    if metadata.catalogue_revision.is_empty() || metadata.catalogue_revision != initial_revision {
-        return Err(
-            "Portable metadata is stale relative to the current catalogue; review changes before recovery"
-                .into(),
-        );
-    }
     let initial_metadata_fingerprint = portable_metadata_fingerprint(&directory)?;
     let (recoverable, mut issues) = project_finalization::recoverable_media(&metadata, &catalogue);
     let state = app.state::<NativeState>();
@@ -10345,8 +10652,7 @@ fn recover_project_archive_sync(
     state
         .project_finalization_cancelled
         .store(false, Ordering::Release);
-    let mut events = Vec::new();
-    let mut recovered_ids = Vec::new();
+    let mut verified_ids = Vec::new();
     for portable in recoverable {
         if state.project_finalization_cancelled.load(Ordering::Acquire) {
             return Err("Archive recovery cancelled safely before catalogue update".into());
@@ -10385,12 +10691,10 @@ fn recover_project_archive_sync(
             issues.push(format!("{error}; identity was not recovered"));
             continue;
         }
-        events.push(CatalogueEvent::MediaRegistered {
-            media: project_finalization::recovered_media_item(portable),
-        });
-        recovered_ids.push(portable.id.clone());
+        verified_ids.push(portable.id.clone());
     }
-    if !events.is_empty() {
+    let mut recovered_ids = Vec::new();
+    if !verified_ids.is_empty() {
         let _settings_guard = state.project_manifest_write.lock().unwrap();
         let current_settings = load_settings_file(app)?;
         let current_directory = resolve_known_project_directory(&current_settings, project_id)?;
@@ -10400,29 +10704,49 @@ fn recover_project_archive_sync(
             || current_settings.shared_catalogue_path != settings.shared_catalogue_path
             || current_directory != directory
             || portable_metadata_fingerprint(&current_directory)? != initial_metadata_fingerprint
-            || catalogue::event_signature(&catalogue_dir(&current_settings)?)? != initial_signature
         {
             return Err(
-                "Catalogue, storage settings, or portable metadata changed during recovery; no identities were committed"
+                "Storage settings or portable metadata changed during recovery; no identities were committed"
                     .into(),
             );
         }
         let _guard = state.catalogue_write.lock().unwrap();
         let current_catalogue = load_catalogue_file(&current_settings)?;
-        let (still_recoverable, conflicts) =
+        let (still_recoverable, concurrent_issues) =
             project_finalization::recoverable_media(&metadata, &current_catalogue);
-        if !conflicts.is_empty()
-            || recovered_ids.iter().any(|media_id| {
-                !still_recoverable
-                    .iter()
-                    .any(|portable| portable.id == *media_id)
-            })
-        {
-            return Err(
-                "Catalogue identities changed during recovery; no identities were committed".into(),
+        issues.extend(concurrent_issues);
+        let current_revision = catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
+        let metadata_is_current =
+            project_finalization::portable_metadata_is_current(&metadata, &current_revision);
+        let mut events = Vec::new();
+        for media_id in verified_ids {
+            let Some(portable) = still_recoverable
+                .iter()
+                .copied()
+                .find(|portable| portable.id == media_id)
+            else {
+                issues.push(format!(
+                    "{media_id} changed concurrently or conflicts with the current catalogue; identity was not recovered"
+                ));
+                continue;
+            };
+            let media = if metadata_is_current {
+                project_finalization::recovered_media_item(portable)
+            } else {
+                project_finalization::recovered_identity_item(portable)
+            };
+            events.push(CatalogueEvent::MediaRegistered { media });
+            recovered_ids.push(media_id);
+        }
+        if !events.is_empty() {
+            append_events(&current_settings, events)?;
+        }
+        if !metadata_is_current && !recovered_ids.is_empty() {
+            issues.push(
+                "Missing identities were recovered, but portable tags, notes, favourites, projects and derivative references were not restored because the catalogue revision is newer or different"
+                    .into(),
             );
         }
-        append_events(&settings, events)?;
     }
     let (derivatives_restored, derivative_issues) =
         restore_portable_derivatives(&settings, &directory, &metadata);
@@ -15135,6 +15459,7 @@ pub fn run() {
             verify_project_backup,
             register_verified_external_storage,
             restore_verified_archive,
+            restore_returned_project,
             cancel_archive_restore,
             test_project_backup_restore,
             open_project_folder,
@@ -15266,6 +15591,59 @@ mod tests {
         let mut removed = initial.clone();
         removed.external_storage_registrations.clear();
         assert!(!restore_settings_match(&initial, &removed, &registration));
+    }
+
+    #[test]
+    fn archive_restore_single_flight_owns_its_cancellation_token() {
+        let state = NativeState::default();
+        let first = begin_archive_restore(&state).unwrap();
+        assert!(begin_archive_restore(&state).is_err());
+        assert!(!first.cancelled.load(Ordering::Acquire));
+        state
+            .archive_restore_active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .cancelled
+            .store(true, Ordering::Release);
+        assert!(first.cancelled.load(Ordering::Acquire));
+        finish_archive_restore(&state, "another-operation");
+        assert!(begin_archive_restore(&state).is_err());
+        finish_archive_restore(&state, &first.id);
+        assert!(begin_archive_restore(&state).is_ok());
+    }
+
+    #[test]
+    fn archive_restore_terminal_state_preserves_committed_files() {
+        let restored = ArchiveRestoreFile {
+            state: "restored".into(),
+            ..Default::default()
+        };
+        let active = ArchiveRestoreFile {
+            state: "verifying".into(),
+            ..Default::default()
+        };
+        let mut cancelled = ArchiveRestoreJob {
+            state: "verifying".into(),
+            files: vec![restored.clone(), active.clone()],
+            ..Default::default()
+        };
+        apply_archive_restore_terminal_state(&mut cancelled, true, "__cancelled__");
+        assert_eq!(cancelled.state, "cancelled");
+        assert_eq!(cancelled.files[0].state, "restored");
+        assert_eq!(cancelled.files[1].state, "cancelled");
+
+        let mut failed = ArchiveRestoreJob {
+            state: "copying".into(),
+            files: vec![restored, active],
+            ..Default::default()
+        };
+        apply_archive_restore_terminal_state(&mut failed, false, "synthetic failure");
+        assert_eq!(failed.state, "needs-attention");
+        assert_eq!(failed.files[0].state, "restored");
+        assert_eq!(failed.files[1].state, "needs-attention");
+        assert_eq!(failed.files[1].detail.as_deref(), Some("synthetic failure"));
     }
 
     #[test]
