@@ -827,7 +827,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(carry_forward_historical_evidence(&mut current, &previous), 1);
+        assert_eq!(
+            carry_forward_historical_evidence(&mut current, &previous),
+            1
+        );
         assert_eq!(current.media_references.len(), 1);
         assert_eq!(
             current.media_references[0].evidence,

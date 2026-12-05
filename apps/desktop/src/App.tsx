@@ -3062,7 +3062,7 @@ export function App() {
       );
       setBackupJobs(await desktopBridge.listBackupJobs());
       setMessage(
-        `Verified ${completed.manifest.sourceFileCount} files on the destination drive.`,
+        `Verified generation with ${completed.manifest.sourceFileCount} files; ${completed.filesReused ?? 0} unchanged files reused without another project copy.`,
       );
     } catch (reason) {
       setBackupJobs(
@@ -3071,6 +3071,16 @@ export function App() {
       setError(errorText(reason));
     } finally {
       setBackupBusy(false);
+    }
+  };
+  const cancelBackup = async (jobId: string) => {
+    try {
+      await desktopBridge.cancelProjectBackup(jobId);
+      setMessage(
+        'Cancellation requested. The worker will stop at a safe file boundary.',
+      );
+    } catch (reason) {
+      setError(errorText(reason));
     }
   };
   const retryBackup = async (jobId: string) => {
@@ -8346,12 +8356,12 @@ export function App() {
           )
         ) : (
           <section className="settings-form backup-workspace">
-            <h2>Verified backup</h2>
+            <h2>Verified incremental backup</h2>
             <p>
-              Copy a complete project folder to a separate drive. PIMP stages
-              each file on that drive, preserves its hierarchy, refuses
-              overwrites, and verifies every SHA-256 hash before marking the
-              backup verified.
+              Create a complete historical generation on a separate drive. PIMP
+              reuses identity-bound verified content that has not changed,
+              stores changed versions immutably, preserves project metadata and
+              portable derivatives, and refuses overwrites.
             </p>
             <SearchableComboBox
               label="Project to back up"
@@ -8396,7 +8406,7 @@ export function App() {
             >
               {backupBusy
                 ? 'Backup operation running…'
-                : 'Start verified backup'}
+                : 'Start incremental backup'}
             </button>
 
             <div className="backup-safety" role="note">
@@ -8452,9 +8462,24 @@ export function App() {
                         files · {size(job.bytesCompleted)} /{' '}
                         {size(job.manifest.sourceBytes)}
                       </small>
+                      {(job.filesReused ?? 0) > 0 && (
+                        <small>
+                          Reused {job.filesReused} unchanged files ·{' '}
+                          {size(job.bytesReused ?? 0)}
+                        </small>
+                      )}
                       {job.error && <p role="alert">{job.error}</p>}
                       <div className="project-actions">
-                        {job.state === 'verified' ? (
+                        {['prepared', 'copying', 'verifying'].includes(
+                          job.state,
+                        ) ? (
+                          <button
+                            type="button"
+                            onClick={() => void cancelBackup(job.id)}
+                          >
+                            Cancel backup
+                          </button>
+                        ) : job.state === 'verified' ? (
                           <>
                             <button
                               type="button"

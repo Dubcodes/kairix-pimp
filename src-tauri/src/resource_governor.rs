@@ -822,7 +822,10 @@ mod tests {
     fn paused_aged_background_work_cannot_block_foreground_work() {
         let governor = Arc::new(VolumeGovernor::default());
         let active = governor
-            .acquire(read_request("active", PRIORITY_FOREGROUND, "archive"), || false)
+            .acquire(
+                read_request("active", PRIORITY_FOREGROUND, "archive"),
+                || false,
+            )
             .unwrap();
         governor.configure(Profile::Balanced, false, true, false);
         let background_governor = governor.clone();

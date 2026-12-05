@@ -141,6 +141,7 @@ const mocks = vi.hoisted(() => ({
   listBackupJobs: vi.fn(),
   startProjectBackup: vi.fn(),
   retryProjectBackup: vi.fn(),
+  cancelProjectBackup: vi.fn(),
   verifyProjectBackup: vi.fn(),
   registerVerifiedExternalStorage: vi.fn(),
   testProjectBackupRestore: vi.fn(),
@@ -248,6 +249,7 @@ vi.mock('./bridge', () => ({
     listBackupJobs: mocks.listBackupJobs,
     startProjectBackup: mocks.startProjectBackup,
     retryProjectBackup: mocks.retryProjectBackup,
+    cancelProjectBackup: mocks.cancelProjectBackup,
     verifyProjectBackup: mocks.verifyProjectBackup,
     registerVerifiedExternalStorage: mocks.registerVerifiedExternalStorage,
     testProjectBackupRestore: mocks.testProjectBackupRestore,
@@ -349,11 +351,11 @@ describe('native application integration', () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Archive' }));
     expect(
-      screen.getByRole('heading', { name: 'Verified backup' }),
+      screen.getByRole('heading', { name: 'Verified incremental backup' }),
     ).toBeTruthy();
     expect(screen.getByText('Cleanup is unavailable')).toBeTruthy();
     expect(
-      screen.getByRole('button', { name: 'Start verified backup' }),
+      screen.getByRole('button', { name: 'Start incremental backup' }),
     ).toBeDisabled();
     expect(
       screen.getByRole('button', {
@@ -363,6 +365,46 @@ describe('native application integration', () => {
     expect(
       screen.getByRole('button', { name: 'Open official Degoo web app' }),
     ).toBeTruthy();
+  });
+
+  it('cancels an active incremental backup by keyboard', async () => {
+    mocks.backupJobs = [
+      {
+        schemaVersion: 2,
+        id: 'backup-active',
+        projectId: 'project-a',
+        projectName: 'Active Project',
+        sourceRoot: 'C:\\Projects\\Active',
+        destinationRoot: 'E:\\Backups',
+        generationPath: 'E:\\Backups\\generation-a',
+        generationRelativePath: 'Kairix PIMP Backups/project-a/generation-a',
+        destinationVolumeId: 'volume-e',
+        state: 'copying',
+        createdAt: '2026-12-05T00:00:00Z',
+        updatedAt: '2026-12-05T00:00:01Z',
+        filesCompleted: 1,
+        bytesCompleted: 4,
+        manifest: {
+          schemaVersion: 2,
+          backupId: 'backup-active',
+          projectId: 'project-a',
+          createdAt: '2026-12-05T00:00:00Z',
+          sourceFileCount: 2,
+          sourceBytes: 8,
+          collectionComplete: false,
+          assets: [],
+        },
+      },
+    ];
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    const cancel = await screen.findByRole('button', { name: 'Cancel backup' });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.cancelProjectBackup).toHaveBeenCalledWith('backup-active'),
+    );
   });
 
   it('offers registered verified restoration by keyboard and retains external originals', async () => {
@@ -557,6 +599,8 @@ describe('native application integration', () => {
     mocks.listBackupJobs.mockImplementation(async () => mocks.backupJobs);
     mocks.startProjectBackup.mockReset();
     mocks.retryProjectBackup.mockReset();
+    mocks.cancelProjectBackup.mockReset();
+    mocks.cancelProjectBackup.mockResolvedValue(undefined);
     mocks.verifyProjectBackup.mockReset();
     mocks.testProjectBackupRestore.mockReset();
     mocks.archiveRestoreJobs = [];

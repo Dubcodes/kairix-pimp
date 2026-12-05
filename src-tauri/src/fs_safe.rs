@@ -190,7 +190,10 @@ pub fn resolve_project_directory(
     for component in missing {
         let next = current.join(component);
         fs::create_dir(&next).map_err(|error| {
-            format!("Cannot create project directory {}: {error}", next.display())
+            format!(
+                "Cannot create project directory {}: {error}",
+                next.display()
+            )
         })?;
         current = next
             .canonicalize()
