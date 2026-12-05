@@ -3,6 +3,7 @@ mod catalogue;
 mod discovery;
 mod file_continuity;
 mod fs_safe;
+mod incremental_backup;
 mod media_availability;
 mod premiere_index;
 mod project_archive;
@@ -166,6 +167,7 @@ struct NativeState {
     playback_proxy_temporaries: Mutex<HashSet<PathBuf>>,
     playback_proxy_processes: Mutex<HashMap<String, u32>>,
     backup_job_store: Mutex<()>,
+    backup_cancelled: Mutex<HashSet<String>>,
     approved_plan_store: Mutex<()>,
     inventory_worker: Mutex<()>,
     inventory_cancelled: Mutex<HashSet<String>>,
@@ -551,6 +553,7 @@ struct ResolvedArchiveRestoreSource {
     portable_fingerprint: Option<String>,
     allowed_media_ids: Vec<String>,
     registration: Option<ExternalStorageRegistration>,
+    backup_job: Option<BackupJob>,
     allow_missing_identities: bool,
     issues: Vec<String>,
 }
@@ -1792,26 +1795,84 @@ async fn start_project_backup(
     tauri::async_runtime::spawn_blocking(move || {
         let worker_state = worker_app.state::<NativeState>();
         configure_volume_governor(&worker_state, &settings);
+        let parent = {
+            let _guard = worker_state.backup_job_store.lock().unwrap();
+            load_backup_jobs_unlocked(&worker_app)?
+                .into_iter()
+                .rev()
+                .find(|job| job.project_id == project_id && job.state == "verified")
+        };
+        let mut job = incremental_backup::plan(
+            &project_id,
+            &project_name,
+            &source,
+            &destination,
+            parent.as_ref(),
+        )?;
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job.id);
+        save_backup_job(&worker_app, &job)?;
         let source_volume = volume_resource_id(&source)?;
         let destination_volume = volume_resource_id(&destination)?;
-        let mut volume_permit = worker_state.volume_governor.acquire(
-            resource_governor::Request::new(
-                format!("Project backup: {project_name}"),
-                resource_governor::PRIORITY_RECOVERY,
-                false,
-                vec![
-                    resource_governor::VolumeNeed::read(source_volume.clone()),
-                    resource_governor::VolumeNeed::write(destination_volume.clone()),
-                ],
-            ),
-            || false,
-        )?;
-        let mut job = backup::plan_backup(&project_id, &project_name, &source, &destination)?;
-        save_backup_job(&worker_app, &job)?;
-        if let Err(error) =
-            backup::execute_backup(&mut job, |snapshot| save_backup_job(&worker_app, snapshot))
-        {
-            if !matches!(job.state.as_str(), "needs-attention" | "failed") {
+        let job_id = job.id.clone();
+        let volume_request = resource_governor::Request::new(
+            format!("Project backup: {project_name}"),
+            resource_governor::PRIORITY_RECOVERY,
+            false,
+            vec![
+                resource_governor::VolumeNeed::read(source_volume.clone()),
+                resource_governor::VolumeNeed::write(destination_volume.clone()),
+            ],
+        );
+        let mut volume_permit = match worker_state.volume_governor.acquire(volume_request, || {
+            worker_state
+                .backup_cancelled
+                .lock()
+                .unwrap()
+                .contains(&job_id)
+        }) {
+            Ok(permit) => permit,
+            Err(error) => {
+                job.state = if worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+                {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                job.error = Some(error.clone());
+                job.updated_at = Utc::now().to_rfc3339();
+                save_backup_job(&worker_app, &job)?;
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .remove(&job_id);
+                return Err(error);
+            }
+        };
+        if let Err(error) = incremental_backup::execute(
+            &mut job,
+            parent.as_ref(),
+            || {
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+            },
+            |snapshot| save_backup_job(&worker_app, snapshot),
+        ) {
+            if !matches!(
+                job.state.as_str(),
+                "needs-attention" | "failed" | "cancelled"
+            ) {
                 job.state = "failed".into();
                 job.error = Some(error.clone());
                 job.updated_at = Utc::now().to_rfc3339();
@@ -1820,14 +1881,21 @@ async fn start_project_backup(
             if likely_io_error(&error) {
                 volume_permit.record_error(error.clone());
             }
+            worker_state
+                .backup_cancelled
+                .lock()
+                .unwrap()
+                .remove(&job_id);
             return Err(error);
         }
-        volume_permit.add_bytes_for(&source_volume, job.manifest.source_bytes, 0);
-        volume_permit.add_bytes_for(
-            &destination_volume,
-            job.manifest.source_bytes,
-            job.manifest.source_bytes,
-        );
+        let transferred = job.manifest.source_bytes.saturating_sub(job.bytes_reused);
+        volume_permit.add_bytes_for(&source_volume, transferred, 0);
+        volume_permit.add_bytes_for(&destination_volume, transferred, transferred);
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job_id);
         Ok(job)
     })
     .await
@@ -1864,7 +1932,24 @@ async fn retry_project_backup(
         configure_volume_governor(&worker_state, &settings);
         let source_volume = volume_resource_id(Path::new(&job.source_root))?;
         let destination_volume = volume_resource_id(Path::new(&job.destination_root))?;
-        let mut volume_permit = worker_state.volume_governor.acquire(
+        let parent = job
+            .manifest
+            .parent_backup_id
+            .as_deref()
+            .and_then(|parent_id| {
+                let _guard = worker_state.backup_job_store.lock().unwrap();
+                load_backup_jobs_unlocked(&worker_app)
+                    .ok()?
+                    .into_iter()
+                    .find(|candidate| candidate.id == parent_id)
+            });
+        let job_id = job.id.clone();
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job_id);
+        let mut volume_permit = match worker_state.volume_governor.acquire(
             resource_governor::Request::new(
                 format!("Retry project backup: {}", job.project_name),
                 resource_governor::PRIORITY_RECOVERY,
@@ -1874,13 +1959,59 @@ async fn retry_project_backup(
                     resource_governor::VolumeNeed::write(destination_volume.clone()),
                 ],
             ),
-            || false,
-        )?;
+            || {
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+            },
+        ) {
+            Ok(permit) => permit,
+            Err(error) => {
+                job.state = if worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+                {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                job.error = Some(error.clone());
+                job.updated_at = Utc::now().to_rfc3339();
+                save_backup_job(&worker_app, &job)?;
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .remove(&job_id);
+                return Err(error);
+            }
+        };
         job.error = None;
-        if let Err(error) =
+        let result = if job.schema_version >= 2 {
+            incremental_backup::execute(
+                &mut job,
+                parent.as_ref(),
+                || {
+                    worker_state
+                        .backup_cancelled
+                        .lock()
+                        .unwrap()
+                        .contains(&job_id)
+                },
+                |snapshot| save_backup_job(&worker_app, snapshot),
+            )
+        } else {
             backup::execute_backup(&mut job, |snapshot| save_backup_job(&worker_app, snapshot))
-        {
-            if !matches!(job.state.as_str(), "needs-attention" | "failed") {
+        };
+        if let Err(error) = result {
+            if !matches!(
+                job.state.as_str(),
+                "needs-attention" | "failed" | "cancelled"
+            ) {
                 job.state = "failed".into();
                 job.error = Some(error.clone());
                 job.updated_at = Utc::now().to_rfc3339();
@@ -1889,18 +2020,45 @@ async fn retry_project_backup(
             if likely_io_error(&error) {
                 volume_permit.record_error(error.clone());
             }
+            worker_state
+                .backup_cancelled
+                .lock()
+                .unwrap()
+                .remove(&job_id);
             return Err(error);
         }
-        volume_permit.add_bytes_for(&source_volume, job.manifest.source_bytes, 0);
-        volume_permit.add_bytes_for(
-            &destination_volume,
-            job.manifest.source_bytes,
-            job.manifest.source_bytes,
-        );
+        let transferred = job.manifest.source_bytes.saturating_sub(job.bytes_reused);
+        volume_permit.add_bytes_for(&source_volume, transferred, 0);
+        volume_permit.add_bytes_for(&destination_volume, transferred, transferred);
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job_id);
         Ok(job)
     })
     .await
     .map_err(|error| format!("Backup worker failed: {error}"))?
+}
+
+#[tauri::command]
+fn cancel_project_backup(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    job_id: String,
+) -> Result<(), String> {
+    Uuid::parse_str(&job_id).map_err(|_| "Backup operation ID is invalid")?;
+    let active = {
+        let _guard = state.backup_job_store.lock().unwrap();
+        load_backup_jobs_unlocked(&app)?.into_iter().any(|job| {
+            job.id == job_id && matches!(job.state.as_str(), "prepared" | "copying" | "verifying")
+        })
+    };
+    if !active {
+        return Err("Backup operation is no longer active".into());
+    }
+    state.backup_cancelled.lock().unwrap().insert(job_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2223,6 +2381,7 @@ fn resolve_archive_restore_source(
                 portable,
                 allowed_media_ids,
                 registration: Some(registration),
+                backup_job: Some(backup_job),
                 allow_missing_identities: false,
                 issues,
             })
@@ -2242,10 +2401,22 @@ fn resolve_archive_restore_source(
                 portable,
                 allowed_media_ids,
                 registration: None,
+                backup_job: None,
                 allow_missing_identities: true,
                 issues: vec![],
             })
         }
+    }
+}
+
+fn resolve_archive_source_asset(
+    source: &ResolvedArchiveRestoreSource,
+    relative_path: &str,
+) -> Result<PathBuf, String> {
+    if let Some(job) = source.backup_job.as_ref() {
+        backup::resolve_backup_relative(job, &source.root, relative_path)
+    } else {
+        fs_safe::resolve_existing(&source.root, relative_path)
     }
 }
 
@@ -2342,7 +2513,7 @@ fn restore_verified_archive_sync(
             Some(file.destination_relative_path.clone()),
         );
         let source_path =
-            match fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path) {
+            match resolve_archive_source_asset(&restore_source, &file.source_relative_path) {
                 Ok(path) => path,
                 Err(error) => {
                     job.files[index].state = "needs-attention".into();
@@ -2383,6 +2554,84 @@ fn restore_verified_archive_sync(
                 && existing_hash? == file.sha256
             {
                 permit.add_bytes_for(&destination_volume, file.size_bytes, 0);
+                {
+                    let _settings_guard = state.project_manifest_write.lock().unwrap();
+                    let current_settings = load_settings_file(app)?;
+                    let _catalogue_guard = state.catalogue_write.lock().unwrap();
+                    let current_catalogue = load_catalogue_file(&current_settings)?;
+                    let current_media = current_catalogue
+                        .media
+                        .iter()
+                        .find(|item| item.id == file.media_id);
+                    if current_media.is_none() {
+                        let safe_missing_identity = restore_source.allow_missing_identities
+                            && !current_catalogue.media.iter().any(|item| {
+                                item.relative_path
+                                    .eq_ignore_ascii_case(&file.destination_relative_path)
+                            });
+                        let destination_still_matches =
+                            fs_safe::resolve_existing(&master, &file.destination_relative_path)
+                                .is_ok_and(|current| {
+                                    current == existing
+                                        && fs_safe::snapshot(&current).is_ok_and(|snapshot| {
+                                            snapshot.length == file.size_bytes
+                                        })
+                                        && sha256(&current).is_ok_and(|hash| hash == file.sha256)
+                                });
+                        if !safe_missing_identity
+                            || !destination_still_matches
+                            || !restore_source_still_authorized(
+                                &settings,
+                                &current_settings,
+                                &restore_source,
+                            )
+                            || portable_metadata_fingerprint(&restore_source.root)?
+                                != restore_source.portable_fingerprint
+                        {
+                            job.files[index].state = "needs-attention".into();
+                            job.files[index].detail = Some(
+                                "Existing destination or catalogue changed before identity registration"
+                                    .into(),
+                            );
+                            job.issues.push(format!(
+                                "{} was verified but its missing identity requires review",
+                                file.destination_relative_path
+                            ));
+                            save_archive_restore_job(app, &job)?;
+                            continue;
+                        }
+                        let snapshot = restore_source
+                            .portable
+                            .media
+                            .iter()
+                            .find(|snapshot| snapshot.id == file.media_id)
+                            .ok_or("Portable identity disappeared during restore")?;
+                        let current_revision =
+                            catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
+                        let recovered =
+                            if project_finalization::portable_metadata_has_no_newer_authority(
+                                &restore_source.portable,
+                                &current_revision,
+                            ) {
+                                project_finalization::recovered_media_item(snapshot)
+                            } else {
+                                project_finalization::recovered_identity_item(snapshot)
+                            };
+                        append_events(
+                            &current_settings,
+                            vec![CatalogueEvent::MediaRegistered { media: recovered }],
+                        )?;
+                    } else if !current_media.is_some_and(|item| {
+                        item.relative_path == file.destination_relative_path
+                            && item.sha256 == file.sha256
+                    }) {
+                        job.files[index].state = "needs-attention".into();
+                        job.files[index].detail =
+                            Some("Current catalogue identity conflicts with verified bytes".into());
+                        save_archive_restore_job(app, &job)?;
+                        continue;
+                    }
+                }
                 job.files[index].state = "already-restored".into();
                 job.files_completed += 1;
                 job.bytes_completed += file.size_bytes;
@@ -2412,6 +2661,12 @@ fn restore_verified_archive_sync(
             status: "copying".into(),
             detail: None,
             media: planned_media.get(&file.media_id).cloned(),
+            recovery_context: Some(RestoreJournalContext {
+                project_id: restore_source.project_id.clone(),
+                portable_root: restore_source.root.to_string_lossy().into_owned(),
+                portable_fingerprint: restore_source.portable_fingerprint.clone(),
+                catalogue_revision: current_revision.clone(),
+            }),
         };
         write_json(&journal_path, &journal)?;
         let base_bytes = job.bytes_completed;
@@ -2495,7 +2750,7 @@ fn restore_verified_archive_sync(
                         .eq_ignore_ascii_case(&file.destination_relative_path)
                 });
             let source_still_resolves =
-                fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path)
+                resolve_archive_source_asset(&restore_source, &file.source_relative_path)
                     .is_ok_and(|current| current == source_path);
             let destination_still_resolves =
                 fs_safe::resolve_for_create(&master, &file.destination_relative_path)
@@ -5206,6 +5461,19 @@ struct IngestJournal {
     detail: Option<String>,
     #[serde(default)]
     media: Option<MediaItem>,
+    #[serde(default)]
+    recovery_context: Option<RestoreJournalContext>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct RestoreJournalContext {
+    project_id: String,
+    portable_root: String,
+    #[serde(default)]
+    portable_fingerprint: Option<String>,
+    #[serde(default)]
+    catalogue_revision: BTreeMap<String, u64>,
 }
 
 struct VerifiedCopy {
@@ -5346,7 +5614,8 @@ fn recover_staging(
             continue;
         }
         if journal.status == "committed" || promoted_verified {
-            let (Some(media), Some(catalogue_root)) = (&journal.media, catalogue_root) else {
+            let (Some(journal_media), Some(catalogue_root)) = (&journal.media, catalogue_root)
+            else {
                 summary.needs_review += 1;
                 continue;
             };
@@ -5354,7 +5623,7 @@ fn recover_staging(
                 summary.needs_review += 1;
                 continue;
             }
-            let expected = match fs_safe::resolve_existing(master, &media.relative_path) {
+            let expected = match fs_safe::resolve_existing(master, &journal_media.relative_path) {
                 Ok(expected) => expected,
                 Err(_) => {
                     summary.needs_review += 1;
@@ -5366,13 +5635,60 @@ fn recover_staging(
                 .map_err(|error| error.to_string())?;
             if actual != expected
                 || actual.metadata().map_err(|error| error.to_string())?.len()
-                    != media.technical.size_bytes
-                || sha256(&actual)? != media.sha256
+                    != journal_media.technical.size_bytes
+                || sha256(&actual)? != journal_media.sha256
             {
                 summary.needs_review += 1;
                 continue;
             }
             let catalogue = catalogue::load(catalogue_root)?;
+            let mut media = journal_media.clone();
+            if let Some(context) = journal.recovery_context.as_ref() {
+                let portable_root = match PathBuf::from(&context.portable_root).canonicalize() {
+                    Ok(root) => root,
+                    Err(_) => {
+                        summary.needs_review += 1;
+                        continue;
+                    }
+                };
+                if portable_metadata_fingerprint(&portable_root)? != context.portable_fingerprint {
+                    summary.needs_review += 1;
+                    continue;
+                }
+                let portable = match load_portable_project_metadata(&portable_root) {
+                    Ok(metadata) if metadata.project.id == context.project_id => metadata,
+                    _ => {
+                        summary.needs_review += 1;
+                        continue;
+                    }
+                };
+                let Some(snapshot) = portable.media.iter().find(|snapshot| {
+                    snapshot.id == journal_media.id
+                        && snapshot.relative_path == journal_media.relative_path
+                        && snapshot.sha256 == journal_media.sha256
+                        && snapshot.technical.size_bytes == journal_media.technical.size_bytes
+                }) else {
+                    summary.needs_review += 1;
+                    continue;
+                };
+                let current_revision = catalogue::read_events(catalogue_root)?.vector;
+                if !context.catalogue_revision.iter().all(|(device, sequence)| {
+                    current_revision
+                        .get(device)
+                        .is_some_and(|current| current >= sequence)
+                }) {
+                    summary.needs_review += 1;
+                    continue;
+                }
+                media = if project_finalization::portable_metadata_has_no_newer_authority(
+                    &portable,
+                    &current_revision,
+                ) {
+                    project_finalization::recovered_media_item(snapshot)
+                } else {
+                    project_finalization::recovered_identity_item(snapshot)
+                };
+            }
             if let Some(existing) = catalogue
                 .media
                 .iter()
@@ -5458,6 +5774,7 @@ fn copy_verified(
         status: "copying".into(),
         detail: None,
         media: None,
+        recovery_context: None,
     };
     write_json(&journal_path, &journal)?;
     let operation: Result<
@@ -8795,6 +9112,12 @@ fn portable_metadata_restoration_events(
     }
     let patches = project_finalization::restoration_patches(&metadata, catalogue, current_revision);
     let restored = patches.len();
+    Ok((restored, restoration_patch_events(patches)))
+}
+
+fn restoration_patch_events(
+    patches: Vec<project_finalization::RestorationPatch>,
+) -> Vec<CatalogueEvent> {
     let mut events = Vec::new();
     for patch in patches {
         if !patch.tags_to_add.is_empty() {
@@ -8822,7 +9145,7 @@ fn portable_metadata_restoration_events(
             });
         }
     }
-    Ok((restored, events))
+    events
 }
 
 fn premiere_index_snapshot_is_current(
@@ -10716,9 +11039,16 @@ fn recover_project_archive_sync(
             project_finalization::recoverable_media(&metadata, &current_catalogue);
         issues.extend(concurrent_issues);
         let current_revision = catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
-        let metadata_is_current =
-            project_finalization::portable_metadata_is_current(&metadata, &current_revision);
-        let mut events = Vec::new();
+        let metadata_can_restore = project_finalization::portable_metadata_has_no_newer_authority(
+            &metadata,
+            &current_revision,
+        );
+        let patches = project_finalization::explicit_restoration_patches(
+            &metadata,
+            &current_catalogue,
+            &current_revision,
+        );
+        let mut events = restoration_patch_events(patches);
         for media_id in verified_ids {
             let Some(portable) = still_recoverable
                 .iter()
@@ -10730,7 +11060,7 @@ fn recover_project_archive_sync(
                 ));
                 continue;
             };
-            let media = if metadata_is_current {
+            let media = if metadata_can_restore {
                 project_finalization::recovered_media_item(portable)
             } else {
                 project_finalization::recovered_identity_item(portable)
@@ -10741,9 +11071,9 @@ fn recover_project_archive_sync(
         if !events.is_empty() {
             append_events(&current_settings, events)?;
         }
-        if !metadata_is_current && !recovered_ids.is_empty() {
+        if !metadata_can_restore && !recovered_ids.is_empty() {
             issues.push(
-                "Missing identities were recovered, but portable tags, notes, favourites, projects and derivative references were not restored because the catalogue revision is newer or different"
+                "Missing identities were recovered, but portable tags, notes, favourites, projects and derivative references were not restored because the catalogue contains newer authority"
                     .into(),
             );
         }
@@ -15456,6 +15786,7 @@ pub fn run() {
             list_backup_jobs,
             start_project_backup,
             retry_project_backup,
+            cancel_project_backup,
             verify_project_backup,
             register_verified_external_storage,
             restore_verified_archive,
@@ -17642,6 +17973,7 @@ mod tests {
                 status: "verified".into(),
                 detail: None,
                 media: None,
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -18474,7 +18806,7 @@ mod tests {
 
     #[test]
     fn updater_is_a_development_release_and_fails_closed_without_a_public_key() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.0");
         let configuration =
             updater_configuration_for_key(option_env!("PIMP_UPDATER_PUBLIC_KEY"), "development");
         assert_eq!(configuration.channel, "Development");
@@ -19207,6 +19539,7 @@ mod tests {
                 status: "copying".into(),
                 detail: None,
                 media: None,
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19255,6 +19588,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media.clone()),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19268,6 +19602,55 @@ mod tests {
             catalogue::load(&catalogue_root).unwrap().media[0].id,
             media.id
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_recovery_journal_requires_current_portable_evidence() {
+        let root = temporary("archive-journal-revalidation");
+        let master = root.join("master");
+        fs::create_dir(&master).unwrap();
+        let destination = master.join("2026-12-05").join("clip.mp4");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(&destination, b"verified-media").unwrap();
+        let staging = fs_safe::staging_root(&master, "device-a").unwrap();
+        let journal_path = staging.join("jobs").join("archive.json");
+        let media = new_media(
+            &destination,
+            "2026-12-05/clip.mp4".into(),
+            None,
+            sha256(&destination).unwrap(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        write_json(
+            &journal_path,
+            &IngestJournal {
+                job_id: "restore-job".into(),
+                source_path: "missing-external-source".into(),
+                destination_path: destination.to_string_lossy().into(),
+                staged_name: "promoted.part".into(),
+                status: "committed".into(),
+                detail: None,
+                media: Some(media),
+                recovery_context: Some(RestoreJournalContext {
+                    project_id: "project-a".into(),
+                    portable_root: root.join("missing-generation").to_string_lossy().into(),
+                    portable_fingerprint: Some("stale".into()),
+                    catalogue_revision: BTreeMap::new(),
+                }),
+            },
+        )
+        .unwrap();
+        let catalogue_root = master.join(".pimp");
+        let recovery = recover_staging(&master, "device-a", Some(&catalogue_root)).unwrap();
+        assert_eq!(recovery.recovered, 0);
+        assert_eq!(recovery.needs_review, 1);
+        assert!(journal_path.is_file());
+        assert!(catalogue::load(&catalogue_root).unwrap().media.is_empty());
+        assert_eq!(fs::read(&destination).unwrap(), b"verified-media");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -19294,6 +19677,7 @@ mod tests {
                 status: "verified".into(),
                 detail: None,
                 media: None,
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19335,6 +19719,7 @@ mod tests {
                 status: "verified".into(),
                 detail: None,
                 media: Some(media.clone()),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19386,6 +19771,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19436,6 +19822,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19491,6 +19878,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19525,6 +19913,7 @@ mod tests {
             status: "verified".into(),
             detail: None,
             media: None,
+            recovery_context: None,
         };
         write_json(&journal_path, &journal).unwrap();
         fs::write(staging.join("jobs").join(".job.json.interrupted.tmp"), b"{").unwrap();

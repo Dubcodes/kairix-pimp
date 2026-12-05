@@ -271,6 +271,8 @@ export interface BackupAsset {
   relativePath: string;
   sizeBytes: number;
   sha256: string;
+  modifiedMillis?: number;
+  objectRelativePath?: string;
 }
 export interface BackupManifest {
   schemaVersion: number;
@@ -280,6 +282,8 @@ export interface BackupManifest {
   sourceFileCount: number;
   sourceBytes: number;
   collectionComplete: boolean;
+  backupKind?: string;
+  parentBackupId?: string;
   assets: BackupAsset[];
 }
 export type BackupJobState =
@@ -288,6 +292,7 @@ export type BackupJobState =
   | 'verifying'
   | 'verified'
   | 'interrupted'
+  | 'cancelled'
   | 'failed'
   | 'needs-attention';
 export interface BackupJob {
@@ -307,6 +312,8 @@ export interface BackupJob {
   bytesCompleted: number;
   currentFile?: string;
   error?: string;
+  filesReused?: number;
+  bytesReused?: number;
   manifest: BackupManifest;
 }
 export interface RestoreTestResult {
@@ -956,6 +963,8 @@ export const desktopBridge = {
     }),
   retryProjectBackup: (jobId: string, destinationRoot?: string) =>
     invoke<BackupJob>('retry_project_backup', { jobId, destinationRoot }),
+  cancelProjectBackup: (jobId: string) =>
+    invoke<void>('cancel_project_backup', { jobId }),
   verifyProjectBackup: (jobId: string) =>
     invoke<BackupJob>('verify_project_backup', { jobId }),
   registerVerifiedExternalStorage: (jobId: string) =>

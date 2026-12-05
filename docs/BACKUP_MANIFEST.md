@@ -1,8 +1,8 @@
 # Provider-neutral verified backup manifest
 
-PIMP's first backup implementation copies an entire registered Working Project
-to a separately selected destination. It is deliberately independent of
-Syncthing and cloud providers.
+PIMP supports both the original schema-1 full-copy generation and manually
+initiated schema-2 incremental generations. Both are independent of Syncthing
+and cloud providers.
 
 Each generation contains an immutable `kairix-pimp-backup-manifest.json` after
 all project files have been copied and independently verified. Schema 1 records
@@ -11,13 +11,25 @@ and each portable project-relative path, byte size and lowercase SHA-256 digest.
 `collectionComplete` remains false until a future supported Premiere dependency
 collector proves that the project is independently resolvable.
 
+Schema 2 adds `backupKind`, an optional parent backup ID, source modification
+evidence and an object-store path for every asset. The manifest remains complete:
+each historical project-relative path has its own size and SHA-256 even when its
+immutable bytes are shared with another generation. Objects live beneath
+`Kairix PIMP Backups/objects/sha256`, are atomically created without replacement
+and are never mutated, retained or pruned automatically. No hard-link support is
+assumed. Changing one generation manifest cannot change another generation.
+
 Absolute source/destination paths, volume identity, progress and retry errors are
 device-local job state and are not placed in the portable manifest. Credentials,
 browser sessions and provider object IDs are never manifest fields.
 
 ## External-drive behavior
 
-The native adapter inventories and hashes the source before copying. It rejects
+The schema-2 adapter inventories path, size, modification time and protected
+filesystem identity before content work. Matching identity-bound source and
+stored-object evidence can reuse an unchanged object without copying it again;
+changed or untrusted candidates are read, hashed during staging and independently
+reread before immutable publication. It rejects
 overlapping roots and symbolic-link escapes, identifies the destination volume,
 stages files on that volume, flushes and hashes staged bytes, rechecks source
 consistency, and atomically promotes without replacing an existing name. A job
@@ -26,8 +38,8 @@ the planned size and hash.
 
 Device-local `backup-jobs.json` preserves intent, progress and failure evidence.
 Active jobs become `interrupted` after restart and require explicit review and
-retry. A retry accepts an existing destination file only when its size and hash
-already match the manifest. The restore-test operation requires a separate empty
+retry. Cancellation stops at a safe chunk/file boundary and published immutable
+objects remain reusable. The restore-test operation requires a separate empty
 folder, copies every backed-up asset, and independently verifies all hashes.
 
 No backup state authorizes deletion. SD-card cleanup authorization belongs only to the originating ingest job and cannot be inferred from this manifest; production source removal remains acceptance-gated. The application contains no project-backup cleanup command

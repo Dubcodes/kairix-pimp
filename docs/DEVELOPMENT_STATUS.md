@@ -4,9 +4,16 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Portable archive and storage foundation for source version `0.5.0` Development, based on public `v0.4.0`.
+Manual incremental project backups for source version `0.6.0` Development, extending the completed 0.5 portable archive and restoration foundation.
 
 Completed checkpoints in this milestone:
+
+- Schema-2 incremental backup generations backed by immutable SHA-256 objects, with complete independently restorable manifests and schema-1 full-copy compatibility.
+- Metadata-first unchanged/renamed candidate selection using device-local file identity and verified stored-object evidence; changed content is copied and independently verified under the existing volume governor.
+- Durable progress, safe cancellation, interrupted-job retry, historical versions and explicit backup history without retention or pruning.
+- Portable project metadata, thumbnail/hover assets and unknown future extension bytes remain represented in every generation.
+- Explicit conflict-aware archived metadata recovery is allowed only when the current catalogue vector contains no newer authority.
+- Missing identities may be registered against an already present Master Bin destination only after a final size/SHA-256, catalogue, settings and portable-evidence recheck.
 
 - Persistent completed/reopened project state, explicitly separate from archive verification.
 - Bounded changed-file reindexing for previously indexed saved Premiere projects.
@@ -17,7 +24,7 @@ Completed checkpoints in this milestone:
 - Device-local registration of freshly reverified external-drive generations and forward-compatible extension preservation.
 - Explicit **Restore to Master Bin** for content-verified registered recordings, with durable progress, cancellation, no-overwrite staging, independent SHA-256 verification, stable identity reuse and recoverable interruption journals.
 - The same single-flight restore worker accepts an authorized returned-project folder with verified collected recordings; cancellation is owned by that restore operation and rechecked with canonical source/destination authorization immediately before promotion.
-- Missing-identity recovery is independent of unrelated catalogue revisions. Mutable portable tags, notes, favourites, project links and derivative references remain exact-revision gated, so newer edits and removals are not resurrected.
+- Missing-identity recovery is independent of unrelated catalogue revisions. Periodic mutable restoration remains exact-revision gated; an explicit recovery action may add archived metadata from an ancestor/equal snapshot only when no current device has newer authority.
 - Verified restoration of portable thumbnail/hover assets; missing, changed or conflicting derivatives remain review issues and do not roll back successfully restored recordings.
 - Compact Ingest controls and unobstructed Library scrub surfaces.
 - Permanent UI/UX standards and shared motion tokens.
@@ -26,8 +33,8 @@ Completed checkpoints in this milestone:
 
 - Finalization produces review evidence; it does not prove a self-contained archive or authorize cleanup. Missing, stale or incomplete Premiere evidence remains uncertain.
 - Automatic reindexing is bounded to previously indexed projects. Newly discovered project files still require Project inventory.
-- Registered external generations require an existing exact catalogue identity. Authorized returned projects may recover a missing identity during explicit restoration, using identity-only fields whenever portable metadata is not at the current catalogue revision.
-- External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved.
+- Registered external generations normally require an existing exact catalogue identity. Authorized returned projects may recover a missing identity during explicit restoration, including an exact already-present Master Bin destination after immediate content/state revalidation; identity-only fields are used whenever newer authority exists.
+- External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved. Shared objects are intentionally never pruned in 0.6.
 - Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
 - Signed updater configuration, real installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
@@ -44,11 +51,12 @@ Completed checkpoints in this milestone:
 
 1. Project finalization and portable archive metadata.
 2. Temporary storage management and verified restoration (code-complete; installed acceptance outstanding).
-3. Incremental backups and optional verified duplicate cleanup.
-4. Local processing infrastructure and resource-aware workers.
-5. Timestamped local transcription and paired-audio handling.
-6. Timestamped thumbnails, scrub-preview reuse and visual evidence.
-7. Optional Google Gemini analysis of one explicitly selected tagged project.
-8. Multi-recording Storyteller and editing assistance.
+3. Incremental backups (implemented; installed physical-drive acceptance outstanding).
+4. Optional verified duplicate cleanup (not implemented or authorized).
+5. Local processing infrastructure and resource-aware workers.
+6. Timestamped local transcription and paired-audio handling.
+7. Timestamped thumbnails, scrub-preview reuse and visual evidence.
+8. Optional Google Gemini analysis of one explicitly selected tagged project.
+9. Multi-recording Storyteller and editing assistance.
 
 Continuous stability work, physical SD-card cleanup acceptance, signed updater setup and two-device Syncthing acceptance remain parallel release obligations; infrastructure alone does not mark them complete.
