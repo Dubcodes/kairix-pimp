@@ -139,6 +139,7 @@ const mocks = vi.hoisted(() => ({
   backupJobs: [] as import('./bridge').BackupJob[],
   initializeBackupJobs: vi.fn(),
   listBackupJobs: vi.fn(),
+  discoverBackupGenerations: vi.fn(),
   startProjectBackup: vi.fn(),
   retryProjectBackup: vi.fn(),
   cancelProjectBackup: vi.fn(),
@@ -247,6 +248,7 @@ vi.mock('./bridge', () => ({
     recoverProjectArchive: mocks.recoverProjectArchive,
     initializeBackupJobs: mocks.initializeBackupJobs,
     listBackupJobs: mocks.listBackupJobs,
+    discoverBackupGenerations: mocks.discoverBackupGenerations,
     startProjectBackup: mocks.startProjectBackup,
     retryProjectBackup: mocks.retryProjectBackup,
     cancelProjectBackup: mocks.cancelProjectBackup,
@@ -405,6 +407,38 @@ describe('native application integration', () => {
     await waitFor(() =>
       expect(mocks.cancelProjectBackup).toHaveBeenCalledWith('backup-active'),
     );
+  });
+
+  it('discovers existing verified backup generations from the selected root', async () => {
+    mocks.discoverBackupGenerations.mockResolvedValue({
+      root: 'E:\\Backups',
+      manifestsInspected: 2,
+      registered: 1,
+      alreadyRegistered: 1,
+      issues: [],
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    await user.type(
+      screen.getByRole('textbox', {
+        name: /External-drive destination/,
+      }),
+      'E:\\Backups',
+    );
+    const discover = screen.getByRole('button', {
+      name: 'Discover existing backup generations',
+    });
+    discover.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.discoverBackupGenerations).toHaveBeenCalledWith(
+        'E:\\Backups',
+      ),
+    );
+    expect(
+      await screen.findByText(/registered 1 verified generations/),
+    ).toBeVisible();
   });
 
   it('offers registered verified restoration by keyboard and retains external originals', async () => {
@@ -597,6 +631,14 @@ describe('native application integration', () => {
     mocks.initializeBackupJobs.mockImplementation(async () => mocks.backupJobs);
     mocks.listBackupJobs.mockReset();
     mocks.listBackupJobs.mockImplementation(async () => mocks.backupJobs);
+    mocks.discoverBackupGenerations.mockReset();
+    mocks.discoverBackupGenerations.mockResolvedValue({
+      root: 'E:\\Backups',
+      manifestsInspected: 0,
+      registered: 0,
+      alreadyRegistered: 0,
+      issues: [],
+    });
     mocks.startProjectBackup.mockReset();
     mocks.retryProjectBackup.mockReset();
     mocks.cancelProjectBackup.mockReset();

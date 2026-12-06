@@ -42,6 +42,15 @@ retry. Cancellation stops at a safe chunk/file boundary and published immutable
 objects remain reusable. The restore-test operation requires a separate empty
 folder, copies every backed-up asset, and independently verifies all hashes.
 
+Before verification is committed, schema 2 inventories the complete source tree
+again and rejects added, removed, linked or continuity-changed files. Reuse uses
+protected file identity plus precise modification evidence; older records that
+contain only millisecond timestamps are rehashed. If interruption occurs after
+manifest publication, retry accepts the occupied manifest only when it exactly
+matches the reconstructed verified manifest. An explicit selected-root scan can
+register compatible generations on another device after bounded manifest
+validation and full object/file verification; it never trusts listing alone.
+
 No backup state authorizes deletion. SD-card cleanup authorization belongs only to the originating ingest job and cannot be inferred from this manifest; production source removal remains acceptance-gated. The application contains no project-backup cleanup command
 and does not remove source files, backup generations, staging evidence or cloud
 objects.

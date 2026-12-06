@@ -14,6 +14,11 @@ Completed checkpoints in this milestone:
 - Portable project metadata, thumbnail/hover assets and unknown future extension bytes remain represented in every generation.
 - Explicit conflict-aware archived metadata recovery is allowed only when the current catalogue vector contains no newer authority.
 - Missing identities may be registered against an already present Master Bin destination only after a final size/SHA-256, catalogue, settings and portable-evidence recheck.
+- Final source inventory revalidation rejects files added, removed or changed during backup before a generation can become verified.
+- Precise modification evidence strengthens metadata-first reuse; compatible older millisecond-only evidence is treated as ambiguous and rehashed.
+- Interrupted jobs accept an already published manifest only when it is byte-model identical to the verified plan.
+- A selected authorized backup root can discover, independently verify and register compatible schema-1/schema-2 generations without the originating device job database.
+- The compatible TypeScript ESLint patch updates transitive `minimatch` to 11.0.10; the previously reported low-severity advisory is resolved.
 
 - Persistent completed/reopened project state, explicitly separate from archive verification.
 - Bounded changed-file reindexing for previously indexed saved Premiere projects.
@@ -36,6 +41,7 @@ Completed checkpoints in this milestone:
 - Registered external generations normally require an existing exact catalogue identity. Authorized returned projects may recover a missing identity during explicit restoration, including an exact already-present Master Bin destination after immediate content/state revalidation; identity-only fields are used whenever newer authority exists.
 - External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved. Shared objects are intentionally never pruned in 0.6.
 - Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
+- Backup-root discovery is explicit and bounded; automatic drive watching, retention, pruning and generation repair remain unimplemented.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
 - Signed updater configuration, real installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.

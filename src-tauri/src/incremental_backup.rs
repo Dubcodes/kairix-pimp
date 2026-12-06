@@ -84,6 +84,7 @@ pub fn plan(
             relative_path,
             source_identity: file_identity(entry.path())?,
             source_modified_millis: millis(snapshot.modified_millis),
+            source_modified_nanos: modified_nanos(entry.path())?,
             ..Default::default()
         });
     }
@@ -233,6 +234,7 @@ pub fn execute(
         checkpoint(job)?;
         let source = fs_safe::resolve_existing(&source_root, &relative_path)?;
         let source_before = evidence_for_handle(&open_protected_read(&source)?)?;
+        let source_nanos = modified_nanos(&source)?;
         let planned_evidence = job
             .evidence
             .iter()
@@ -242,6 +244,7 @@ pub fn execute(
         if source_before.identity != planned_evidence.source_identity
             || source_before.length != job.manifest.assets[index].size_bytes
             || millis(source_before.modified_millis) != planned_evidence.source_modified_millis
+            || source_nanos != planned_evidence.source_modified_nanos
         {
             return terminal(
                 job,
@@ -258,6 +261,8 @@ pub fn execute(
         if !reused {
             if let Some((parent_job, parent_evidence)) = candidates.get(&source_before.identity) {
                 if parent_evidence.source_modified_millis == millis(source_before.modified_millis)
+                    && parent_evidence.source_modified_nanos.is_some()
+                    && parent_evidence.source_modified_nanos == source_nanos
                     && source_before.length == job.manifest.assets[index].size_bytes
                 {
                     if let Some(parent_asset) = parent_job
@@ -351,16 +356,45 @@ pub fn execute(
         }
         return terminal(job, "needs-attention", &error, &mut checkpoint);
     }
+    if let Err(error) = revalidate_source_inventory(job, &source_root, &cancelled) {
+        if error == "__cancelled__" {
+            return terminal(
+                job,
+                "cancelled",
+                "Backup cancelled safely during final source revalidation",
+                &mut checkpoint,
+            );
+        }
+        return terminal(job, "needs-attention", &error, &mut checkpoint);
+    }
     let manifest_path = generation.join(BACKUP_MANIFEST_NAME);
     if manifest_path.exists() {
-        return terminal(
-            job,
-            "needs-attention",
-            "Backup manifest destination already exists and was left untouched",
-            &mut checkpoint,
-        );
+        let bytes = fs::read(&manifest_path)
+            .map_err(|error| format!("Cannot read committed backup manifest: {error}"))?;
+        let committed: BackupManifest = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Committed backup manifest is invalid: {error}"))?;
+        if committed != job.manifest {
+            return terminal(
+                job,
+                "needs-attention",
+                "Backup manifest destination contains different evidence and was left untouched",
+                &mut checkpoint,
+            );
+        }
+    } else {
+        backup::write_new_json(&manifest_path, &job.manifest)?;
     }
-    backup::write_new_json(&manifest_path, &job.manifest)?;
+    if let Err(error) = revalidate_source_inventory(job, &source_root, &cancelled) {
+        if error == "__cancelled__" {
+            return terminal(
+                job,
+                "cancelled",
+                "Backup cancelled safely after manifest publication",
+                &mut checkpoint,
+            );
+        }
+        return terminal(job, "needs-attention", &error, &mut checkpoint);
+    }
     job.state = "verified".into();
     job.error = None;
     backup::touch(job);
@@ -531,7 +565,9 @@ fn evidence_matches(
     let current = evidence_for_handle(&open_protected_read(path)?)?;
     Ok(current.length == asset.size_bytes
         && current.identity == evidence.stored_identity
-        && millis(current.modified_millis) == evidence.stored_modified_millis)
+        && millis(current.modified_millis) == evidence.stored_modified_millis
+        && evidence.stored_modified_nanos.is_some()
+        && modified_nanos(path)? == evidence.stored_modified_nanos)
 }
 
 fn update_stored_evidence(
@@ -547,6 +583,68 @@ fn update_stored_evidence(
         .ok_or("Backup plan lost its local evidence record")?;
     evidence.stored_identity = current.identity;
     evidence.stored_modified_millis = millis(current.modified_millis);
+    evidence.stored_modified_nanos = modified_nanos(path)?;
+    Ok(())
+}
+
+fn revalidate_source_inventory(
+    job: &BackupJob,
+    source_root: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    let planned = job
+        .manifest
+        .assets
+        .iter()
+        .map(|asset| (asset.relative_path.as_str(), asset))
+        .collect::<HashMap<_, _>>();
+    let evidence = job
+        .evidence
+        .iter()
+        .map(|item| (item.relative_path.as_str(), item))
+        .collect::<HashMap<_, _>>();
+    let mut observed = 0_usize;
+    for entry in WalkDir::new(source_root).follow_links(false).into_iter() {
+        if cancelled() {
+            return Err("__cancelled__".into());
+        }
+        let entry = entry.map_err(|error| format!("Cannot revalidate backup source: {error}"))?;
+        if entry.file_type().is_symlink() {
+            return Err(format!(
+                "Project backup source gained a symbolic link: {}",
+                entry.path().display()
+            ));
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(source_root)
+            .map_err(|_| "Backup source revalidation escaped its root")?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let Some(asset) = planned.get(relative.as_str()) else {
+            return Err(format!(
+                "Project source gained a file during backup: {relative}"
+            ));
+        };
+        let Some(expected) = evidence.get(relative.as_str()) else {
+            return Err(format!("Backup evidence is missing for {relative}"));
+        };
+        let current = evidence_for_handle(&open_protected_read(entry.path())?)?;
+        if current.length != asset.size_bytes
+            || current.identity != expected.source_identity
+            || millis(current.modified_millis) != expected.source_modified_millis
+            || modified_nanos(entry.path())? != expected.source_modified_nanos
+        {
+            return Err(format!("Project source changed during backup: {relative}"));
+        }
+        observed += 1;
+    }
+    if observed != planned.len() {
+        return Err("Project source files were removed during backup".into());
+    }
     Ok(())
 }
 
@@ -597,6 +695,17 @@ fn terminal(
 
 fn millis(value: Option<u128>) -> Option<u64> {
     value.and_then(|value| u64::try_from(value).ok())
+}
+
+fn modified_nanos(path: &Path) -> Result<Option<String>, String> {
+    let metadata = path
+        .metadata()
+        .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?;
+    Ok(metadata
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|value| value.as_nanos().to_string()))
 }
 
 #[cfg(test)]
@@ -708,6 +817,80 @@ mod tests {
         assert!(restore
             .join(".pimp-portable/thumbnails/frame.jpg")
             .is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn final_inventory_revalidation_detects_added_removed_and_modified_files() {
+        for change in ["added", "removed", "modified"] {
+            let (root, source, destination) = fixture(change);
+            fs::write(source.join("clip.mp4"), b"original").unwrap();
+            let mut job = plan("p", "Project", &source, &destination, None).unwrap();
+            let result = execute(
+                &mut job,
+                None,
+                || false,
+                |snapshot| {
+                    if snapshot.state == "verifying" {
+                        match change {
+                            "added" => fs::write(source.join("late.xml"), b"late").unwrap(),
+                            "removed" => fs::remove_file(source.join("clip.mp4")).unwrap(),
+                            "modified" => {
+                                fs::write(source.join("clip.mp4"), b"changed bytes").unwrap()
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "{change} source change was accepted");
+            assert_eq!(job.state, "needs-attention");
+            assert!(!Path::new(&job.generation_path)
+                .join(BACKUP_MANIFEST_NAME)
+                .is_file());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn identical_published_manifest_is_accepted_after_interruption() {
+        let (root, source, destination) = fixture("published-manifest");
+        fs::write(source.join("clip.mp4"), b"stable").unwrap();
+        let mut job = plan("p", "Project", &source, &destination, None).unwrap();
+        run(&mut job, None);
+        job.state = "interrupted".into();
+        job.files_completed = 0;
+        job.bytes_completed = 0;
+        run(&mut job, None);
+        assert_eq!(job.state, "verified");
+        backup::verify_backup(&job).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_millisecond_only_evidence_is_rehashed_not_trusted() {
+        let (root, source, destination) = fixture("ambiguous-evidence");
+        fs::write(source.join("clip.mp4"), b"stable").unwrap();
+        let mut job = plan("p", "Project", &source, &destination, None).unwrap();
+        run(&mut job, None);
+        job.state = "interrupted".into();
+        job.files_completed = 0;
+        job.bytes_completed = 0;
+        for evidence in &mut job.evidence {
+            evidence.source_modified_nanos = None;
+            evidence.stored_modified_nanos = None;
+        }
+        // Simulate a compatible older job being retried: the current inventory
+        // gains precise source evidence, while the stored-object evidence stays
+        // ambiguous and therefore cannot take the metadata-only reuse path.
+        for evidence in &mut job.evidence {
+            evidence.source_modified_nanos =
+                modified_nanos(&source.join(&evidence.relative_path)).unwrap();
+        }
+        run(&mut job, None);
+        assert_eq!(job.files_reused, 0);
+        assert_eq!(job.state, "verified");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -3083,6 +3083,24 @@ export function App() {
       setError(errorText(reason));
     }
   };
+  const discoverBackups = async () => {
+    if (!backupDestination) return;
+    setBackupBusy(true);
+    setError('');
+    try {
+      const result =
+        await desktopBridge.discoverBackupGenerations(backupDestination);
+      setBackupJobs(await desktopBridge.listBackupJobs());
+      setMessage(
+        `Inspected ${result.manifestsInspected} backup manifests; registered ${result.registered} verified generations and reused ${result.alreadyRegistered} existing records.`,
+      );
+      if (result.issues.length) setError(result.issues.join(' '));
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
   const retryBackup = async (jobId: string) => {
     const destinationRoot = await desktopBridge.chooseFolder();
     if (!destinationRoot) return;
@@ -8397,6 +8415,13 @@ export function App() {
               onClick={() => void restoreReturnedProject()}
             >
               Restore returned recordings to Master Bin
+            </button>
+            <button
+              type="button"
+              disabled={backupBusy || archiveRestoreBusy || !backupDestination}
+              onClick={() => void discoverBackups()}
+            >
+              Discover existing backup generations
             </button>
             <button
               type="button"

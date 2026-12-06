@@ -322,6 +322,13 @@ export interface RestoreTestResult {
   bytesVerified: number;
   verifiedAt: string;
 }
+export interface BackupDiscoveryResult {
+  root: string;
+  manifestsInspected: number;
+  registered: number;
+  alreadyRegistered: number;
+  issues: string[];
+}
 export interface ExternalStorageRegistration {
   backupId: string;
   projectId: string;
@@ -956,6 +963,10 @@ export const desktopBridge = {
   listArchiveRestoreJobs: () =>
     invoke<ArchiveRestoreJob[]>('list_archive_restore_jobs'),
   listBackupJobs: () => invoke<BackupJob[]>('list_backup_jobs'),
+  discoverBackupGenerations: (selectedRoot: string) =>
+    invoke<BackupDiscoveryResult>('discover_backup_generations', {
+      selectedRoot,
+    }),
   startProjectBackup: (projectId: string, destinationRoot: string) =>
     invoke<BackupJob>('start_project_backup', {
       projectId,

@@ -1,4 +1,5 @@
 mod backup;
+mod backup_discovery;
 mod catalogue;
 mod discovery;
 mod file_continuity;
@@ -1771,6 +1772,55 @@ fn list_backup_jobs(app: AppHandle) -> Result<Vec<BackupJob>, String> {
     let state = app.state::<NativeState>();
     let _guard = state.backup_job_store.lock().unwrap();
     load_backup_jobs_unlocked(&app)
+}
+
+#[tauri::command]
+async fn discover_backup_generations(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    selected_root: String,
+) -> Result<backup_discovery::DiscoveryResult, String> {
+    let _operation = begin_critical_operation(&state.operations, "backup discovery")?;
+    let settings = load_settings_file(&app)?;
+    let catalogue = load_catalogue_file(&settings)?;
+    let project_names = catalogue
+        .projects
+        .iter()
+        .map(|project| (project.id.clone(), project.name.clone()))
+        .collect::<HashMap<_, _>>();
+    let known_jobs = {
+        let _guard = state.backup_job_store.lock().unwrap();
+        load_backup_jobs_unlocked(&app)?
+    };
+    let root = PathBuf::from(selected_root);
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let worker_state = worker_app.state::<NativeState>();
+        configure_volume_governor(&worker_state, &settings);
+        let volume = volume_resource_id(&root)?;
+        let mut permit = worker_state.volume_governor.acquire(
+            resource_governor::Request::new(
+                "Discover and verify backup generations",
+                resource_governor::PRIORITY_RECOVERY,
+                false,
+                vec![resource_governor::VolumeNeed::read(volume.clone())],
+            ),
+            || false,
+        )?;
+        let result = backup_discovery::discover(&root, &known_jobs, &project_names)?;
+        let verified_bytes = result
+            .jobs
+            .iter()
+            .map(|job| job.manifest.source_bytes)
+            .sum();
+        for job in &result.jobs {
+            save_backup_job(&worker_app, job)?;
+        }
+        permit.add_bytes_for(&volume, verified_bytes, 0);
+        Ok(result)
+    })
+    .await
+    .map_err(|error| format!("Backup discovery worker failed: {error}"))?
 }
 
 #[tauri::command]
@@ -15784,6 +15834,7 @@ pub fn run() {
             initialize_archive_restore_jobs,
             list_archive_restore_jobs,
             list_backup_jobs,
+            discover_backup_generations,
             start_project_backup,
             retry_project_backup,
             cancel_project_backup,

@@ -55,9 +55,13 @@ pub struct BackupAssetEvidence {
     #[serde(default)]
     pub source_modified_millis: Option<u64>,
     #[serde(default)]
+    pub source_modified_nanos: Option<String>,
+    #[serde(default)]
     pub stored_identity: String,
     #[serde(default)]
     pub stored_modified_millis: Option<u64>,
+    #[serde(default)]
+    pub stored_modified_nanos: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
