@@ -4129,17 +4129,16 @@ fn package_component(path: &Path) -> bool {
                 .to_string_lossy()
                 .to_ascii_uppercase()
                 .as_str(),
-            "XDROOT"
-                | "PRIVATE"
-                | "AVCHD"
-                | "BPAV"
-                | "CONTENTS"
-                | "M4ROOT"
-                | "DCIM"
-                | "CLIP"
-                | "SUB"
-                | "GENERAL"
-                | "SONY"
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT" | "DCIM"
+        )
+    })
+}
+
+fn selected_root_is_camera_package(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        matches!(
+            name.to_string_lossy().to_ascii_uppercase().as_str(),
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT" | "DCIM"
         )
     })
 }
@@ -4282,7 +4281,11 @@ fn build_source_inventory_filtered_with_progress(
             );
             progress(&inventory, &path)?;
         } else if path.is_dir() {
-            let root_is_package = package_component(&path);
+            // Inspect the selected directory itself, not every component in
+            // its absolute machine path. A parent folder named Sony, Clip or
+            // Private must not force otherwise independent recordings into a
+            // nested destination layout.
+            let root_is_package = selected_root_is_camera_package(&path);
             let walker = if recursive {
                 WalkDir::new(&path)
             } else {
@@ -5950,8 +5953,10 @@ fn copy_verified(
     destination: &Path,
     base_bytes: u64,
     total_bytes: u64,
-    file_index: usize,
+    files_complete: usize,
     file_total: usize,
+    prior_copy_bytes: u64,
+    prior_copy_duration_millis: u64,
     approved_hash: Option<&str>,
     source_volume_identity: Option<&str>,
     verification_mode: &str,
@@ -6037,9 +6042,11 @@ fn copy_verified(
                 next_persist = copied.saturating_add(8 * 1024 * 1024);
             }
             if copied >= next_emit || last_emit.elapsed() >= StdDuration::from_millis(250) {
-                let elapsed = started.elapsed().as_secs_f64();
-                let bytes_per_second = (elapsed >= 0.25)
-                    .then_some((copied as f64 / elapsed).round() as u64)
+                let elapsed_millis = started.elapsed().as_millis() as u64;
+                let measured_millis = prior_copy_duration_millis.saturating_add(elapsed_millis);
+                let measured_bytes = prior_copy_bytes.saturating_add(copied);
+                let bytes_per_second = (measured_millis >= 250)
+                    .then_some(((measured_bytes as u128 * 1_000) / measured_millis as u128) as u64)
                     .filter(|value| *value > 0);
                 let eta_seconds = bytes_per_second.map(|rate| {
                     total_bytes
@@ -6052,7 +6059,7 @@ fn copy_verified(
                         job_id: job_id.into(),
                         phase: "copying".into(),
                         current_file: source.to_string_lossy().to_string(),
-                        files_complete: file_index,
+                        files_complete,
                         files_total: file_total,
                         bytes_complete: base_bytes + copied,
                         bytes_total: total_bytes,
@@ -6075,7 +6082,7 @@ fn copy_verified(
                 job_id: job_id.into(),
                 phase: "verifying".into(),
                 current_file: source.to_string_lossy().to_string(),
-                files_complete: file_index,
+                files_complete,
                 files_total: file_total,
                 bytes_complete: base_bytes + copied,
                 bytes_total: total_bytes,
@@ -7559,6 +7566,23 @@ fn actionable_ingest_error(error: &str) -> String {
     format!("{guidance} Technical detail: {error}")
 }
 
+fn completed_ingest_work_bytes(job: &IngestJob) -> u64 {
+    job.files
+        .iter()
+        .filter(|file| file.state == "completed" && file.duplicate_existing_relative_path.is_none())
+        .map(|file| file.size_bytes)
+        .sum()
+}
+
+fn measured_ingest_copy(job: &IngestJob) -> (u64, u64) {
+    job.files.iter().fold((0u64, 0u64), |totals, file| {
+        (
+            totals.0.saturating_add(file.destination_bytes_written),
+            totals.1.saturating_add(file.copy_duration_millis),
+        )
+    })
+}
+
 fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
     let state = app.state::<NativeState>();
     let settings = load_settings_file(app)?;
@@ -7566,8 +7590,14 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
         .into_iter()
         .find(|job| job.id == job_id)
         .ok_or("Ingest job no longer exists")?;
-    let mut completed_bytes = job.bytes_transferred;
-    for (index, planned) in job.files.iter().enumerate() {
+    let mut completed_bytes = completed_ingest_work_bytes(&job);
+    let mut completed_files = job
+        .files
+        .iter()
+        .filter(|file| file.state == "completed")
+        .count();
+    let (mut measured_copy_bytes, mut measured_copy_millis) = measured_ingest_copy(&job);
+    for planned in &job.files {
         if matches!(planned.state.as_str(), "completed" | "failed" | "cancelled") {
             continue;
         }
@@ -7672,6 +7702,7 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                     &planned.media_id,
                     0,
                 )?;
+                completed_files += 1;
                 continue;
             }
             update_job_progress(
@@ -7740,6 +7771,7 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                         kick_enrichment_worker(app.clone());
                     }
                     completed_bytes = completed_bytes.saturating_add(planned.size_bytes);
+                    completed_files += 1;
                     continue;
                 }
                 _ => {
@@ -7766,13 +7798,17 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
             &destination,
             completed_bytes,
             job.bytes_total,
-            index,
+            completed_files,
             job.files.len(),
+            measured_copy_bytes,
+            measured_copy_millis,
             planned.approved_sha256.as_deref(),
             planned.source_volume_identity.as_deref(),
             &job.verification_mode,
         ) {
             Ok(mut copy) => {
+                let copied_bytes = copy.destination_bytes_written;
+                let copied_millis = copy.copy_duration_millis;
                 record_ingest_file_verification(
                     app,
                     &state,
@@ -7789,6 +7825,26 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                     copy.destination_bytes_read == planned.size_bytes,
                 )?;
                 let catalogue = load_catalogue_file(&settings)?;
+                if catalogue.media.iter().any(|item| {
+                    item.id == planned.media_id
+                        && item.relative_path == planned.relative_path
+                        && item.sha256 != copy.hash
+                }) {
+                    discard_verified_duplicate(&copy)?;
+                    update_job_progress(
+                        app,
+                        &state,
+                        job_id,
+                        &planned.id,
+                        "failed",
+                        0,
+                        Some(
+                            "The source content does not match the existing recording identity at this destination; no file was promoted"
+                                .into(),
+                        ),
+                    )?;
+                    continue;
+                }
                 let candidates = catalogue
                     .media
                     .iter()
@@ -7816,6 +7872,9 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                         planned.size_bytes,
                     )?;
                     completed_bytes = completed_bytes.saturating_add(planned.size_bytes);
+                    completed_files += 1;
+                    measured_copy_bytes = measured_copy_bytes.saturating_add(copied_bytes);
+                    measured_copy_millis = measured_copy_millis.saturating_add(copied_millis);
                     continue;
                 }
                 if let Err(error) = promote_verified_copy(&mut copy, &destination) {
@@ -7858,6 +7917,9 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                     )?;
                 } else {
                     completed_bytes = completed_bytes.saturating_add(planned.size_bytes);
+                    completed_files += 1;
+                    measured_copy_bytes = measured_copy_bytes.saturating_add(copied_bytes);
+                    measured_copy_millis = measured_copy_millis.saturating_add(copied_millis);
                     kick_enrichment_worker(app.clone());
                 }
             }
@@ -7992,6 +8054,29 @@ fn source_root_for_file(source: &Path, relative: &str) -> Result<PathBuf, String
     Ok(root)
 }
 
+fn planned_ingest_media_ids(
+    plan: &ApprovedIngestPlan,
+    catalogue: &Catalogue,
+) -> HashMap<String, String> {
+    plan.files
+        .iter()
+        .map(|file| {
+            let relative_path = &file.inventory.planned_relative_path;
+            let mut exact = catalogue
+                .media
+                .iter()
+                .filter(|media| media.relative_path == *relative_path);
+            let existing = exact.next().filter(|_| exact.next().is_none());
+            (
+                relative_path.clone(),
+                existing
+                    .map(|media| media.id.clone())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            )
+        })
+        .collect()
+}
+
 #[tauri::command]
 fn start_ingest(
     app: AppHandle,
@@ -8038,16 +8123,12 @@ fn start_ingest(
     let mut planned_paths = HashSet::new();
     let mut files = Vec::new();
     let batch_tags = normalized(&request.batch_tags);
-    let media_ids_by_relative = plan
-        .files
-        .iter()
-        .map(|file| {
-            (
-                file.inventory.planned_relative_path.clone(),
-                Uuid::new_v4().to_string(),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    // An unavailable recording may still have an authoritative catalogue
+    // identity at this exact destination. Carry that identity into the job;
+    // the transfer path still requires the source SHA-256 to match before it
+    // can promote or commit bytes against the record.
+    let catalogue = load_catalogue_file(&settings)?;
+    let media_ids_by_relative = planned_ingest_media_ids(&plan, &catalogue);
     for approved in &plan.files {
         let inventory_file = &approved.inventory;
         let source = PathBuf::from(&inventory_file.source_path);
@@ -8411,7 +8492,18 @@ fn prepare_job_retry(job: &mut IngestJob) {
     }
     job.state = "queued".into();
     job.failures.clear();
+    job.bytes_total = job
+        .files
+        .iter()
+        .filter(|file| file.duplicate_existing_relative_path.is_none())
+        .map(|file| file.size_bytes)
+        .sum();
     job.bytes_transferred = job.files.iter().map(|file| file.bytes_transferred).sum();
+    job.files_completed = job
+        .files
+        .iter()
+        .filter(|file| file.state == "completed")
+        .count();
     job.updated_at = Utc::now().to_rfc3339();
 }
 
@@ -17078,6 +17170,8 @@ mod tests {
         assert_eq!(job.files[0].metadata.tags, vec!["Interview"]);
         assert_eq!(job.files[1].state, "completed");
         assert_eq!(job.files[1].bytes_transferred, 12);
+        assert_eq!(job.files_completed, 1);
+        assert_eq!(job.bytes_total, 24);
         assert_eq!(job.bytes_transferred, 12);
         assert!(job.failures.is_empty());
     }
@@ -18594,6 +18688,103 @@ mod tests {
         assert!(validate_thumbnail_frame(10.1, Some(10.0)).is_err());
         assert!(validate_thumbnail_frame(f64::NAN, None).is_err());
         assert!(validate_thumbnail_frame(f64::INFINITY, None).is_err());
+    }
+
+    #[test]
+    fn ordinary_nested_recordings_use_flat_destinations() {
+        let root = temporary("inventory-flat-ordinary");
+        let selected = root.join("Sony").join("shoot");
+        fs::create_dir_all(selected.join("Clip")).unwrap();
+        fs::create_dir_all(selected.join("day-two")).unwrap();
+        fs::write(selected.join("Clip").join("first.mp4"), b"first").unwrap();
+        fs::write(selected.join("day-two").join("second.wav"), b"second").unwrap();
+
+        let inventory = build_source_inventory(&[selected.to_string_lossy().into()]);
+        assert!(inventory.files.iter().all(|file| !file.preserve_hierarchy));
+        let settings = DeviceSettings::default();
+        let batch = Local.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let planned = inventory
+            .files
+            .iter()
+            .map(|file| {
+                let filename = Path::new(&file.source_path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy();
+                planned_relative_path(&settings, Path::new(""), file, &None, &batch, &filename)
+                    .unwrap()
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            planned,
+            HashSet::from([
+                "20261211/first.mp4".to_string(),
+                "20261211/second.wav".to_string(),
+            ])
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_missing_catalogue_path_recovers_existing_ingest_identity() {
+        let root = temporary("ingest-existing-identity");
+        let source = root.join("clip.mp4");
+        fs::write(&source, b"recording").unwrap();
+        let existing = new_media(
+            &source,
+            "20261211/clip.mp4".into(),
+            None,
+            sha256(&source).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        let mut plan = ApprovedIngestPlan::default();
+        plan.files = vec![ApprovedIngestFile {
+            inventory: InventoryFile {
+                planned_relative_path: existing.relative_path.clone(),
+                ..InventoryFile::default()
+            },
+            source_size: existing.technical.size_bytes,
+            source_modified_millis: None,
+            planning_modified_millis: None,
+            source_sha256: None,
+            source_volume_identity: None,
+            existing_media_id: None,
+        }];
+        let catalogue = Catalogue {
+            media: vec![existing.clone()],
+            ..Catalogue::default()
+        };
+        let planned = planned_ingest_media_ids(&plan, &catalogue);
+        assert_eq!(planned[&existing.relative_path], existing.id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ingest_progress_counts_only_completed_copy_work_and_measured_io() {
+        let mut job = ingest_job("copying", "completed");
+        job.files[0].size_bytes = 100;
+        job.files[0].destination_bytes_written = 100;
+        job.files[0].copy_duration_millis = 20;
+        let mut skipped = job.files[0].clone();
+        skipped.id = "skipped".into();
+        skipped.size_bytes = 200;
+        skipped.destination_bytes_written = 0;
+        skipped.copy_duration_millis = 0;
+        skipped.duplicate_existing_relative_path = Some("existing/clip.mp4".into());
+        let mut interrupted = job.files[0].clone();
+        interrupted.id = "interrupted".into();
+        interrupted.state = "interrupted".into();
+        interrupted.size_bytes = 300;
+        interrupted.bytes_transferred = 250;
+        interrupted.destination_bytes_written = 250;
+        interrupted.copy_duration_millis = 50;
+        job.files.extend([skipped, interrupted]);
+
+        assert_eq!(completed_ingest_work_bytes(&job), 100);
+        assert_eq!(measured_ingest_copy(&job), (350, 70));
     }
 
     #[test]

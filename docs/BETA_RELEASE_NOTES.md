@@ -2,6 +2,8 @@
 
 0.6 adds manually initiated incremental Working Project backups. Complete schema-2 generation manifests reference immutable verified SHA-256 objects, so unchanged and renamed content can be reused without another project copy while changed and removed historical versions remain restorable. Portable project metadata, thumbnail/hover assets and compatible future extensions are included. Jobs expose durable progress, safe cancellation, interruption retry and generation history. Schema-1 full-copy backups remain supported.
 
+The corrected 0.6 Development candidate also restores flat date-folder ingest for ordinary independent recordings, retains hierarchy for camera packages and true cross-root collisions, recovers an unavailable recording's exact stable catalogue identity only after SHA-256 agreement, and reports measured copy throughput with consistent retry and terminal progress state.
+
 Explicit archive recovery can add archived metadata only when the current catalogue has no newer authority, and it can register a missing stable identity against an already present Master Bin destination after a final content and state recheck. No retention, pruning, destructive cleanup, cloud adapter or AI implementation is included.
 
 The sections below retain the 0.5 foundation notes that 0.6 builds upon.

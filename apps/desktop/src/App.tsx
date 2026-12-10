@@ -103,6 +103,10 @@ import {
 } from './media-grouping';
 import { sortLibraryMedia, type LibraryMediaSort } from './library-sort';
 import { nextDiscoveryDelay } from './discovery-schedule';
+import {
+  hasActiveProgressJob,
+  measuredIngestThroughput,
+} from './ingest-progress';
 
 type View =
   'Ingest' | 'Library' | 'Projects' | 'Processing' | 'Archive' | 'Settings';
@@ -3334,6 +3338,8 @@ export function App() {
       'removing',
     ].includes(job.state),
   );
+  const activeProgress =
+    progress && hasActiveProgressJob(progress, jobs) ? progress : undefined;
   const completedJobs = jobs.filter(jobIsClearableHistory);
   const needsAttentionJobs = jobs.filter(
     (job) => !activeJobs.includes(job) && !completedJobs.includes(job),
@@ -3653,6 +3659,9 @@ export function App() {
                       {(job.verificationMode ?? 'deep') === 'deep'
                         ? 'Deep verification'
                         : 'Fast verification'}
+                      {measuredIngestThroughput(job)
+                        ? ` · ${size(measuredIngestThroughput(job)!)}/s measured copy throughput`
+                        : ''}
                     </small>
                   </div>
                   <div className="job-actions">
@@ -7355,23 +7364,23 @@ export function App() {
               {inventoryError && (
                 <small className="error">{inventoryError}</small>
               )}
-              {progress && (
+              {activeProgress && (
                 <div className="ingest-transfer-progress" role="status">
                   <progress
-                    value={progress.bytesComplete}
-                    max={progress.bytesTotal || 1}
+                    value={activeProgress.bytesComplete}
+                    max={activeProgress.bytesTotal || 1}
                   />
                   <small>
-                    {progress.phase === 'verifying'
+                    {activeProgress.phase === 'verifying'
                       ? 'Finalizing staged copy'
                       : 'Copying and hashing source'}{' '}
-                    · {size(progress.bytesComplete)} /{' '}
-                    {size(progress.bytesTotal)}
-                    {progress.bytesPerSecond
-                      ? ` · ${size(progress.bytesPerSecond)}/s`
+                    · {size(activeProgress.bytesComplete)} /{' '}
+                    {size(activeProgress.bytesTotal)}
+                    {activeProgress.bytesPerSecond
+                      ? ` · ${size(activeProgress.bytesPerSecond)}/s`
                       : ''}
-                    {progress.etaSeconds !== undefined
-                      ? ` · about ${duration(progress.etaSeconds)} remaining`
+                    {activeProgress.etaSeconds !== undefined
+                      ? ` · about ${duration(activeProgress.etaSeconds)} remaining`
                       : ''}
                   </small>
                 </div>
