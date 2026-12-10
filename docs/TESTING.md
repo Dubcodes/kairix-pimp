@@ -154,3 +154,9 @@ The final 0.5 correction adds focused coverage for missing-identity recovery on 
 The 0.6 incremental-backup suite creates synthetic unchanged, renamed, changed and removed project files across two generations. It verifies identity-bound object reuse, distinct historical versions, complete empty-folder restoration, portable metadata/derivative/unknown-extension preservation, safe interruption and retry, and fail-closed corrupt stored content. Explicit metadata-recovery tests accept an ancestor catalogue vector and reject both a newer known event and authority absent from the portable vector. These tests do not establish physical-drive disconnect, disk-full, power-loss or installed long-running cancellation behavior.
 
 The backup-reliability correction additionally changes the source tree after copy but before final verification to prove added, removed and modified files block completion. It treats older millisecond-only evidence as ambiguous, accepts only an identical already-published manifest after interruption, and discovers independently verified schema-1/schema-2 generations from an authorized selected root with no prior local job database. These synthetic filesystem tests do not replace physical-drive removal, damaged-directory, permission or low-space acceptance.
+
+### Local processing foundation
+
+- Rust fixtures validate analysis hashes, timestamps, provenance and observation ranges; result-ID idempotence/conflicts; content/configuration reuse; durable pause/cancel/interruption/retry transitions; portable-extension merge/conflicts; and governor pause admission at maintenance priority.
+- Component tests cover keyboard-operable queue lifecycle actions, transcript/visual search and observation-to-Clip-Viewer timecode navigation.
+- These tests use synthetic result records only. They do not claim inference, model packaging, GPU/CPU performance, installed interruption behaviour or real-media analysis acceptance.

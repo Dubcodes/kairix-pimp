@@ -146,6 +146,16 @@ const mocks = vi.hoisted(() => ({
   verifyProjectBackup: vi.fn(),
   registerVerifiedExternalStorage: vi.fn(),
   testProjectBackupRestore: vi.fn(),
+  processingJobs: [] as import('./bridge').ProcessingJob[],
+  analysisResults: [] as import('./bridge').AnalysisResult[],
+  initializeProcessingJobs: vi.fn(),
+  listProcessingJobs: vi.fn(),
+  listAnalysisResults: vi.fn(),
+  enqueueProcessingJob: vi.fn(),
+  cancelProcessingJob: vi.fn(),
+  pauseProcessingJob: vi.fn(),
+  retryProcessingJob: vi.fn(),
+  onProcessingStateChanged: vi.fn(),
   archiveRestoreJobs: [] as import('./bridge').ArchiveRestoreJob[],
   initializeArchiveRestoreJobs: vi.fn(),
   listArchiveRestoreJobs: vi.fn(),
@@ -255,6 +265,14 @@ vi.mock('./bridge', () => ({
     verifyProjectBackup: mocks.verifyProjectBackup,
     registerVerifiedExternalStorage: mocks.registerVerifiedExternalStorage,
     testProjectBackupRestore: mocks.testProjectBackupRestore,
+    initializeProcessingJobs: mocks.initializeProcessingJobs,
+    listProcessingJobs: mocks.listProcessingJobs,
+    listAnalysisResults: mocks.listAnalysisResults,
+    enqueueProcessingJob: mocks.enqueueProcessingJob,
+    cancelProcessingJob: mocks.cancelProcessingJob,
+    pauseProcessingJob: mocks.pauseProcessingJob,
+    retryProcessingJob: mocks.retryProcessingJob,
+    onProcessingStateChanged: mocks.onProcessingStateChanged,
     initializeArchiveRestoreJobs: mocks.initializeArchiveRestoreJobs,
     listArchiveRestoreJobs: mocks.listArchiveRestoreJobs,
     restoreVerifiedArchive: mocks.restoreVerifiedArchive,
@@ -645,6 +663,26 @@ describe('native application integration', () => {
     mocks.cancelProjectBackup.mockResolvedValue(undefined);
     mocks.verifyProjectBackup.mockReset();
     mocks.testProjectBackupRestore.mockReset();
+    mocks.processingJobs = [];
+    mocks.analysisResults = [];
+    mocks.initializeProcessingJobs.mockReset();
+    mocks.initializeProcessingJobs.mockImplementation(
+      async () => mocks.processingJobs,
+    );
+    mocks.listProcessingJobs.mockReset();
+    mocks.listProcessingJobs.mockImplementation(
+      async () => mocks.processingJobs,
+    );
+    mocks.listAnalysisResults.mockReset();
+    mocks.listAnalysisResults.mockImplementation(
+      async () => mocks.analysisResults,
+    );
+    mocks.enqueueProcessingJob.mockReset();
+    mocks.cancelProcessingJob.mockReset();
+    mocks.pauseProcessingJob.mockReset();
+    mocks.retryProcessingJob.mockReset();
+    mocks.onProcessingStateChanged.mockReset();
+    mocks.onProcessingStateChanged.mockResolvedValue(() => undefined);
     mocks.archiveRestoreJobs = [];
     mocks.initializeArchiveRestoreJobs.mockReset();
     mocks.initializeArchiveRestoreJobs.mockImplementation(

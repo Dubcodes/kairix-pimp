@@ -18,6 +18,7 @@ import {
   Clock3,
   Coffee,
   Copy,
+  Cpu,
   FileText,
   Folder,
   FolderOpen,
@@ -42,6 +43,7 @@ import {
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
 import { MediaThumbnail } from './components/MediaThumbnail';
+import { ProcessingWorkspace } from './components/ProcessingWorkspace';
 import {
   desktopBridge,
   emptyCatalogue,
@@ -52,6 +54,8 @@ import {
   type Catalogue,
   type AppInfo,
   type BackupJob,
+  type AnalysisResult,
+  type ProcessingJob,
   type ArchiveRestoreJob,
   type BackgroundOperation,
   type DeviceSettings,
@@ -100,7 +104,8 @@ import {
 import { sortLibraryMedia, type LibraryMediaSort } from './library-sort';
 import { nextDiscoveryDelay } from './discovery-schedule';
 
-type View = 'Ingest' | 'Library' | 'Projects' | 'Archive' | 'Settings';
+type View =
+  'Ingest' | 'Library' | 'Projects' | 'Processing' | 'Archive' | 'Settings';
 type SettingsSection =
   | 'General'
   | 'Library & Storage'
@@ -124,6 +129,7 @@ const icons = {
   Ingest: Inbox,
   Library,
   Projects: UsersRound,
+  Processing: Cpu,
   Archive,
   Settings,
 };
@@ -430,6 +436,7 @@ export function App() {
   const [ingestBatchTags, setIngestBatchTags] = useState<string[]>([]);
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [viewerMediaId, setViewerMediaId] = useState<string>();
+  const [viewerSeekSeconds, setViewerSeekSeconds] = useState<number>();
   const [viewerSource, setViewerSource] = useState<string>();
   const [viewerError, setViewerError] = useState('');
   const [viewerProxyBusy, setViewerProxyBusy] = useState(false);
@@ -490,6 +497,9 @@ export function App() {
   const [backupProjectId, setBackupProjectId] = useState<string>();
   const [backupDestination, setBackupDestination] = useState('');
   const [backupJobs, setBackupJobs] = useState<BackupJob[]>([]);
+  const [processingJobs, setProcessingJobs] = useState<ProcessingJob[]>([]);
+  const [analysisResults, setAnalysisResults] = useState<AnalysisResult[]>([]);
+  const [processingBusy, setProcessingBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const [archiveRestoreJobs, setArchiveRestoreJobs] = useState<
     ArchiveRestoreJob[]
@@ -862,6 +872,8 @@ export function App() {
           setView((loaded.startupPage as View | undefined) ?? 'Library');
           setJobs(await desktopBridge.initializeIngestJobs());
           setBackupJobs(await desktopBridge.initializeBackupJobs());
+          setProcessingJobs(await desktopBridge.initializeProcessingJobs());
+          setAnalysisResults(await desktopBridge.listAnalysisResults());
           setArchiveRestoreJobs(
             await desktopBridge.initializeArchiveRestoreJobs(),
           );
@@ -896,6 +908,22 @@ export function App() {
     void desktopBridge.onBackupJobsChanged(setBackupJobs).then((unlisten) => {
       stop = unlisten;
     });
+    return () => stop?.();
+  }, [native]);
+  useEffect(() => {
+    if (!native) return;
+    let stop: (() => void) | undefined;
+    void desktopBridge
+      .onProcessingStateChanged((nextJobs) => {
+        setProcessingJobs(nextJobs);
+        void desktopBridge
+          .listAnalysisResults()
+          .then(setAnalysisResults)
+          .catch(() => undefined);
+      })
+      .then((unlisten) => {
+        stop = unlisten;
+      });
     return () => stop?.();
   }, [native]);
   useEffect(() => {
@@ -3100,6 +3128,56 @@ export function App() {
     } finally {
       setBackupBusy(false);
     }
+  };
+  const refreshProcessing = async () => {
+    const [nextJobs, nextResults] = await Promise.all([
+      desktopBridge.listProcessingJobs(),
+      desktopBridge.listAnalysisResults(),
+    ]);
+    setProcessingJobs(nextJobs);
+    setAnalysisResults(nextResults);
+  };
+  const queueProcessing = async (mediaIds: string[]) => {
+    setProcessingBusy(true);
+    setError('');
+    try {
+      for (const mediaId of mediaIds) {
+        await desktopBridge.enqueueProcessingJob(mediaId, {
+          schemaVersion: 1,
+          transcript: true,
+          visualObservations: true,
+          execution: 'local-only',
+        });
+      }
+      await refreshProcessing();
+      setMessage(
+        `${mediaIds.length} recording${mediaIds.length === 1 ? '' : 's'} queued. PIMP Light will not run inference until a compatible local worker is installed in a future milestone.`,
+      );
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setProcessingBusy(false);
+    }
+  };
+  const updateProcessing = async (
+    operation: (jobId: string) => Promise<ProcessingJob>,
+    jobId: string,
+  ) => {
+    setProcessingBusy(true);
+    setError('');
+    try {
+      await operation(jobId);
+      await refreshProcessing();
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setProcessingBusy(false);
+    }
+  };
+  const openAnalysisTimecode = (mediaId: string, seconds: number) => {
+    setView('Library');
+    setViewerSeekSeconds(seconds);
+    openClipViewer(mediaId);
   };
   const retryBackup = async (jobId: string) => {
     const destinationRoot = await desktopBridge.chooseFolder();
@@ -5413,6 +5491,29 @@ export function App() {
               )}
             </div>
           </section>
+        ) : view === 'Processing' ? (
+          <ProcessingWorkspace
+            media={catalogue.media}
+            selectedMediaIds={selected}
+            jobs={processingJobs}
+            results={analysisResults}
+            backgroundPaused={settings.backgroundProcessingPaused}
+            busy={processingBusy}
+            onQueue={queueProcessing}
+            onPauseJob={(jobId) =>
+              updateProcessing(desktopBridge.pauseProcessingJob, jobId)
+            }
+            onRetryJob={(jobId) =>
+              updateProcessing(desktopBridge.retryProcessingJob, jobId)
+            }
+            onCancelJob={(jobId) =>
+              updateProcessing(desktopBridge.cancelProcessingJob, jobId)
+            }
+            onSetBackgroundPaused={async (paused) => {
+              persistPreference({ backgroundProcessingPaused: paused });
+            }}
+            onOpenTimecode={openAnalysisTimecode}
+          />
         ) : view === 'Library' ? (
           <>
             <section className="toolbar">
@@ -5580,6 +5681,20 @@ export function App() {
                         playsInline
                         aria-label={`Playback ${viewerRecording.originalFilename}`}
                         onLoadedMetadata={() => {
+                          if (
+                            viewerSeekSeconds != null &&
+                            viewerVideoRef.current
+                          ) {
+                            viewerVideoRef.current.currentTime = Math.min(
+                              viewerSeekSeconds,
+                              Math.max(
+                                0,
+                                viewerVideoRef.current.duration ||
+                                  viewerSeekSeconds,
+                              ),
+                            );
+                            setViewerSeekSeconds(undefined);
+                          }
                           const elapsed = Math.round(
                             performance.now() - viewerPlaybackStartedAt.current,
                           );

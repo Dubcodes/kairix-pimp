@@ -4,7 +4,7 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Manual incremental project backups for source version `0.6.0` Development, extending the completed 0.5 portable archive and restoration foundation.
+Manual incremental project backups and the Light-safe local-processing foundation for source version `0.6.0` Development, extending the completed 0.5 portable archive and restoration foundation.
 
 Completed checkpoints in this milestone:
 
@@ -19,6 +19,11 @@ Completed checkpoints in this milestone:
 - Interrupted jobs accept an already published manifest only when it is byte-model identical to the verified plan.
 - A selected authorized backup root can discover, independently verify and register compatible schema-1/schema-2 generations without the originating device job database.
 - The compatible TypeScript ESLint patch updates transitive `minimatch` to 11.0.10; the previously reported low-severity advisory is resolved.
+- Versioned analysis-result validation binds stable media identity to content/configuration hashes, timestamps, observations and complete model provenance.
+- Device-local processing jobs persist queue, pause, cancellation, interruption and retry states; compatible content/configuration results are reused instead of reprocessed.
+- Future worker execution is constrained to the existing lowest-priority background governor admission, beneath ingest, verification, playback and interactive previews.
+- The compact Processing workspace reviews/searches compatible transcript and visual fixtures and opens the Clip Viewer at an observation timecode.
+- Compatible project analysis results merge into the versioned portable metadata extension and therefore remain represented in full and incremental backup generations.
 
 - Persistent completed/reopened project state, explicitly separate from archive verification.
 - Bounded changed-file reindexing for previously indexed saved Premiere projects.
@@ -42,6 +47,7 @@ Completed checkpoints in this milestone:
 - External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved. Shared objects are intentionally never pruned in 0.6.
 - Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
 - Backup-root discovery is explicit and bounded; automatic drive watching, retention, pruning and generation repair remain unimplemented.
+- Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
 - Signed updater configuration, real installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
@@ -59,7 +65,7 @@ Completed checkpoints in this milestone:
 2. Temporary storage management and verified restoration (code-complete; installed acceptance outstanding).
 3. Incremental backups (implemented; installed physical-drive acceptance outstanding).
 4. Optional verified duplicate cleanup (not implemented or authorized).
-5. Local processing infrastructure and resource-aware workers.
+5. Local processing infrastructure (implemented) and resource-aware workers (not connected).
 6. Timestamped local transcription and paired-audio handling.
 7. Timestamped thumbnails, scrub-preview reuse and visual evidence.
 8. Optional Google Gemini analysis of one explicitly selected tagged project.

@@ -16,10 +16,10 @@ PIMP does not replace Syncthing or implement another synchronization service. A 
 
 ## Editions
 
-- **PIMP Light** is the current non-AI Windows beta: verified ingest, catalogue and search, metadata, project assignment, project inventory, manual Premiere path handoff, and a verified external-drive project-backup foundation. It can read compatible AI metadata generated elsewhere but does not ship AI models or inference runtimes. SD-card cleanup authorization and fail-closed review are implemented, but production removal remains disabled pending installed disposable-removable-media acceptance. Master Bin/project cleanup and archive consolidation are not implemented.
+- **PIMP Light** is the current non-AI Windows beta: verified ingest, catalogue and search, metadata, project assignment, project inventory, manual Premiere path handoff, a verified external-drive project-backup foundation, and persistent queue/read-only review infrastructure for compatible analysis results. It does not ship AI models or inference runtimes. SD-card cleanup authorization and fail-closed review are implemented, but production removal remains disabled pending installed disposable-removable-media acceptance. Master Bin/project cleanup and archive consolidation are not implemented.
 - **PIMP Full** will use the same catalogue and application, with optional local workers for transcription, timestamped search, scene and activity descriptions, sound recognition, and suggested tags.
 
-Full-edition AI processing is planned and is not implemented in this milestone. The offline, resumable evidence pipeline and timestamped schema proposal are documented in [Local AI media analysis design](docs/LOCAL_AI_ANALYSIS_DESIGN.md).
+Full-edition inference remains planned and is not implemented in this milestone. The Light-safe schema, persistent job/reuse foundation and read-only timestamped workspace are implemented; worker/model selection and execution remain future work documented in [Local AI media analysis design](docs/LOCAL_AI_ANALYSIS_DESIGN.md).
 
 ## Milestone status
 

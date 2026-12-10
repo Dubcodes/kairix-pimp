@@ -7,6 +7,7 @@ mod fs_safe;
 mod incremental_backup;
 mod media_availability;
 mod premiere_index;
+mod processing;
 mod project_archive;
 mod project_discovery;
 mod project_finalization;
@@ -184,6 +185,7 @@ struct NativeState {
     archive_restore_store: Mutex<()>,
     archive_restore_status: Mutex<Option<BackgroundOperation>>,
     archive_restore_active: Mutex<Option<ActiveArchiveRestore>>,
+    processing_store: Mutex<()>,
     volume_governor: resource_governor::VolumeGovernor,
     system_load_sample: Mutex<Option<SystemLoadSample>>,
 }
@@ -1667,6 +1669,172 @@ fn archive_restore_jobs_path(app: &AppHandle) -> Result<PathBuf, String> {
         .parent()
         .ok_or("Invalid application configuration path")?
         .join("archive-restore-jobs.json"))
+}
+
+fn processing_jobs_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(settings_path(app)?
+        .parent()
+        .ok_or("Invalid application configuration path")?
+        .join("processing-jobs.json"))
+}
+
+fn analysis_results_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(settings_path(app)?
+        .parent()
+        .ok_or("Invalid application configuration path")?
+        .join("analysis-results.json"))
+}
+
+fn load_processing_jobs(app: &AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+    let jobs: Vec<processing::ProcessingJob> = read_json(&processing_jobs_path(app)?)?;
+    for job in &jobs {
+        processing::validate_job(job)?;
+    }
+    Ok(jobs)
+}
+
+fn load_analysis_results(app: &AppHandle) -> Result<Vec<processing::AnalysisResult>, String> {
+    let results: Vec<processing::AnalysisResult> = read_json(&analysis_results_path(app)?)?;
+    for result in &results {
+        processing::validate_result(result)?;
+    }
+    Ok(results)
+}
+
+fn save_processing_state(
+    app: &AppHandle,
+    jobs: &[processing::ProcessingJob],
+    results: &[processing::AnalysisResult],
+) -> Result<(), String> {
+    // Commit immutable result evidence before any job is allowed to claim it.
+    // If the job write fails, a later enqueue safely rediscovers the result.
+    write_json(&analysis_results_path(app)?, &results)?;
+    write_json(&processing_jobs_path(app)?, &jobs)?;
+    let _ = app.emit("processing-state-changed", jobs);
+    Ok(())
+}
+
+#[tauri::command]
+fn initialize_processing_jobs(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(&app)?;
+    if processing::recover_interrupted(&mut jobs) {
+        write_json(&processing_jobs_path(&app)?, &jobs)?;
+    }
+    Ok(jobs)
+}
+
+#[tauri::command]
+fn list_processing_jobs(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    load_processing_jobs(&app)
+}
+
+#[tauri::command]
+fn list_analysis_results(app: AppHandle) -> Result<Vec<processing::AnalysisResult>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    load_analysis_results(&app)
+}
+
+#[tauri::command]
+fn enqueue_processing_job(
+    app: AppHandle,
+    media_id: String,
+    configuration: serde_json::Value,
+) -> Result<processing::ProcessingJob, String> {
+    let state = app.state::<NativeState>();
+    let settings = load_settings_file(&app)?;
+    let catalogue = load_catalogue_file(&settings)?;
+    let media = catalogue
+        .media
+        .iter()
+        .find(|media| media.id == media_id)
+        .ok_or("The selected media identity is no longer in the catalogue")?;
+    let configuration_bytes = serde_json::to_vec(&configuration)
+        .map_err(|error| format!("Cannot serialize processing configuration: {error}"))?;
+    let configuration_hash = format!("{:x}", Sha256::digest(configuration_bytes));
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(&app)?;
+    let results = load_analysis_results(&app)?;
+    let job = processing::enqueue(
+        &mut jobs,
+        &results,
+        &media.id,
+        &media.sha256,
+        &configuration_hash,
+    )?;
+    save_processing_state(&app, &jobs, &results)?;
+    Ok(job)
+}
+
+#[tauri::command]
+fn register_analysis_result(
+    app: AppHandle,
+    result: processing::AnalysisResult,
+) -> Result<processing::AnalysisResult, String> {
+    let state = app.state::<NativeState>();
+    let settings = load_settings_file(&app)?;
+    let catalogue = load_catalogue_file(&settings)?;
+    let media = catalogue
+        .media
+        .iter()
+        .find(|media| media.id == result.media_id)
+        .ok_or("Analysis result media identity is not in the catalogue")?;
+    if !media.sha256.eq_ignore_ascii_case(&result.content_sha256) {
+        return Err(
+            "Analysis result content hash does not match the current media identity".into(),
+        );
+    }
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(&app)?;
+    let mut results = load_analysis_results(&app)?;
+    let registered = processing::register_result(&mut jobs, &mut results, result)?;
+    save_processing_state(&app, &jobs, &results)?;
+    Ok(registered)
+}
+
+fn update_processing_job(
+    app: &AppHandle,
+    job_id: &str,
+    update: impl FnOnce(
+        &mut [processing::ProcessingJob],
+        &str,
+    ) -> Result<processing::ProcessingJob, String>,
+) -> Result<processing::ProcessingJob, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(app)?;
+    let results = load_analysis_results(app)?;
+    let job = update(&mut jobs, job_id)?;
+    save_processing_state(app, &jobs, &results)?;
+    Ok(job)
+}
+
+#[tauri::command]
+fn cancel_processing_job(
+    app: AppHandle,
+    job_id: String,
+) -> Result<processing::ProcessingJob, String> {
+    update_processing_job(&app, &job_id, processing::cancel)
+}
+
+#[tauri::command]
+fn pause_processing_job(
+    app: AppHandle,
+    job_id: String,
+) -> Result<processing::ProcessingJob, String> {
+    update_processing_job(&app, &job_id, processing::pause)
+}
+
+#[tauri::command]
+fn retry_processing_job(
+    app: AppHandle,
+    job_id: String,
+) -> Result<processing::ProcessingJob, String> {
+    update_processing_job(&app, &job_id, processing::retry)
 }
 
 fn load_archive_restore_jobs_unlocked(app: &AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
@@ -10855,10 +11023,31 @@ async fn set_project_completion(
     }
     report.issues.sort();
     report.issues.dedup();
-    let extensions = prior_metadata
+    let mut extensions = prior_metadata
         .as_ref()
         .map(|metadata| metadata.extensions.clone())
         .unwrap_or_default();
+    let local_analysis = {
+        let _guard = state.processing_store.lock().unwrap();
+        load_analysis_results(&app)
+    };
+    match local_analysis.and_then(|results| {
+        processing::merge_portable_extension(
+            extensions.get(processing::PORTABLE_EXTENSION_KEY),
+            &results,
+            &collected_media_ids,
+        )
+    }) {
+        Ok(Some(extension)) => {
+            extensions.insert(processing::PORTABLE_EXTENSION_KEY.into(), extension);
+        }
+        Ok(None) => {}
+        Err(error) => report
+            .issues
+            .push(format!("Portable analysis evidence needs review: {error}")),
+    }
+    report.issues.sort();
+    report.issues.dedup();
     let revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
     let metadata = project_finalization::build_portable_metadata(
         &project,
@@ -15832,6 +16021,14 @@ pub fn run() {
             recover_project_archive,
             initialize_backup_jobs,
             initialize_archive_restore_jobs,
+            initialize_processing_jobs,
+            list_processing_jobs,
+            list_analysis_results,
+            enqueue_processing_job,
+            register_analysis_result,
+            cancel_processing_job,
+            pause_processing_job,
+            retry_processing_job,
             list_archive_restore_jobs,
             list_backup_jobs,
             discover_backup_generations,
