@@ -14,6 +14,26 @@ These standards apply to new UI and to components directly changed by a mileston
 8. **Fitts's Law:** give primary and frequently used targets an accessible hit area and predictable placement. Do not cover thumbnail scrubbing with actions.
 9. **Hick's Law:** use progressive disclosure for uncommon choices instead of presenting every explanation and action at once.
 10. **Doherty Threshold:** selection, navigation and command acknowledgement should visibly respond immediately even when native work continues in the background.
+11. **Stable numerical typography:** use tabular numerals for changing counts, byte totals, rates, timecodes, durations and progress so updates do not cause horizontal jitter.
+12. **Optical alignment:** align icons, labels, controls and media edges by perceived visual weight, not only mathematical boxes; retain consistent baselines in compact rows.
+13. **Concentric corner radii:** nested surfaces use radii derived from their parent radius and inset so corners remain visually concentric rather than accumulating unrelated rounding.
+14. **Context-aware translucent borders:** translucent dividers and borders must respond to the surface behind them, retain sufficient contrast in every theme and never be the only boundary conveying state.
+15. **Restrained layered elevation:** use the fewest elevation layers needed to communicate containment or temporary overlap. Shadows must not compete with media, obscure focus indicators or imply false interactivity.
+16. **Intentional text wrapping:** define which labels may wrap, truncate or disclose their full value. Never allow filenames, paths, errors or status text to collide with actions or silently disappear.
+17. **Anchored contextual menus:** open menus from the invoking control or selected object, keep them within the viewport and return focus to their anchor when closed. Keyboard and pointer invocation expose the same actions.
+18. **Purposeful easing:** use existing motion tokens and easing only to clarify state, direction or continuity. Avoid decorative overshoot, delayed input and motion that outlasts the operation it explains.
+19. **Conditional scroll overflow indicators:** show subtle overflow affordances only when more content exists, update them as the boundary is reached and do not cover media, scrollbars or interactive controls.
+20. **Tactile press feedback:** buttons and direct-manipulation controls acknowledge press immediately with restrained visual feedback while preserving focus, disabled and loading semantics.
+21. **Consistent primary action placement:** keep the principal action for a workflow in a predictable location across its states; do not make users chase it as validation, progress or secondary options appear.
+22. **Persistent form labels:** inputs retain a visible label before, during and after entry. Placeholder text is supplementary and never the only identification or instruction.
+23. **Actionable errors and recovery:** errors state what failed, what was preserved and the safest next action. Offer retry, review or reveal controls only when the native boundary can perform them truthfully.
+24. **Workspace state preservation:** preserve the user's active workspace, stable object identity, filters, scroll context and safe drafts across navigation and refresh wherever authoritative state permits.
+25. **Meaningful workflow progress:** show the current phase, completed work and remaining or indeterminate work using native evidence. Do not fabricate percentages, rates, ETAs or success.
+26. **Explicit accessible selection:** selected media and folders have persistent visual and programmatic state independent of hover. Multi-selection exposes its scope and every selection action remains keyboard accessible.
+27. **Separate destructive actions:** destructive or irreversible actions are visually and spatially separated from routine primary actions, require explicit scope review and never become the default confirmation target.
+28. **Contextual empty states:** empty views explain whether there is no data, no search result, unavailable storage or pending synchronization, and present the smallest relevant next action.
+29. **Explain unavailable actions:** disabled actions retain an accessible explanation of the missing prerequisite, conflict or active operation. Do not rely on reduced opacity alone.
+30. **Readable text measure:** constrain prose, guidance and error text to a comfortable line length while allowing paths, tables and media grids to use the width they require.
 
 ## Motion tokens
 

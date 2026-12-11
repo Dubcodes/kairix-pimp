@@ -25,10 +25,10 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
 #[cfg(test)]
 use file_continuity::verify_staged_copy;
 use file_continuity::{
-    evidence_for_handle, file_identity, hash_with_evidence, hash_with_evidence_cancellable,
-    open_protected_read, open_validated_destination, remove_exact_source,
-    validated_ingest_verification_mode, verify_approved_source_hash, verify_staged_handle,
-    ContinuityEvidence,
+    evidence_for_handle, file_identity, hash_with_evidence,
+    hash_with_protected_evidence_cancellable, open_protected_read, open_validated_destination,
+    remove_exact_source, validated_ingest_verification_mode, verify_approved_source_hash,
+    verify_staged_handle, ContinuityEvidence,
 };
 use media_availability::{
     AvailabilityScope, AvailabilityState, RefreshFinish, RefreshStart, ScanCondition,
@@ -1167,8 +1167,18 @@ struct DiscoveryStatus {
 struct VerifiedDiscoveryCandidate {
     path: PathBuf,
     relative_path: String,
-    snapshot: fs_safe::FileSnapshot,
+    continuity: ContinuityEvidence,
     sha256: String,
+    protected_handle: Arc<File>,
+}
+
+impl VerifiedDiscoveryCandidate {
+    fn snapshot(&self) -> fs_safe::FileSnapshot {
+        fs_safe::FileSnapshot {
+            length: self.continuity.length,
+            modified_millis: self.continuity.modified_millis,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1179,16 +1189,119 @@ struct AutomaticRelocationResolution {
     project_ids: BTreeSet<String>,
 }
 
+struct AutomaticRelocationCommitPlan {
+    resolution: AutomaticRelocationResolution,
+    candidates: Vec<VerifiedDiscoveryCandidate>,
+    _protected_handles: Vec<File>,
+}
+
 const MAX_AUTOMATIC_RELOCATION_CANDIDATES: usize = 10_000;
 
-fn catalogue_path_confirmed_missing(master: &Path, relative_path: &str) -> bool {
-    let Ok(relative) = fs_safe::validate_relative(relative_path) else {
-        return false;
-    };
-    matches!(
-        fs::symlink_metadata(master.join(relative)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+fn catalogue_path_confirmed_missing(master: &Path, relative_path: &str) -> Result<bool, String> {
+    let candidate = fs_safe::resolve_for_planning(master, relative_path)?;
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!(
+            "Cannot confirm whether previous catalogue path {} is absent: {error}",
+            candidate.display()
+        )),
+    }
+}
+
+fn pending_relocation_commit_plan(
+    candidates: &[VerifiedDiscoveryCandidate],
+) -> AutomaticRelocationCommitPlan {
+    let mut resolution = AutomaticRelocationResolution::default();
+    resolution.pending_paths.extend(
+        candidates
+            .iter()
+            .map(|candidate| candidate.relative_path.clone()),
+    );
+    AutomaticRelocationCommitPlan {
+        resolution,
+        candidates: candidates.to_vec(),
+        _protected_handles: Vec::new(),
+    }
+}
+
+fn prepare_automatic_relocation_commit(
+    master: &Path,
+    catalogue: &Catalogue,
+    candidates: &[VerifiedDiscoveryCandidate],
+    search_scope_complete: bool,
+    device_id: &str,
+) -> AutomaticRelocationCommitPlan {
+    if !search_scope_complete || candidates.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+        return pending_relocation_commit_plan(candidates);
+    }
+
+    let mut protected_handles = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if evidence_for_handle(&candidate.protected_handle)
+            .ok()
+            .as_ref()
+            != Some(&candidate.continuity)
+        {
+            return pending_relocation_commit_plan(candidates);
+        }
+        let resolved = match fs_safe::resolve_existing(master, &candidate.relative_path) {
+            Ok(resolved) if resolved == candidate.path => resolved,
+            _ => return pending_relocation_commit_plan(candidates),
+        };
+        let handle = match open_protected_read(&resolved) {
+            Ok(handle) => handle,
+            Err(_) => return pending_relocation_commit_plan(candidates),
+        };
+        if evidence_for_handle(&handle).ok().as_ref() != Some(&candidate.continuity) {
+            return pending_relocation_commit_plan(candidates);
+        }
+        protected_handles.push(handle);
+    }
+
+    let mut missing_media_ids = HashSet::new();
+    for item in &catalogue.media {
+        match catalogue_path_confirmed_missing(master, &item.relative_path) {
+            Ok(true) => {
+                missing_media_ids.insert(item.id.clone());
+                if missing_media_ids.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+                    return pending_relocation_commit_plan(candidates);
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return pending_relocation_commit_plan(candidates),
+        }
+    }
+    let resolution =
+        automatic_relocation_resolution(catalogue, &missing_media_ids, candidates, device_id);
+    AutomaticRelocationCommitPlan {
+        resolution,
+        candidates: candidates.to_vec(),
+        _protected_handles: protected_handles,
+    }
+}
+
+fn relocation_settings_unchanged(initial: &DeviceSettings, current: &DeviceSettings) -> bool {
+    current.device_id == initial.device_id
+        && current.master_bin_path == initial.master_bin_path
+        && current.catalogue_in_master_bin == initial.catalogue_in_master_bin
+        && current.shared_catalogue_path == initial.shared_catalogue_path
+}
+
+fn discovery_search_inventory(master: &Path) -> Result<HashSet<String>, String> {
+    let mut paths = HashSet::new();
+    for entry in WalkDir::new(master).follow_links(false) {
+        let entry = entry.map_err(|error| format!("Library traversal is incomplete: {error}"))?;
+        if !entry.file_type().is_file() || ignored(entry.path()) || !supported(entry.path()) {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(master)
+            .map_err(|_| "Library path escaped the authorized Master Bin".to_string())?;
+        paths.insert(portable_relative(relative));
+    }
+    Ok(paths)
 }
 
 fn automatic_relocation_resolution(
@@ -1224,7 +1337,7 @@ fn automatic_relocation_resolution(
     for candidate in candidates {
         candidates_by_content
             .entry((
-                candidate.snapshot.length,
+                candidate.continuity.length,
                 candidate.sha256.to_ascii_lowercase(),
             ))
             .or_default()
@@ -1264,7 +1377,7 @@ fn automatic_relocation_resolution(
         if let Some(event) = evidence_observation_event(
             item,
             device_id,
-            &candidate.snapshot,
+            &candidate.snapshot(),
             candidate.sha256.clone(),
         ) {
             resolution.events.push(event);
@@ -11921,6 +12034,8 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     let mut events = Vec::new();
     let mut verified_paths = Vec::new();
     let mut verified_candidates = Vec::new();
+    let mut relocation_search_paths = HashSet::new();
+    let mut relocation_search_scope_complete = true;
     let mut result = RescanResult {
         full,
         ..Default::default()
@@ -11938,6 +12053,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
@@ -11954,9 +12070,11 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             .map_err(|_| "Path escaped Master Bin")?
             .to_string_lossy()
             .replace('\\', "/");
+        relocation_search_paths.insert(relative.clone());
         let snapshot = match fs_safe::snapshot(path) {
             Ok(snapshot) => snapshot,
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
@@ -11978,6 +12096,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 continue;
             }
         } else if discovery::Decision::Wait == observations.observe(&relative, &snapshot, now) {
+            relocation_search_scope_complete = false;
             result.pending_details.stabilizing += 1;
             result.pending = result.pending_details.total();
             status.pending = result.pending;
@@ -11997,6 +12116,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         let volume_id = match volume_resource_id(path) {
             Ok(volume_id) => volume_id,
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
@@ -12020,29 +12140,33 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 return Err(cancel_discovery_scan(app, state, &mut status, error));
             }
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
             }
         };
-        let (hash, hash_evidence) = match hash_with_evidence_cancellable(path, || {
-            state.discovery_cancelled.load(Ordering::Acquire)
-        }) {
-            Ok(result) => {
-                volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
-                result
-            }
-            Err(error) if error.contains("cancelled safely") => {
-                return Err(cancel_discovery_scan(app, state, &mut status, error));
-            }
-            Err(_) => {
-                volume_permit.record_error(format!("Could not read {relative}"));
-                result.errors += 1;
-                status.errors = result.errors;
-                continue;
-            }
-        };
+        let (hash, hash_evidence, protected_handle) =
+            match hash_with_protected_evidence_cancellable(path, || {
+                state.discovery_cancelled.load(Ordering::Acquire)
+            }) {
+                Ok(result) => {
+                    volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
+                    result
+                }
+                Err(error) if error.contains("cancelled safely") => {
+                    return Err(cancel_discovery_scan(app, state, &mut status, error));
+                }
+                Err(_) => {
+                    relocation_search_scope_complete = false;
+                    volume_permit.record_error(format!("Could not read {relative}"));
+                    result.errors += 1;
+                    status.errors = result.errors;
+                    continue;
+                }
+            };
         if fs_safe::snapshot(path).ok().as_ref() != Some(&snapshot) {
+            relocation_search_scope_complete = false;
             result.pending_details.changed_during_scan += 1;
             result.pending = result.pending_details.total();
             status.pending = result.pending;
@@ -12052,6 +12176,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         if hash_evidence.length != snapshot.length
             || hash_evidence.modified_millis != snapshot.modified_millis
         {
+            relocation_search_scope_complete = false;
             result.pending_details.changed_during_scan += 1;
             result.pending = result.pending_details.total();
             status.pending = result.pending;
@@ -12065,14 +12190,25 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 events.push(event);
             }
         } else {
-            if verified_candidates.len() <= MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+            if verified_candidates.len() < MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+                let canonical_path = match fs_safe::resolve_existing(&master, &relative) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        relocation_search_scope_complete = false;
+                        result.pending_details.needs_full_verification += 1;
+                        result.pending = result.pending_details.total();
+                        continue;
+                    }
+                };
                 verified_candidates.push(VerifiedDiscoveryCandidate {
-                    path: path.to_path_buf(),
+                    path: canonical_path,
                     relative_path: relative.clone(),
-                    snapshot,
+                    continuity: hash_evidence,
                     sha256: hash,
+                    protected_handle: Arc::new(protected_handle),
                 });
             } else {
+                relocation_search_scope_complete = false;
                 result.pending_details.needs_full_verification += 1;
                 result.pending = result.pending_details.total();
                 continue;
@@ -12107,60 +12243,137 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             "Library scan cancelled before catalogue commit".into(),
         ));
     }
-    let missing_media_ids = current
-        .media
-        .iter()
-        .filter(|item| catalogue_path_confirmed_missing(&master, &item.relative_path))
-        .map(|item| item.id.clone())
-        .take(MAX_AUTOMATIC_RELOCATION_CANDIDATES + 1)
-        .collect::<HashSet<_>>();
-    let resolution = automatic_relocation_resolution(
+    let commit_settings = load_settings_file(app)
+        .map_err(|error| fail_discovery_scan(app, state, &mut status, error))?;
+    if !relocation_settings_unchanged(&settings, &commit_settings) {
+        return Err(fail_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library or catalogue settings changed during verification; no scan events were committed"
+                .into(),
+        ));
+    }
+    let preliminary_plan = prepare_automatic_relocation_commit(
+        &master,
         &current,
-        &missing_media_ids,
         &verified_candidates,
+        relocation_search_scope_complete,
         &settings.device_id,
     );
-    result.relocated = resolution.relocated_paths.len();
-    for candidate in &verified_candidates {
-        if resolution
-            .relocated_paths
-            .contains(&candidate.relative_path)
-        {
-            continue;
-        }
-        if resolution.pending_paths.contains(&candidate.relative_path) {
-            result.pending_details.needs_full_verification += 1;
-            continue;
-        }
-        let (_, capture, provenance) =
-            match destination_date(&settings, &candidate.path, &None, &batch_timestamp) {
-                Ok(value) => value,
+    if !preliminary_plan.resolution.project_ids.is_empty() {
+        persist_project_manifest_intents(
+            &project_manifest_sync_path(app)?,
+            preliminary_plan
+                .resolution
+                .project_ids
+                .iter()
+                .cloned()
+                .map(|project_id| (project_id, None)),
+        )?;
+    }
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled before final catalogue commit".into(),
+        ));
+    }
+    {
+        let resolution = &preliminary_plan.resolution;
+        for candidate in &preliminary_plan.candidates {
+            if resolution
+                .relocated_paths
+                .contains(&candidate.relative_path)
+                || resolution.pending_paths.contains(&candidate.relative_path)
+            {
+                continue;
+            }
+            let (_, capture, provenance) =
+                match destination_date(&settings, &candidate.path, &None, &batch_timestamp) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        result.errors += 1;
+                        continue;
+                    }
+                };
+            let item = match new_media(
+                &candidate.path,
+                candidate.relative_path.clone(),
+                None,
+                candidate.sha256.clone(),
+                capture,
+                provenance,
+                true,
+            ) {
+                Ok(item) => item,
                 Err(_) => {
                     result.errors += 1;
                     continue;
                 }
             };
-        let item = match new_media(
-            &candidate.path,
-            candidate.relative_path.clone(),
-            None,
-            candidate.sha256.clone(),
-            capture,
-            provenance,
-            true,
-        ) {
-            Ok(item) => item,
-            Err(_) => {
-                result.errors += 1;
-                continue;
-            }
-        };
-        events.push(CatalogueEvent::MediaRegistered { media: item });
+            events.push(CatalogueEvent::MediaRegistered { media: item });
+        }
     }
-    events.extend(resolution.events);
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled immediately before append".into(),
+        ));
+    }
+    let append_settings = load_settings_file(app)
+        .map_err(|error| fail_discovery_scan(app, state, &mut status, error))?;
+    let current_search_paths = discovery_search_inventory(&master);
+    if !relocation_settings_unchanged(&settings, &append_settings)
+        || current_search_paths.as_ref().ok() != Some(&relocation_search_paths)
+    {
+        result.pending_details.needs_full_verification += verified_candidates.len();
+        result.pending = result.pending_details.total();
+        status.pending = result.pending;
+        status.pending_details = result.pending_details.clone();
+        return Err(fail_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library search scope changed or became inaccessible before append; relocation candidates remain pending"
+                .into(),
+        ));
+    }
+    let append_catalogue = load_catalogue_file(&settings)
+        .map_err(|error| fail_discovery_scan(app, state, &mut status, error))?;
+    let append_plan = prepare_automatic_relocation_commit(
+        &master,
+        &append_catalogue,
+        &verified_candidates,
+        relocation_search_scope_complete,
+        &settings.device_id,
+    );
+    if append_plan.resolution.relocated_paths != preliminary_plan.resolution.relocated_paths
+        || append_plan.resolution.pending_paths != preliminary_plan.resolution.pending_paths
+        || append_plan.resolution.project_ids != preliminary_plan.resolution.project_ids
+    {
+        result.pending_details.needs_full_verification += verified_candidates.len();
+        result.pending = result.pending_details.total();
+        status.pending = result.pending;
+        status.pending_details = result.pending_details.clone();
+        return Err(fail_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Relocation evidence or catalogue paths changed before append; candidates remain pending"
+                .into(),
+        ));
+    }
+    let resolution = &append_plan.resolution;
+    result.relocated = resolution.relocated_paths.len();
+    result.pending_details.needs_full_verification += resolution.pending_paths.len();
     result.pending = result.pending_details.total();
+    events.extend(resolution.events.clone());
     events.retain(|event| match event {
-        CatalogueEvent::MediaRegistered { media } => !current
+        CatalogueEvent::MediaRegistered { media } => !append_catalogue
             .media
             .iter()
             .any(|item| item.id == media.id || item.relative_path == media.relative_path),
@@ -12171,7 +12384,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             observed_sha256,
             needs_review,
             verification_method,
-        } => current
+        } => append_catalogue
             .media
             .iter()
             .find(|item| item.id == *media_id)
@@ -12196,16 +12409,6 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         .iter()
         .filter(|event| matches!(event, CatalogueEvent::MediaEvidenceObserved { .. }))
         .count();
-    if !resolution.project_ids.is_empty() {
-        persist_project_manifest_intents(
-            &project_manifest_sync_path(app)?,
-            resolution
-                .project_ids
-                .iter()
-                .cloned()
-                .map(|project_id| (project_id, None)),
-        )?;
-    }
     let changed_catalogue = !events.is_empty();
     append_events(&settings, events)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
@@ -16959,15 +17162,14 @@ mod tests {
     }
 
     fn verified_discovery_candidate(master: &Path, path: &Path) -> VerifiedDiscoveryCandidate {
-        let (sha256, evidence) = hash_with_evidence(path).unwrap();
+        let (sha256, evidence, protected_handle) =
+            hash_with_protected_evidence_cancellable(path, || false).unwrap();
         VerifiedDiscoveryCandidate {
-            path: path.to_path_buf(),
+            path: path.canonicalize().unwrap(),
             relative_path: portable_relative(path.strip_prefix(master).unwrap()),
-            snapshot: fs_safe::FileSnapshot {
-                length: evidence.length,
-                modified_millis: evidence.modified_millis,
-            },
+            continuity: evidence,
             sha256,
+            protected_handle: Arc::new(protected_handle),
         }
     }
 
@@ -17060,6 +17262,7 @@ mod tests {
         assert_eq!(preserved.project_ids, vec!["project-a"]);
         assert!(preserved.thumbnail_path.is_some());
         assert!(preserved.attached_audio_id.is_some());
+        drop(candidates);
         fs::remove_dir_all(master).unwrap();
     }
 
@@ -17095,6 +17298,7 @@ mod tests {
             automatic_relocation_resolution(&catalogue, &missing, &candidates, "device-a");
         assert!(ambiguous.events.is_empty());
         assert_eq!(ambiguous.pending_paths.len(), 2);
+        drop(candidates);
 
         fs::write(&first, b"other-byte").unwrap();
         let changed = automatic_relocation_resolution(
@@ -17114,6 +17318,146 @@ mod tests {
         );
         assert!(copied.events.is_empty());
         assert!(copied.relocated_paths.is_empty());
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_revalidates_candidate_continuity_before_commit() {
+        let master = temporary("automatic-relocation-commit-change");
+        let previous = master.join("previous.mp4");
+        fs::write(&previous, b"verified-bytes").unwrap();
+        let item = new_media(
+            &previous,
+            "previous.mp4".into(),
+            None,
+            sha256(&previous).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        fs::remove_file(&previous).unwrap();
+        let candidate_path = master.join("moved.mp4");
+        fs::write(&candidate_path, b"verified-bytes").unwrap();
+        let (candidate_sha256, candidate_continuity) = hash_with_evidence(&candidate_path).unwrap();
+        fs::write(&candidate_path, b"changed-after-hash").unwrap();
+        let candidate = VerifiedDiscoveryCandidate {
+            path: candidate_path.canonicalize().unwrap(),
+            relative_path: "moved.mp4".into(),
+            continuity: candidate_continuity,
+            sha256: candidate_sha256,
+            protected_handle: Arc::new(open_protected_read(&candidate_path).unwrap()),
+        };
+
+        let plan = prepare_automatic_relocation_commit(
+            &master,
+            &Catalogue {
+                media: vec![item],
+                ..Catalogue::default()
+            },
+            &[candidate],
+            true,
+            "device-a",
+        );
+        assert!(plan.resolution.events.is_empty());
+        assert!(plan.resolution.relocated_paths.is_empty());
+        assert_eq!(
+            plan.resolution.pending_paths,
+            HashSet::from(["moved.mp4".into()])
+        );
+        drop(plan);
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_requires_a_complete_accessible_search_scope() {
+        let master = temporary("automatic-relocation-incomplete-scope");
+        let previous = master.join("previous.mp4");
+        fs::write(&previous, b"verified-bytes").unwrap();
+        let item = new_media(
+            &previous,
+            "previous.mp4".into(),
+            None,
+            sha256(&previous).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        fs::remove_file(&previous).unwrap();
+        let candidate_path = master.join("moved.mp4");
+        fs::write(&candidate_path, b"verified-bytes").unwrap();
+        let candidate = verified_discovery_candidate(&master, &candidate_path);
+
+        let plan = prepare_automatic_relocation_commit(
+            &master,
+            &Catalogue {
+                media: vec![item],
+                ..Catalogue::default()
+            },
+            &[candidate],
+            false,
+            "device-a",
+        );
+        assert!(plan.resolution.events.is_empty());
+        assert!(plan.resolution.relocated_paths.is_empty());
+        assert_eq!(
+            plan.resolution.pending_paths,
+            HashSet::from(["moved.mp4".into()])
+        );
+        drop(plan);
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_stops_when_the_previous_path_reappears() {
+        let master = temporary("automatic-relocation-previous-returned");
+        let previous = master.join("previous.mp4");
+        fs::write(&previous, b"verified-bytes").unwrap();
+        let item = new_media(
+            &previous,
+            "previous.mp4".into(),
+            None,
+            sha256(&previous).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        fs::remove_file(&previous).unwrap();
+        let candidate_path = master.join("moved.mp4");
+        fs::write(&candidate_path, b"verified-bytes").unwrap();
+        let candidate = verified_discovery_candidate(&master, &candidate_path);
+        let catalogue = Catalogue {
+            media: vec![item],
+            ..Catalogue::default()
+        };
+
+        let preliminary = prepare_automatic_relocation_commit(
+            &master,
+            &catalogue,
+            std::slice::from_ref(&candidate),
+            true,
+            "device-a",
+        );
+        assert_eq!(preliminary.resolution.relocated_paths.len(), 1);
+        fs::write(&previous, b"verified-bytes").unwrap();
+
+        let plan = prepare_automatic_relocation_commit(
+            &master,
+            &catalogue,
+            &[candidate],
+            true,
+            "device-a",
+        );
+        assert!(plan
+            .resolution
+            .events
+            .iter()
+            .all(|event| !matches!(event, CatalogueEvent::MediaRelocated { .. })));
+        assert!(plan.resolution.relocated_paths.is_empty());
+        drop(plan);
+        drop(preliminary);
         fs::remove_dir_all(master).unwrap();
     }
 
