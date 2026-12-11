@@ -2,7 +2,7 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). The current public Development release is `v0.4.0`. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-The current pull-request source is `0.6.0` Development. It adds manual incremental project generations on top of the non-destructive portable archive/storage foundation; `v0.4.0` remains the latest approved public download until separate release review.
+The current pull-request source is `0.6.0` Development. It adds manual incremental project generations on top of the non-destructive portable archive/storage foundation and completes the DJI-flat-ingest, verified moved-media recovery and transfer-progress corrections; `v0.4.0` remains the latest approved public download until separate release review.
 
 Kairix PIMP remains a beta and is not declared production-stable. Use disposable or independently backed-up media while installed-app, production-media and real two-device Syncthing acceptance remain incomplete. See [Windows installation](docs/WINDOWS_INSTALLATION.md), [all releases](https://github.com/Dubcodes/kairix-pimp/releases), the [official website](https://www.dubcodesmedia.com/kairix/kairix-pimp), or [report a problem](https://github.com/Dubcodes/kairix-pimp/issues).
 

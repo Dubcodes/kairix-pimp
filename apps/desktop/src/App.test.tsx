@@ -2217,7 +2217,7 @@ describe('native application integration', () => {
     expect(mocks.rescan).toHaveBeenCalledWith(false);
     expect(
       await screen.findByText(
-        'Scan complete: 2 registered, 0 changed, 1 pending (0 stabilizing, 1 require full verification, 0 changed during scan), 0 errors.',
+        'Scan complete: 2 registered, 0 relocated, 0 evidence updates, 1 pending (0 stabilizing, 1 require full verification, 0 changed during scan), 0 errors.',
       ),
     ).toBeVisible();
   });
@@ -2300,7 +2300,7 @@ describe('native application integration', () => {
     await user.click(await screen.findByRole('button', { name: 'Ingest' }));
     await user.click(screen.getByRole('button', { name: 'Choose files' }));
     expect(
-      await screen.findByText('1 of 2 files will be copied (4 KB)'),
+      await screen.findByText('1 of 2 files will be copied (4.1 KB)'),
     ).toBeVisible();
     expect(
       screen.getByText(/Excluded:.*Syncthing temporary file/),
@@ -2357,7 +2357,7 @@ describe('native application integration', () => {
       render(<App />);
       await user.click(await screen.findByRole('button', { name: 'Ingest' }));
       await user.click(screen.getByRole('button', { name: 'Choose files' }));
-      await screen.findByText('1 of 1 files will be copied (0 KB)');
+      await screen.findByText('1 of 1 files will be copied (100 B)');
 
       expect(screen.getByRole('radio', { name: initialLabel })).toBeChecked();
       await user.click(screen.getByRole('radio', { name: 'Yesterday' }));
@@ -2444,7 +2444,7 @@ describe('native application integration', () => {
     render(<App />);
     await user.click(await screen.findByRole('button', { name: 'Ingest' }));
     await user.click(screen.getByRole('button', { name: 'Choose files' }));
-    await screen.findByText('1 of 1 files will be copied (0 KB)');
+    await screen.findByText('1 of 1 files will be copied (100 B)');
     await user.click(screen.getByRole('radio', { name: 'Yesterday' }));
     await waitFor(() =>
       expect(mocks.replanIngestDestinations).toHaveBeenCalledWith(
@@ -2571,7 +2571,7 @@ describe('native application integration', () => {
       screen.getByRole('region', { name: 'Background Operations' }),
     ).toBeVisible();
     expect(screen.getByText(/Calculating checksums · A001.MP4/)).toBeVisible();
-    expect(screen.getByText(/0 KB \/ 1 KB read/)).toBeVisible();
+    expect(screen.getByText(/256 B \/ 1.0 KB read/)).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Cancel scan' }));
     expect(mocks.cancelBackgroundOperation).toHaveBeenCalledWith(
       '00000000-0000-4000-8000-000000000099',
@@ -2762,6 +2762,7 @@ describe('native application integration', () => {
       ...testJob('cleanup', 'copying'),
       cleanupRequested: false,
       cleanupAuthorizationRevision: 4,
+      cleanupAuthorizationLockedRevision: null,
       cleanupState: 'authorized',
       cleanupIssues: [
         {

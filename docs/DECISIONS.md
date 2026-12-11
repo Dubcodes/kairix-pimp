@@ -592,8 +592,8 @@ Known early decisions predate this log; their original dates were not recorded. 
 
 - **Date:** 2026-11-24
 - **Status:** Accepted, pending installed production-catalogue acceptance
-- **Decision:** Represent an approved move as `media.relocated`. Native review is restricted to a user-selected Master Bin file/folder, narrows candidates by original filename and size, and hashes only those candidates. Approval repeats containment, size, SHA-256 and stable-snapshot checks before append.
-- **Consequences:** Stable IDs and metadata survive and offline devices can replay the path change before media arrives, while original media remains immutable. Ambiguous, mismatched and occupied destinations remain unresolved. Project manifests are reconciled as metadata projections; Premiere project files are never edited.
+- **Decision:** Represent every accepted move as `media.relocated`. Manual review remains available. In addition, an explicit full Library verification may automatically reconcile a confirmed-missing catalogue path with one newly discovered Master Bin file only when bounded metadata-first size selection and a protected-handle SHA-256 pass produce one unambiguous one-to-one match. Quick inventory remains metadata-only. The full pass is cancellable while waiting and between hash chunks, revalidates the current catalogue before append, and leaves copied, changed, occupied or ambiguous candidates pending or separate rather than assigning the missing identity.
+- **Consequences:** Stable IDs, metadata, pairings, projects and derivative references survive moves and renames made while PIMP is closed without reimport. Offline devices can replay the path change before media arrives, while original media remains immutable. Ambiguous, mismatched and occupied destinations remain unresolved. Project manifests are reconciled as metadata projections; Premiere project files are never edited. Installed large-catalogue and cancellation acceptance remains required.
 
 ## ADR-082 — Synchronize validated scrub-preview derivatives
 

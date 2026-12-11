@@ -24,7 +24,9 @@ Completed checkpoints in this milestone:
 - Future worker execution is constrained to the existing lowest-priority background governor admission, beneath ingest, verification, playback and interactive previews.
 - The compact Processing workspace reviews/searches compatible transcript and visual fixtures and opens the Clip Viewer at an observation timecode.
 - Compatible project analysis results merge into the versioned portable metadata extension and therefore remain represented in full and incremental backup generations.
-- The 0.6 ingest correction keeps ordinary independent recordings flat beneath the date folder, preserves recognized package/collision hierarchy, recovers an exact unavailable catalogue identity only after content agreement, and reports measured copy throughput from durable native evidence with consistent retry/terminal progress.
+- The completed 0.6 ingest correction flattens 244-file DJI `DCIM/DJI_001` MP4/WAV batches directly beneath the date folder while retaining genuine structure-dependent packages and collision hierarchy. Planning/cancellation creates no destination directories; creation and containment revalidation occur at promotion.
+- Full Library verification now performs bounded, cancellable, metadata-first automatic relocation for unique protected-handle SHA-256 matches, preserving stable IDs, metadata, pairings, project associations and derivatives across offline moves/renames without reimport. Ambiguous, changed and copied candidates fail closed.
+- Transfer UI uses decimal units, GB totals with MB context, MB/s and readable hour/minute ETA. Transient progress is separate from 64 MiB/five-second durable checkpoints; a 256 MiB local synthetic run reduced full-store writes/broadcasts from 33/33 to 5/2.
 
 - Persistent completed/reopened project state, explicitly separate from archive verification.
 - Bounded changed-file reindexing for previously indexed saved Premiere projects.
@@ -47,6 +49,7 @@ Completed checkpoints in this milestone:
 - Registered external generations normally require an existing exact catalogue identity. Authorized returned projects may recover a missing identity during explicit restoration, including an exact already-present Master Bin destination after immediate content/state revalidation; identity-only fields are used whenever newer authority exists.
 - External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved. Shared objects are intentionally never pruned in 0.6.
 - Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
+- Automatic relocation still requires installed large-catalogue, slow-volume, cancellation and real moved-project acceptance; automated evidence uses synthetic files only.
 - Backup-root discovery is explicit and bounded; automatic drive watching, retention, pruning and generation repair remain unimplemented.
 - Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.
 - The future inference milestone must persist executable processing configuration, not only its hash; reconcile interrupted job commits against durable compatible results; distinguish current analysis from historical evidence for changed content; recover portable analysis results into the local result store when archived projects return; and implement actual resource-governed worker scheduling with cooperative cancellation. These requirements are intentionally deferred from the ingest-correction checkpoint.

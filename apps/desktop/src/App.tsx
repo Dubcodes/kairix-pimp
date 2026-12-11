@@ -107,6 +107,12 @@ import {
   hasActiveProgressJob,
   measuredIngestThroughput,
 } from './ingest-progress';
+import {
+  formatDecimalBytes,
+  formatEta,
+  formatTransferBytes,
+  formatTransferRate,
+} from './format-units';
 
 type View =
   'Ingest' | 'Library' | 'Projects' | 'Processing' | 'Archive' | 'Settings';
@@ -147,10 +153,7 @@ const projectCategoryLabels: Record<string, string> = {
   'notes-documentation': 'Notes and documentation',
   other: 'Other project assets',
 };
-const size = (bytes: number) =>
-  bytes < 1024 * 1024
-    ? `${Math.round(bytes / 1024)} KB`
-    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+const size = formatDecimalBytes;
 const duration = (seconds?: number) =>
   seconds == null
     ? '—'
@@ -685,7 +688,7 @@ export function App() {
         }
         if (announce) {
           setMessage(
-            `${full ? 'Full verification' : 'Scan'} complete: ${result.registered} registered, ${result.changed} changed, ${result.pending} pending (${result.pendingDetails.stabilizing} stabilizing, ${result.pendingDetails.needsFullVerification} require full verification, ${result.pendingDetails.changedDuringScan} changed during scan), ${result.errors} errors.`,
+            `${full ? 'Full verification' : 'Scan'} complete: ${result.registered} registered, ${result.relocated ?? 0} relocated, ${result.changed} evidence updates, ${result.pending} pending (${result.pendingDetails.stabilizing} stabilizing, ${result.pendingDetails.needsFullVerification} require full verification, ${result.pendingDetails.changedDuringScan} changed during scan), ${result.errors} errors.`,
           );
         }
         return result;
@@ -3616,7 +3619,7 @@ export function App() {
                     </>
                   )}
                   {operation.bytesTotal
-                    ? ` · ${size(operation.bytesCompleted)} / ${size(operation.bytesTotal)} read`
+                    ? ` · ${formatTransferBytes(operation.bytesCompleted)} / ${formatTransferBytes(operation.bytesTotal)} read`
                     : ''}
                   {operation.kind ===
                   'playback-proxy' ? null : operation.kind ===
@@ -3654,13 +3657,13 @@ export function App() {
                     <strong>{job.files.length} file ingest</strong>
                     <small>
                       {job.state} · {job.filesCompleted}/{job.files.length}{' '}
-                      complete · {size(job.bytesTransferred)} /{' '}
-                      {size(job.bytesTotal)} ·{' '}
+                      complete · {formatTransferBytes(job.bytesTransferred)} /{' '}
+                      {formatTransferBytes(job.bytesTotal)} ·{' '}
                       {(job.verificationMode ?? 'deep') === 'deep'
                         ? 'Deep verification'
                         : 'Fast verification'}
                       {measuredIngestThroughput(job)
-                        ? ` · ${size(measuredIngestThroughput(job)!)}/s measured copy throughput`
+                        ? ` · ${formatTransferRate(measuredIngestThroughput(job)!)} measured copy throughput`
                         : ''}
                     </small>
                   </div>
@@ -3707,7 +3710,7 @@ export function App() {
                     type="checkbox"
                     checked={job.cleanupRequested ?? false}
                     disabled={
-                      job.cleanupAuthorizationLockedRevision !== undefined ||
+                      job.cleanupAuthorizationLockedRevision != null ||
                       (![
                         'queued',
                         'copying',
@@ -3727,7 +3730,7 @@ export function App() {
                   Automatically delete ingested files from SD card
                 </label>
                 <small>
-                  {job.cleanupAuthorizationLockedRevision !== undefined
+                  {job.cleanupAuthorizationLockedRevision != null
                     ? `Locked at authorization revision ${job.cleanupAuthorizationLockedRevision} because cleanup revalidation began.`
                     : 'Job-specific and editable until native cleanup revalidation begins.'}{' '}
                   {cleanupAcceptanceMode
@@ -3963,7 +3966,7 @@ export function App() {
                               verified
                             </strong>
                             <small>
-                              {size(job.bytesTotal)} ·{' '}
+                              {formatTransferBytes(job.bytesTotal)} ·{' '}
                               {new Date(job.updatedAt).toLocaleString()} ·{' '}
                               {exceptions === 0
                                 ? 'No exceptions'
@@ -5432,7 +5435,7 @@ export function App() {
                       <dt>Measured throughput</dt>
                       <dd>
                         {primaryOperationThroughput
-                          ? `${size(primaryOperationThroughput)}/s`
+                          ? formatTransferRate(primaryOperationThroughput)
                           : 'Unavailable for the current operation'}
                       </dd>
                     </div>
@@ -7268,14 +7271,14 @@ export function App() {
                 <div className="source-list" aria-label="Source inventory">
                   <strong>
                     {sdGrabberMode
-                      ? `${inventory.copyFileCount} new recording${inventory.copyFileCount === 1 ? '' : 's'} — ${size(inventory.copyBytes)}`
-                      : `${inventory.copyFileCount} of ${inventory.totalFileCount} files will be copied (${size(inventory.copyBytes)})`}
+                      ? `${inventory.copyFileCount} new recording${inventory.copyFileCount === 1 ? '' : 's'} — ${formatTransferBytes(inventory.copyBytes)}`
+                      : `${inventory.copyFileCount} of ${inventory.totalFileCount} files will be copied (${formatTransferBytes(inventory.copyBytes)})`}
                   </strong>
                   {sdGrabberMode && (
                     <>
                       <small>
                         {inventory.alreadyImportedFileCount} already imported —{' '}
-                        {size(inventory.alreadyImportedBytes)}
+                        {formatTransferBytes(inventory.alreadyImportedBytes)}
                       </small>
                       <small
                         className={
@@ -7283,7 +7286,7 @@ export function App() {
                         }
                       >
                         {inventory.attentionFileCount} require attention —{' '}
-                        {size(inventory.attentionBytes)}
+                        {formatTransferBytes(inventory.attentionBytes)}
                       </small>
                     </>
                   )}
@@ -7295,7 +7298,8 @@ export function App() {
                         {inventory.alreadyImportedFileCount === 1
                           ? ''
                           : 's'}{' '}
-                        will be skipped ({size(inventory.alreadyImportedBytes)})
+                        will be skipped (
+                        {formatTransferBytes(inventory.alreadyImportedBytes)})
                       </small>
                     )}
                   <small>
@@ -7374,13 +7378,13 @@ export function App() {
                     {activeProgress.phase === 'verifying'
                       ? 'Finalizing staged copy'
                       : 'Copying and hashing source'}{' '}
-                    · {size(activeProgress.bytesComplete)} /{' '}
-                    {size(activeProgress.bytesTotal)}
+                    · {formatTransferBytes(activeProgress.bytesComplete)} /{' '}
+                    {formatTransferBytes(activeProgress.bytesTotal)}
                     {activeProgress.bytesPerSecond
-                      ? ` · ${size(activeProgress.bytesPerSecond)}/s`
+                      ? ` · ${formatTransferRate(activeProgress.bytesPerSecond)}`
                       : ''}
                     {activeProgress.etaSeconds !== undefined
-                      ? ` · about ${duration(activeProgress.etaSeconds)} remaining`
+                      ? ` · about ${formatEta(activeProgress.etaSeconds)} remaining`
                       : ''}
                   </small>
                 </div>
@@ -8718,7 +8722,8 @@ export function App() {
                       />
                       <small>
                         {job.filesCompleted} / {job.files.length} recordings ·{' '}
-                        {size(job.bytesCompleted)} / {size(job.bytesTotal)}
+                        {formatTransferBytes(job.bytesCompleted)} /{' '}
+                        {formatTransferBytes(job.bytesTotal)}
                       </small>
                       {job.issues.length > 0 && (
                         <p role="alert">{job.issues.join(' ')}</p>

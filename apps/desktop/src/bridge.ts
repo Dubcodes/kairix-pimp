@@ -458,6 +458,7 @@ export interface Catalogue {
 export interface RescanResult {
   scanned: number;
   registered: number;
+  relocated?: number;
   changed: number;
   pending: number;
   pendingDetails: PendingDiscoveryCounts;
@@ -476,6 +477,7 @@ export interface DiscoveryStatus {
   filesProcessed: number;
   totalFiles: number;
   registered: number;
+  relocated?: number;
   changed: number;
   pending: number;
   pendingDetails: PendingDiscoveryCounts;
@@ -726,7 +728,7 @@ export interface IngestJob {
   filesCompleted: number;
   cleanupRequested?: boolean;
   cleanupAuthorizationRevision?: number;
-  cleanupAuthorizationLockedRevision?: number;
+  cleanupAuthorizationLockedRevision?: number | null;
   cleanupState?: string;
   cleanupIssues?: CleanupIssue[];
   cleanupScopeComplete?: boolean;

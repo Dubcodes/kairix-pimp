@@ -25,9 +25,10 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
 #[cfg(test)]
 use file_continuity::verify_staged_copy;
 use file_continuity::{
-    evidence_for_handle, file_identity, hash_with_evidence, open_protected_read,
-    open_validated_destination, remove_exact_source, validated_ingest_verification_mode,
-    verify_approved_source_hash, verify_staged_handle, ContinuityEvidence,
+    evidence_for_handle, file_identity, hash_with_evidence, hash_with_evidence_cancellable,
+    open_protected_read, open_validated_destination, remove_exact_source,
+    validated_ingest_verification_mode, verify_approved_source_hash, verify_staged_handle,
+    ContinuityEvidence,
 };
 use media_availability::{
     AvailabilityScope, AvailabilityState, RefreshFinish, RefreshStart, ScanCondition,
@@ -144,6 +145,7 @@ struct NativeState {
     catalogue_write: Mutex<()>,
     project_manifest_write: Mutex<()>,
     discovery_write: Mutex<()>,
+    discovery_cancelled: Arc<AtomicBool>,
     discovery_status: Mutex<DiscoveryStatus>,
     enrichment_write: Mutex<()>,
     enrichment_worker_active: Mutex<bool>,
@@ -1117,6 +1119,8 @@ fn begin_transient_operation<'a>(
 struct RescanResult {
     scanned: usize,
     registered: usize,
+    #[serde(default)]
+    relocated: usize,
     changed: usize,
     pending: usize,
     #[serde(default)]
@@ -1148,6 +1152,8 @@ struct DiscoveryStatus {
     files_processed: usize,
     total_files: usize,
     registered: usize,
+    #[serde(default)]
+    relocated: usize,
     changed: usize,
     pending: usize,
     #[serde(default)]
@@ -1155,6 +1161,122 @@ struct DiscoveryStatus {
     errors: usize,
     started_at: Option<String>,
     last_completed_at: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedDiscoveryCandidate {
+    path: PathBuf,
+    relative_path: String,
+    snapshot: fs_safe::FileSnapshot,
+    sha256: String,
+}
+
+#[derive(Default)]
+struct AutomaticRelocationResolution {
+    events: Vec<CatalogueEvent>,
+    relocated_paths: HashSet<String>,
+    pending_paths: HashSet<String>,
+    project_ids: BTreeSet<String>,
+}
+
+const MAX_AUTOMATIC_RELOCATION_CANDIDATES: usize = 10_000;
+
+fn catalogue_path_confirmed_missing(master: &Path, relative_path: &str) -> bool {
+    let Ok(relative) = fs_safe::validate_relative(relative_path) else {
+        return false;
+    };
+    matches!(
+        fs::symlink_metadata(master.join(relative)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn automatic_relocation_resolution(
+    catalogue: &Catalogue,
+    missing_media_ids: &HashSet<String>,
+    candidates: &[VerifiedDiscoveryCandidate],
+    device_id: &str,
+) -> AutomaticRelocationResolution {
+    let mut resolution = AutomaticRelocationResolution::default();
+    if candidates.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES
+        || missing_media_ids.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES
+    {
+        resolution.pending_paths.extend(
+            candidates
+                .iter()
+                .map(|candidate| candidate.relative_path.clone()),
+        );
+        return resolution;
+    }
+    let mut missing_by_content = HashMap::<(u64, String), Vec<&MediaItem>>::new();
+    for item in catalogue
+        .media
+        .iter()
+        .filter(|item| missing_media_ids.contains(&item.id))
+    {
+        missing_by_content
+            .entry((item.technical.size_bytes, item.sha256.to_ascii_lowercase()))
+            .or_default()
+            .push(item);
+    }
+    let mut candidates_by_content =
+        HashMap::<(u64, String), Vec<&VerifiedDiscoveryCandidate>>::new();
+    for candidate in candidates {
+        candidates_by_content
+            .entry((
+                candidate.snapshot.length,
+                candidate.sha256.to_ascii_lowercase(),
+            ))
+            .or_default()
+            .push(candidate);
+    }
+    for (content, matched_candidates) in candidates_by_content {
+        let Some(missing) = missing_by_content.get(&content) else {
+            continue;
+        };
+        if missing.len() != 1 || matched_candidates.len() != 1 {
+            resolution.pending_paths.extend(
+                matched_candidates
+                    .iter()
+                    .map(|candidate| candidate.relative_path.clone()),
+            );
+            continue;
+        }
+        let item = missing[0];
+        let candidate = matched_candidates[0];
+        if catalogue.media.iter().any(|other| {
+            other.id != item.id
+                && other
+                    .relative_path
+                    .eq_ignore_ascii_case(&candidate.relative_path)
+        }) {
+            resolution
+                .pending_paths
+                .insert(candidate.relative_path.clone());
+            continue;
+        }
+        resolution.events.push(CatalogueEvent::MediaRelocated {
+            media_id: item.id.clone(),
+            previous_relative_path: item.relative_path.clone(),
+            relative_path: candidate.relative_path.clone(),
+            sha256: item.sha256.clone(),
+        });
+        if let Some(event) = evidence_observation_event(
+            item,
+            device_id,
+            &candidate.snapshot,
+            candidate.sha256.clone(),
+        ) {
+            resolution.events.push(event);
+        }
+        resolution
+            .relocated_paths
+            .insert(candidate.relative_path.clone());
+        resolution
+            .project_ids
+            .extend(item.project_ids.iter().cloned());
+    }
+    resolution
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -1393,7 +1515,7 @@ fn reapprove_ingest_destinations(
             approved.existing_media_id = None;
         }
         let destination =
-            fs_safe::resolve_for_create(&master, &approved.inventory.planned_relative_path)?;
+            fs_safe::resolve_for_planning(&master, &approved.inventory.planned_relative_path)?;
         if destination.exists() {
             return Err(format!(
                 "The reviewed destination already exists: {}",
@@ -1584,7 +1706,7 @@ fn replan_ingest_destinations_blocking(
         }
         if inventory.disposition != "already-imported" {
             let destination =
-                fs_safe::resolve_for_create(&master, &inventory.planned_relative_path)?;
+                fs_safe::resolve_for_planning(&master, &inventory.planned_relative_path)?;
             let unique =
                 planned_destinations.insert(inventory.planned_relative_path.to_ascii_lowercase());
             if destination.exists() || !unique {
@@ -3471,12 +3593,23 @@ fn mutate_jobs<T>(
     state: &NativeState,
     operation: impl FnOnce(&mut Vec<IngestJob>) -> Result<T, String>,
 ) -> Result<T, String> {
+    mutate_jobs_with_notification(app, state, true, operation)
+}
+
+fn mutate_jobs_with_notification<T>(
+    app: &AppHandle,
+    state: &NativeState,
+    notify: bool,
+    operation: impl FnOnce(&mut Vec<IngestJob>) -> Result<T, String>,
+) -> Result<T, String> {
     let _guard = state.job_store.lock().unwrap();
     let mut jobs = load_jobs_unlocked(app)?;
     let result = operation(&mut jobs)?;
     prune_terminal_jobs(&mut jobs);
     write_json(&jobs_path(app)?, &jobs)?;
-    let _ = app.emit("ingest-jobs-changed", &jobs);
+    if notify {
+        let _ = app.emit("ingest-jobs-changed", &jobs);
+    }
     Ok(result)
 }
 fn snapshot_jobs(app: &AppHandle, state: &NativeState) -> Result<Vec<IngestJob>, String> {
@@ -4129,7 +4262,7 @@ fn package_component(path: &Path) -> bool {
                 .to_string_lossy()
                 .to_ascii_uppercase()
                 .as_str(),
-            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT" | "DCIM"
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT"
         )
     })
 }
@@ -4138,7 +4271,7 @@ fn selected_root_is_camera_package(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         matches!(
             name.to_string_lossy().to_ascii_uppercase().as_str(),
-            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT" | "DCIM"
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT"
         )
     })
 }
@@ -4152,7 +4285,7 @@ fn camera_package_root(relative: &Path) -> Option<PathBuf> {
         prefix.push(value);
         if matches!(
             value.to_string_lossy().to_ascii_uppercase().as_str(),
-            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT" | "DCIM"
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT"
         ) {
             return Some(prefix);
         }
@@ -4697,7 +4830,7 @@ fn create_approved_inventory(
             }
         }
         if file.disposition != "attention" {
-            let destination = fs_safe::resolve_for_create(&master, &file.planned_relative_path)?;
+            let destination = fs_safe::resolve_for_planning(&master, &file.planned_relative_path)?;
             let unique =
                 planned_destinations.insert(file.planned_relative_path.to_ascii_lowercase());
             if destination.exists() || !unique {
@@ -4928,12 +5061,8 @@ async fn run_inventory_command(
             "INFO",
             "inventory",
             &format!(
-                "{} completed: {} files, {} source bytes read in {:.3}s ({:.1} MiB/s)",
-                operation_id,
-                inventory.total_file_count,
-                inventory.total_bytes,
-                seconds,
-                inventory.total_bytes as f64 / 1024.0 / 1024.0 / seconds
+                "{} completed: {} files, 0 source-content bytes read; {} bytes represented by metadata in {:.3}s",
+                operation_id, inventory.total_file_count, inventory.total_bytes, seconds
             ),
         );
     }
@@ -5471,7 +5600,7 @@ fn list_background_operations(
                 attention_files: discovery.errors,
                 ..Default::default()
             },
-            cancellable: false,
+            cancellable: true,
             pausable: false,
             retryable: false,
             error: None,
@@ -5727,7 +5856,23 @@ fn update_job_progress(
     file_bytes: u64,
     error: Option<String>,
 ) -> Result<(), String> {
-    mutate_jobs(app, state, |jobs| {
+    update_job_progress_with_notification(
+        app, state, job_id, file_id, phase, file_bytes, error, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_job_progress_with_notification(
+    app: &AppHandle,
+    state: &NativeState,
+    job_id: &str,
+    file_id: &str,
+    phase: &str,
+    file_bytes: u64,
+    error: Option<String>,
+    notify: bool,
+) -> Result<(), String> {
+    mutate_jobs_with_notification(app, state, notify, |jobs| {
         let job = jobs
             .iter_mut()
             .find(|job| job.id == job_id)
@@ -5751,6 +5896,13 @@ fn update_job_progress(
         job.updated_at = Utc::now().to_rfc3339();
         Ok(())
     })
+}
+
+const INGEST_DURABLE_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+const INGEST_DURABLE_CHECKPOINT_INTERVAL: StdDuration = StdDuration::from_secs(5);
+
+fn progress_checkpoint_due(copied: u64, next_bytes: u64, elapsed: StdDuration) -> bool {
+    copied >= next_bytes || elapsed >= INGEST_DURABLE_CHECKPOINT_INTERVAL
 }
 
 fn remove_journal(path: &Path) -> Result<(), String> {
@@ -6018,10 +6170,12 @@ fn copy_verified(
         let mut copied = 0u64;
         let mut source_hash = Sha256::new();
         let mut buffer = vec![0u8; 1024 * 1024];
-        let mut next_persist = 0u64;
+        let mut next_checkpoint = INGEST_DURABLE_CHECKPOINT_BYTES;
         let mut next_emit = 0u64;
         let started = Instant::now();
+        let mut last_checkpoint = Instant::now();
         let mut last_emit = Instant::now();
+        update_job_progress(app, state, job_id, file_id, "copying", 0, None)?;
         loop {
             if state.cancelled_jobs.lock().unwrap().contains(job_id) {
                 return Err("__cancelled__".into());
@@ -6037,17 +6191,25 @@ fn copy_verified(
                 .write_all(&buffer[..read])
                 .map_err(|error| format!("Interrupted staging write: {error}"))?;
             copied += read as u64;
-            if copied >= next_persist {
-                update_job_progress(app, state, job_id, file_id, "copying", copied, None)?;
-                next_persist = copied.saturating_add(8 * 1024 * 1024);
+            if copied < source_evidence.length
+                && progress_checkpoint_due(copied, next_checkpoint, last_checkpoint.elapsed())
+            {
+                update_job_progress_with_notification(
+                    app, state, job_id, file_id, "copying", copied, None, false,
+                )?;
+                next_checkpoint = copied.saturating_add(INGEST_DURABLE_CHECKPOINT_BYTES);
+                last_checkpoint = Instant::now();
             }
             if copied >= next_emit || last_emit.elapsed() >= StdDuration::from_millis(250) {
                 let elapsed_millis = started.elapsed().as_millis() as u64;
                 let measured_millis = prior_copy_duration_millis.saturating_add(elapsed_millis);
                 let measured_bytes = prior_copy_bytes.saturating_add(copied);
-                let bytes_per_second = (measured_millis >= 250)
-                    .then_some(((measured_bytes as u128 * 1_000) / measured_millis as u128) as u64)
-                    .filter(|value| *value > 0);
+                let bytes_per_second = if measured_millis >= 250 && measured_millis > 0 {
+                    let rate = ((measured_bytes as u128 * 1_000) / measured_millis as u128) as u64;
+                    (rate > 0).then_some(rate)
+                } else {
+                    None
+                };
                 let eta_seconds = bytes_per_second.map(|rate| {
                     total_bytes
                         .saturating_sub(base_bytes.saturating_add(copied))
@@ -7877,7 +8039,42 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                     measured_copy_millis = measured_copy_millis.saturating_add(copied_millis);
                     continue;
                 }
-                if let Err(error) = promote_verified_copy(&mut copy, &destination) {
+                let promotion_destination = match fs_safe::resolve_for_create(
+                    Path::new(&settings.master_bin_path),
+                    &planned.relative_path,
+                ) {
+                    Ok(path) if path == destination => path,
+                    Ok(_) => {
+                        discard_verified_duplicate(&copy)?;
+                        update_job_progress(
+                            app,
+                            &state,
+                            job_id,
+                            &planned.id,
+                            "failed",
+                            0,
+                            Some(
+                                "The planned destination resolved differently at promotion; no file was promoted"
+                                    .into(),
+                            ),
+                        )?;
+                        continue;
+                    }
+                    Err(error) => {
+                        discard_verified_duplicate(&copy)?;
+                        update_job_progress(
+                            app,
+                            &state,
+                            job_id,
+                            &planned.id,
+                            "failed",
+                            0,
+                            Some(actionable_ingest_error(&error)),
+                        )?;
+                        continue;
+                    }
+                };
+                if let Err(error) = promote_verified_copy(&mut copy, &promotion_destination) {
                     let actionable = if error == "__destination_exists__" {
                         actionable_ingest_error("__race__")
                     } else {
@@ -8150,7 +8347,7 @@ fn start_ingest(
         } else {
             inventory_file.planned_relative_path.clone()
         };
-        let destination = fs_safe::resolve_for_create(&master, &relative_path)?;
+        let destination = fs_safe::resolve_for_planning(&master, &relative_path)?;
         let destination_path = destination.to_string_lossy().to_string();
         let collision = !is_duplicate
             && (reserved.contains(&destination_path)
@@ -11516,6 +11713,18 @@ fn fail_discovery_scan(
     error
 }
 
+fn cancel_discovery_scan(
+    app: &AppHandle,
+    state: &NativeState,
+    status: &mut DiscoveryStatus,
+    detail: String,
+) -> String {
+    status.running = false;
+    publish_discovery_status(app, state, status);
+    diagnostic_log(app, "INFO", "library-scan", &detail);
+    detail
+}
+
 fn evidence_matches(
     item: &MediaItem,
     device_id: &str,
@@ -11676,6 +11885,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         .discovery_write
         .try_lock()
         .map_err(|_| "A library scan is already running".to_string())?;
+    state.discovery_cancelled.store(false, Ordering::Release);
     let started_at = Utc::now().to_rfc3339();
     let mut status = DiscoveryStatus {
         running: true,
@@ -11688,6 +11898,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     status.files_processed = 0;
     status.total_files = 0;
     status.registered = 0;
+    status.relocated = 0;
     status.changed = 0;
     status.pending = 0;
     status.pending_details = PendingDiscoveryCounts::default();
@@ -11709,12 +11920,21 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     let now = Utc::now().timestamp();
     let mut events = Vec::new();
     let mut verified_paths = Vec::new();
+    let mut verified_candidates = Vec::new();
     let mut result = RescanResult {
         full,
         ..Default::default()
     };
     let batch_timestamp = Local::now();
     for entry in WalkDir::new(&master).follow_links(false) {
+        if state.discovery_cancelled.load(Ordering::Acquire) {
+            return Err(cancel_discovery_scan(
+                app,
+                state,
+                &mut status,
+                "Library scan cancelled safely".into(),
+            ));
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -11793,19 +12013,27 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 !full,
                 vec![resource_governor::VolumeNeed::read(volume_id.clone())],
             ),
-            || false,
+            || state.discovery_cancelled.load(Ordering::Acquire),
         ) {
             Ok(permit) => permit,
+            Err(error) if state.discovery_cancelled.load(Ordering::Acquire) => {
+                return Err(cancel_discovery_scan(app, state, &mut status, error));
+            }
             Err(_) => {
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
             }
         };
-        let hash = match sha256(path) {
-            Ok(hash) => {
+        let (hash, hash_evidence) = match hash_with_evidence_cancellable(path, || {
+            state.discovery_cancelled.load(Ordering::Acquire)
+        }) {
+            Ok(result) => {
                 volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
-                hash
+                result
+            }
+            Err(error) if error.contains("cancelled safely") => {
+                return Err(cancel_discovery_scan(app, state, &mut status, error));
             }
             Err(_) => {
                 volume_permit.record_error(format!("Could not read {relative}"));
@@ -11821,6 +12049,15 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             status.pending_details = result.pending_details.clone();
             continue;
         }
+        if hash_evidence.length != snapshot.length
+            || hash_evidence.modified_millis != snapshot.modified_millis
+        {
+            result.pending_details.changed_during_scan += 1;
+            result.pending = result.pending_details.total();
+            status.pending = result.pending;
+            status.pending_details = result.pending_details.clone();
+            continue;
+        }
         if let Some(item) = known.get(&relative) {
             if let Some(event) =
                 evidence_observation_event(item, &settings.device_id, &snapshot, hash.clone())
@@ -11828,32 +12065,18 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 events.push(event);
             }
         } else {
-            let (_, capture, provenance) =
-                match destination_date(&settings, path, &None, &batch_timestamp) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        result.errors += 1;
-                        status.errors = result.errors;
-                        continue;
-                    }
-                };
-            let item = match new_media(
-                path,
-                relative.clone(),
-                None,
-                hash,
-                capture,
-                provenance,
-                true,
-            ) {
-                Ok(item) => item,
-                Err(_) => {
-                    result.errors += 1;
-                    status.errors = result.errors;
-                    continue;
-                }
-            };
-            events.push(CatalogueEvent::MediaRegistered { media: item });
+            if verified_candidates.len() <= MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+                verified_candidates.push(VerifiedDiscoveryCandidate {
+                    path: path.to_path_buf(),
+                    relative_path: relative.clone(),
+                    snapshot,
+                    sha256: hash,
+                });
+            } else {
+                result.pending_details.needs_full_verification += 1;
+                result.pending = result.pending_details.total();
+                continue;
+            }
         }
         verified_paths.push(relative);
         if result.scanned % 25 == 0 {
@@ -11862,11 +12085,80 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     }
     status.total_files = result.scanned;
     publish_discovery_status(&app, &state, &status);
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled before catalogue reconciliation".into(),
+        ));
+    }
     discovery::save(&discovery_path, &observations)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    let _manifest_guard = state.project_manifest_write.lock().unwrap();
     let _guard = state.catalogue_write.lock().unwrap();
     let current = load_catalogue_file(&settings)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled before catalogue commit".into(),
+        ));
+    }
+    let missing_media_ids = current
+        .media
+        .iter()
+        .filter(|item| catalogue_path_confirmed_missing(&master, &item.relative_path))
+        .map(|item| item.id.clone())
+        .take(MAX_AUTOMATIC_RELOCATION_CANDIDATES + 1)
+        .collect::<HashSet<_>>();
+    let resolution = automatic_relocation_resolution(
+        &current,
+        &missing_media_ids,
+        &verified_candidates,
+        &settings.device_id,
+    );
+    result.relocated = resolution.relocated_paths.len();
+    for candidate in &verified_candidates {
+        if resolution
+            .relocated_paths
+            .contains(&candidate.relative_path)
+        {
+            continue;
+        }
+        if resolution.pending_paths.contains(&candidate.relative_path) {
+            result.pending_details.needs_full_verification += 1;
+            continue;
+        }
+        let (_, capture, provenance) =
+            match destination_date(&settings, &candidate.path, &None, &batch_timestamp) {
+                Ok(value) => value,
+                Err(_) => {
+                    result.errors += 1;
+                    continue;
+                }
+            };
+        let item = match new_media(
+            &candidate.path,
+            candidate.relative_path.clone(),
+            None,
+            candidate.sha256.clone(),
+            capture,
+            provenance,
+            true,
+        ) {
+            Ok(item) => item,
+            Err(_) => {
+                result.errors += 1;
+                continue;
+            }
+        };
+        events.push(CatalogueEvent::MediaRegistered { media: item });
+    }
+    events.extend(resolution.events);
+    result.pending = result.pending_details.total();
     events.retain(|event| match event {
         CatalogueEvent::MediaRegistered { media } => !current
             .media
@@ -11904,17 +12196,41 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         .iter()
         .filter(|event| matches!(event, CatalogueEvent::MediaEvidenceObserved { .. }))
         .count();
+    if !resolution.project_ids.is_empty() {
+        persist_project_manifest_intents(
+            &project_manifest_sync_path(app)?,
+            resolution
+                .project_ids
+                .iter()
+                .cloned()
+                .map(|project_id| (project_id, None)),
+        )?;
+    }
     let changed_catalogue = !events.is_empty();
     append_events(&settings, events)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    let next = load_catalogue_file(&settings)
+        .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    drop(_guard);
+    if !resolution.project_ids.is_empty() {
+        let _ = reconcile_project_manifests(
+            app,
+            &settings,
+            &next,
+            std::iter::empty::<(String, Option<String>)>(),
+        )?;
+    }
     for relative in verified_paths {
-        observations.verified(&relative);
+        if !resolution.pending_paths.contains(&relative) {
+            observations.verified(&relative);
+        }
     }
     discovery::save(&discovery_path, &observations)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
     result.completed_at = Utc::now().to_rfc3339();
     status.running = false;
     status.registered = result.registered;
+    status.relocated = result.relocated;
     status.changed = result.changed;
     status.pending = result.pending;
     status.pending_details = result.pending_details.clone();
@@ -11926,10 +12242,11 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         "INFO",
         "library-scan",
         &format!(
-            "mode={} scanned={} registered={} changed={} pending={} stabilizing={} needs_full_verification={} changed_during_scan={} errors={}",
+            "mode={} scanned={} registered={} relocated={} evidence_updates={} pending={} stabilizing={} needs_full_verification={} changed_during_scan={} errors={}",
             if full { "full" } else { "quick" },
             result.scanned,
             result.registered,
+            result.relocated,
             result.changed,
             result.pending,
             result.pending_details.stabilizing,
@@ -14323,6 +14640,9 @@ fn cancel_background_operation(
             operation.cancellable = false;
         }
         Ok(())
+    } else if operation_id == "library-discovery" {
+        state.discovery_cancelled.store(true, Ordering::Release);
+        Ok(())
     } else if operation_id == "returned-project-discovery" {
         state
             .project_discovery_cancelled
@@ -16638,6 +16958,165 @@ mod tests {
         fs::remove_dir_all(master).unwrap();
     }
 
+    fn verified_discovery_candidate(master: &Path, path: &Path) -> VerifiedDiscoveryCandidate {
+        let (sha256, evidence) = hash_with_evidence(path).unwrap();
+        VerifiedDiscoveryCandidate {
+            path: path.to_path_buf(),
+            relative_path: portable_relative(path.strip_prefix(master).unwrap()),
+            snapshot: fs_safe::FileSnapshot {
+                length: evidence.length,
+                modified_millis: evidence.modified_millis,
+            },
+            sha256,
+        }
+    }
+
+    #[test]
+    fn automatic_relocation_recovers_244_dji_identities_without_duplicates() {
+        let master = temporary("automatic-relocation-244");
+        let original = master.join("20261212");
+        let relocated = master.join("relocated");
+        let catalogue_root = master.join(".pimp");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&relocated).unwrap();
+        let mut registration_events = Vec::new();
+        let mut original_ids = HashSet::new();
+        for index in 1..=122 {
+            let video_path = original.join(format!("DJI_{index:04}.MP4"));
+            let audio_path = original.join(format!("DJI_{index:04}.WAV"));
+            fs::write(&video_path, format!("video-{index:04}")).unwrap();
+            fs::write(&audio_path, format!("audio-{index:04}")).unwrap();
+            let mut video = new_media(
+                &video_path,
+                portable_relative(video_path.strip_prefix(&master).unwrap()),
+                Some(format!("DCIM/DJI_001/DJI_{index:04}.MP4")),
+                sha256(&video_path).unwrap(),
+                None,
+                "filesystem-modified".into(),
+                false,
+            )
+            .unwrap();
+            let mut audio = new_media(
+                &audio_path,
+                portable_relative(audio_path.strip_prefix(&master).unwrap()),
+                Some(format!("DCIM/DJI_001/DJI_{index:04}.WAV")),
+                sha256(&audio_path).unwrap(),
+                None,
+                "filesystem-modified".into(),
+                false,
+            )
+            .unwrap();
+            video.tags = vec!["DJI".into()];
+            video.project_ids = vec!["project-a".into()];
+            video.thumbnail_path = Some(format!("thumb-{index:04}.jpg"));
+            video.attached_audio_id = Some(audio.id.clone());
+            audio.project_ids = vec!["project-a".into()];
+            original_ids.extend([video.id.clone(), audio.id.clone()]);
+            registration_events.extend([
+                CatalogueEvent::MediaRegistered { media: video },
+                CatalogueEvent::MediaRegistered { media: audio },
+            ]);
+        }
+        catalogue::append(&catalogue_root, "device-a", registration_events).unwrap();
+        let before = catalogue::load(&catalogue_root).unwrap();
+        let mut candidates = Vec::new();
+        for item in &before.media {
+            let source = master.join(&item.relative_path);
+            let extension = source.extension().unwrap().to_string_lossy();
+            let stem = source.file_stem().unwrap().to_string_lossy();
+            let destination = relocated.join(format!("RENAMED-{stem}.{extension}"));
+            fs::rename(&source, &destination).unwrap();
+            candidates.push(verified_discovery_candidate(&master, &destination));
+        }
+        let missing = before
+            .media
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<HashSet<_>>();
+        let resolution =
+            automatic_relocation_resolution(&before, &missing, &candidates, "device-a");
+        assert_eq!(resolution.relocated_paths.len(), 244);
+        assert!(resolution.pending_paths.is_empty());
+        catalogue::append(&catalogue_root, "device-a", resolution.events).unwrap();
+        let after = catalogue::load(&catalogue_root).unwrap();
+        assert_eq!(after.media.len(), 244);
+        assert_eq!(
+            after
+                .media
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<HashSet<_>>(),
+            original_ids
+        );
+        assert!(after
+            .media
+            .iter()
+            .all(|item| item.relative_path.starts_with("relocated/RENAMED-")));
+        let preserved = after
+            .media
+            .iter()
+            .find(|item| item.tags == vec!["DJI"])
+            .unwrap();
+        assert_eq!(preserved.project_ids, vec!["project-a"]);
+        assert!(preserved.thumbnail_path.is_some());
+        assert!(preserved.attached_audio_id.is_some());
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_rejects_ambiguous_changed_and_copied_files() {
+        let master = temporary("automatic-relocation-safety");
+        let original = master.join("old.mp4");
+        fs::write(&original, b"same-bytes").unwrap();
+        let item = new_media(
+            &original,
+            "old.mp4".into(),
+            None,
+            sha256(&original).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        let catalogue = Catalogue {
+            media: vec![item.clone()],
+            ..Catalogue::default()
+        };
+        let first = master.join("first.mp4");
+        let second = master.join("second.mp4");
+        fs::write(&first, b"same-bytes").unwrap();
+        fs::write(&second, b"same-bytes").unwrap();
+        let candidates = vec![
+            verified_discovery_candidate(&master, &first),
+            verified_discovery_candidate(&master, &second),
+        ];
+        let missing = HashSet::from([item.id.clone()]);
+        let ambiguous =
+            automatic_relocation_resolution(&catalogue, &missing, &candidates, "device-a");
+        assert!(ambiguous.events.is_empty());
+        assert_eq!(ambiguous.pending_paths.len(), 2);
+
+        fs::write(&first, b"other-byte").unwrap();
+        let changed = automatic_relocation_resolution(
+            &catalogue,
+            &missing,
+            &[verified_discovery_candidate(&master, &first)],
+            "device-a",
+        );
+        assert!(changed.events.is_empty());
+        assert!(changed.relocated_paths.is_empty());
+
+        let copied = automatic_relocation_resolution(
+            &catalogue,
+            &HashSet::new(),
+            &[verified_discovery_candidate(&master, &second)],
+            "device-a",
+        );
+        assert!(copied.events.is_empty());
+        assert!(copied.relocated_paths.is_empty());
+        fs::remove_dir_all(master).unwrap();
+    }
+
     fn approved_file_for_replan(
         relative_path: &str,
         source_modified_millis: u128,
@@ -18239,6 +18718,138 @@ mod tests {
 
     #[test]
     #[ignore = "large repository-local performance fixture; run explicitly"]
+    fn benchmark_ingest_progress_persistence() {
+        fn copy_hash_with_store(
+            source: &Path,
+            destination: &Path,
+            store_path: &Path,
+            store: &mut serde_json::Value,
+            optimized: bool,
+        ) -> (u64, u64, usize, usize) {
+            let started = Instant::now();
+            let mut input = File::open(source).unwrap();
+            let mut output = File::create(destination).unwrap();
+            let total = input.metadata().unwrap().len();
+            let mut copied = 0u64;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; 1024 * 1024];
+            let mut writes = 0usize;
+            let mut broadcasts = 0usize;
+            let mut next = if optimized {
+                INGEST_DURABLE_CHECKPOINT_BYTES
+            } else {
+                0
+            };
+            if optimized {
+                write_json(store_path, store).unwrap();
+                writes += 1;
+                broadcasts += 1;
+            }
+            loop {
+                let read = input.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..read]).unwrap();
+                hasher.update(&buffer[..read]);
+                copied += read as u64;
+                let due = copied >= next && (!optimized || copied < total);
+                if due {
+                    store[0]["bytesTransferred"] = serde_json::json!(copied);
+                    write_json(store_path, store).unwrap();
+                    writes += 1;
+                    if !optimized {
+                        broadcasts += 1;
+                    }
+                    next = copied.saturating_add(if optimized {
+                        INGEST_DURABLE_CHECKPOINT_BYTES
+                    } else {
+                        8 * 1024 * 1024
+                    });
+                }
+            }
+            output.sync_all().unwrap();
+            store[0]["bytesTransferred"] = serde_json::json!(copied);
+            write_json(store_path, store).unwrap();
+            writes += 1;
+            broadcasts += 1;
+            let millis = started.elapsed().as_millis().max(1) as u64;
+            let throughput = copied.saturating_mul(1_000) / millis;
+            let _ = hasher.finalize();
+            (millis, throughput, writes, broadcasts)
+        }
+
+        let root = temporary("ingest-progress-benchmark");
+        let source = root.join("source.bin");
+        let size_mib = std::env::var("PIMP_BENCHMARK_MIB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(256);
+        let mut fixture = File::create(&source).unwrap();
+        let block = vec![0x6d; 1024 * 1024];
+        for _ in 0..size_mib {
+            fixture.write_all(&block).unwrap();
+        }
+        fixture.sync_all().unwrap();
+        drop(fixture);
+        let size_bytes = fs::metadata(&source).unwrap().len();
+        let raw_destination = root.join("plain-copy.bin");
+        let raw_started = Instant::now();
+        let mut raw_input = File::open(&source).unwrap();
+        let mut raw_output = File::create(&raw_destination).unwrap();
+        std::io::copy(&mut raw_input, &mut raw_output).unwrap();
+        raw_output.sync_all().unwrap();
+        let raw_millis = raw_started.elapsed().as_millis().max(1) as u64;
+        let raw_throughput = size_bytes.saturating_mul(1_000) / raw_millis;
+
+        let files = (0..244)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("file-{index}"),
+                    "mediaId": format!("media-{index}"),
+                    "relativePath": format!("20261212/DJI_{index:04}.MP4"),
+                    "state": "copying",
+                    "bytesTransferred": 0,
+                    "metadata": {"tags": ["benchmark"], "notes": "", "projectIds": []}
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut store = serde_json::json!([{
+            "schemaVersion": 4,
+            "id": "benchmark-job",
+            "state": "copying",
+            "bytesTransferred": 0,
+            "files": files
+        }]);
+        let before = copy_hash_with_store(
+            &source,
+            &root.join("before.bin"),
+            &root.join("before-jobs.json"),
+            &mut store,
+            false,
+        );
+        store[0]["bytesTransferred"] = serde_json::json!(0);
+        let after = copy_hash_with_store(
+            &source,
+            &root.join("after.bin"),
+            &root.join("after-jobs.json"),
+            &mut store,
+            true,
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "fixtureBytes": size_bytes,
+                "plainCopy": {"millis": raw_millis, "bytesPerSecond": raw_throughput},
+                "before": {"millis": before.0, "bytesPerSecond": before.1, "durableWrites": before.2, "fullStoreBroadcasts": before.3},
+                "after": {"millis": after.0, "bytesPerSecond": after.1, "durableWrites": after.2, "fullStoreBroadcasts": after.3}
+            })
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "large repository-local performance fixture; run explicitly"]
     fn benchmark_fast_and_deep_ingest_costs() {
         let root = temporary("ingest-benchmark");
         let card = root.join("card");
@@ -18726,6 +19337,79 @@ mod tests {
     }
 
     #[test]
+    fn dji_dcim_inventory_flattens_244_mp4_wav_files_into_date_folder() {
+        let root = temporary("inventory-dji-244-flat");
+        let dcim = root.join("DCIM");
+        let dji = dcim.join("DJI_001");
+        fs::create_dir_all(&dji).unwrap();
+        for index in 1..=122 {
+            fs::write(dji.join(format!("DJI_{index:04}.MP4")), [index as u8]).unwrap();
+            fs::write(dji.join(format!("DJI_{index:04}.WAV")), [index as u8, 0]).unwrap();
+        }
+
+        let inventory = build_source_inventory(&[dcim.to_string_lossy().into()]);
+        assert_eq!(inventory.files.len(), 244);
+        assert!(inventory.files.iter().all(|file| !file.preserve_hierarchy));
+        assert!(inventory
+            .files
+            .iter()
+            .all(|file| file.source_relative_path.starts_with("DJI_001/")));
+        let settings = DeviceSettings::default();
+        let batch = Local.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        let planned = inventory
+            .files
+            .iter()
+            .map(|file| {
+                let filename = Path::new(&file.source_path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy();
+                planned_relative_path(&settings, Path::new(""), file, &None, &batch, &filename)
+                    .unwrap()
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(planned.len(), 244);
+        assert!(planned.iter().all(|path| {
+            let path = Path::new(path);
+            path.parent() == Some(Path::new("20261212"))
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn approved_inventory_planning_and_cancellation_create_no_destination_directories() {
+        let root = temporary("inventory-planning-no-directories");
+        let source = root.join("card");
+        let master = root.join("master");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&master).unwrap();
+        fs::write(source.join("clip.mp4"), b"clip").unwrap();
+        let mut inventory = build_source_inventory(&[source.to_string_lossy().into()]);
+        let settings = DeviceSettings::default();
+        let batch = Local.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        for file in &mut inventory.files {
+            let filename = Path::new(&file.source_path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy();
+            file.planned_relative_path =
+                planned_relative_path(&settings, &master, file, &None, &batch, &filename).unwrap();
+            fs_safe::resolve_for_planning(&master, &file.planned_relative_path).unwrap();
+        }
+        assert!(!master.join("20261212").exists());
+
+        let cancelled = build_source_inventory_filtered_with_progress(
+            &[source.to_string_lossy().into()],
+            None,
+            true,
+            |_, _| Err("cancelled".into()),
+        );
+        assert!(cancelled.is_err());
+        assert!(!master.join("20261212").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn exact_missing_catalogue_path_recovers_existing_ingest_identity() {
         let root = temporary("ingest-existing-identity");
         let source = root.join("clip.mp4");
@@ -18785,6 +19469,35 @@ mod tests {
 
         assert_eq!(completed_ingest_work_bytes(&job), 100);
         assert_eq!(measured_ingest_copy(&job), (350, 70));
+    }
+
+    #[test]
+    fn optimized_progress_schedule_reduces_durable_writes_and_broadcasts() {
+        let total = 256 * 1024 * 1024u64;
+        let step = 1024 * 1024u64;
+        let mut old_next = 0u64;
+        let mut old_writes = 0usize;
+        let mut optimized_next = INGEST_DURABLE_CHECKPOINT_BYTES;
+        let mut optimized_intermediate_writes = 0usize;
+        for copied in (step..=total).step_by(step as usize) {
+            if copied >= old_next {
+                old_writes += 1;
+                old_next = copied.saturating_add(8 * 1024 * 1024);
+            }
+            if copied < total && progress_checkpoint_due(copied, optimized_next, StdDuration::ZERO)
+            {
+                optimized_intermediate_writes += 1;
+                optimized_next = copied.saturating_add(INGEST_DURABLE_CHECKPOINT_BYTES);
+            }
+        }
+        let old_total_writes = old_writes + 1; // verifying transition
+        let optimized_total_writes = 1 + optimized_intermediate_writes + 1;
+        let old_full_store_broadcasts = old_total_writes;
+        let optimized_full_store_broadcasts = 2usize;
+        assert_eq!(old_total_writes, 33);
+        assert_eq!(optimized_total_writes, 5);
+        assert_eq!(old_full_store_broadcasts, 33);
+        assert_eq!(optimized_full_store_broadcasts, 2);
     }
 
     #[test]

@@ -57,6 +57,32 @@ describe('ingest progress', () => {
     expect(measuredIngestThroughput(value)).toBe(2_000);
   });
 
+  it('does not fabricate throughput for a zero-duration copy', () => {
+    const value = job('completed');
+    value.files = [
+      {
+        id: 'file-zero',
+        mediaId: 'media-zero',
+        sourcePath: 'source',
+        destinationPath: 'destination',
+        relativePath: '20261212/clip.mp4',
+        originalFilename: 'clip.mp4',
+        sizeBytes: 100,
+        bytesTransferred: 100,
+        state: 'completed',
+        metadata: {
+          tags: [],
+          projectIds: [],
+          notes: '',
+          favourite: false,
+        },
+        destinationBytesWritten: 100,
+        copyDurationMillis: 0,
+      },
+    ];
+    expect(measuredIngestThroughput(value)).toBeUndefined();
+  });
+
   it('drops transient progress after its durable job becomes terminal', () => {
     expect(hasActiveProgressJob(progress, [job('copying')])).toBe(true);
     expect(hasActiveProgressJob(progress, [job('completed')])).toBe(false);
