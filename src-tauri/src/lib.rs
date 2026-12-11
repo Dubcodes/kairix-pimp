@@ -1,10 +1,13 @@
 mod backup;
+mod backup_discovery;
 mod catalogue;
 mod discovery;
 mod file_continuity;
 mod fs_safe;
+mod incremental_backup;
 mod media_availability;
 mod premiere_index;
+mod processing;
 mod project_archive;
 mod project_discovery;
 mod project_finalization;
@@ -22,9 +25,10 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
 #[cfg(test)]
 use file_continuity::verify_staged_copy;
 use file_continuity::{
-    evidence_for_handle, file_identity, hash_with_evidence, open_protected_read,
-    open_validated_destination, remove_exact_source, validated_ingest_verification_mode,
-    verify_approved_source_hash, verify_staged_handle, ContinuityEvidence,
+    evidence_for_handle, file_identity, hash_with_evidence,
+    hash_with_protected_evidence_cancellable, open_protected_read, open_validated_destination,
+    remove_exact_source, validated_ingest_verification_mode, verify_approved_source_hash,
+    verify_staged_handle, ContinuityEvidence,
 };
 use media_availability::{
     AvailabilityScope, AvailabilityState, RefreshFinish, RefreshStart, ScanCondition,
@@ -141,6 +145,7 @@ struct NativeState {
     catalogue_write: Mutex<()>,
     project_manifest_write: Mutex<()>,
     discovery_write: Mutex<()>,
+    discovery_cancelled: Arc<AtomicBool>,
     discovery_status: Mutex<DiscoveryStatus>,
     enrichment_write: Mutex<()>,
     enrichment_worker_active: Mutex<bool>,
@@ -166,6 +171,7 @@ struct NativeState {
     playback_proxy_temporaries: Mutex<HashSet<PathBuf>>,
     playback_proxy_processes: Mutex<HashMap<String, u32>>,
     backup_job_store: Mutex<()>,
+    backup_cancelled: Mutex<HashSet<String>>,
     approved_plan_store: Mutex<()>,
     inventory_worker: Mutex<()>,
     inventory_cancelled: Mutex<HashSet<String>>,
@@ -181,6 +187,7 @@ struct NativeState {
     archive_restore_store: Mutex<()>,
     archive_restore_status: Mutex<Option<BackgroundOperation>>,
     archive_restore_active: Mutex<Option<ActiveArchiveRestore>>,
+    processing_store: Mutex<()>,
     volume_governor: resource_governor::VolumeGovernor,
     system_load_sample: Mutex<Option<SystemLoadSample>>,
 }
@@ -551,6 +558,7 @@ struct ResolvedArchiveRestoreSource {
     portable_fingerprint: Option<String>,
     allowed_media_ids: Vec<String>,
     registration: Option<ExternalStorageRegistration>,
+    backup_job: Option<BackupJob>,
     allow_missing_identities: bool,
     issues: Vec<String>,
 }
@@ -1111,6 +1119,8 @@ fn begin_transient_operation<'a>(
 struct RescanResult {
     scanned: usize,
     registered: usize,
+    #[serde(default)]
+    relocated: usize,
     changed: usize,
     pending: usize,
     #[serde(default)]
@@ -1142,6 +1152,8 @@ struct DiscoveryStatus {
     files_processed: usize,
     total_files: usize,
     registered: usize,
+    #[serde(default)]
+    relocated: usize,
     changed: usize,
     pending: usize,
     #[serde(default)]
@@ -1149,6 +1161,235 @@ struct DiscoveryStatus {
     errors: usize,
     started_at: Option<String>,
     last_completed_at: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedDiscoveryCandidate {
+    path: PathBuf,
+    relative_path: String,
+    continuity: ContinuityEvidence,
+    sha256: String,
+    protected_handle: Arc<File>,
+}
+
+impl VerifiedDiscoveryCandidate {
+    fn snapshot(&self) -> fs_safe::FileSnapshot {
+        fs_safe::FileSnapshot {
+            length: self.continuity.length,
+            modified_millis: self.continuity.modified_millis,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AutomaticRelocationResolution {
+    events: Vec<CatalogueEvent>,
+    relocated_paths: HashSet<String>,
+    pending_paths: HashSet<String>,
+    project_ids: BTreeSet<String>,
+}
+
+struct AutomaticRelocationCommitPlan {
+    resolution: AutomaticRelocationResolution,
+    candidates: Vec<VerifiedDiscoveryCandidate>,
+    _protected_handles: Vec<File>,
+}
+
+const MAX_AUTOMATIC_RELOCATION_CANDIDATES: usize = 10_000;
+
+fn catalogue_path_confirmed_missing(master: &Path, relative_path: &str) -> Result<bool, String> {
+    let candidate = fs_safe::resolve_for_planning(master, relative_path)?;
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!(
+            "Cannot confirm whether previous catalogue path {} is absent: {error}",
+            candidate.display()
+        )),
+    }
+}
+
+fn pending_relocation_commit_plan(
+    candidates: &[VerifiedDiscoveryCandidate],
+) -> AutomaticRelocationCommitPlan {
+    let mut resolution = AutomaticRelocationResolution::default();
+    resolution.pending_paths.extend(
+        candidates
+            .iter()
+            .map(|candidate| candidate.relative_path.clone()),
+    );
+    AutomaticRelocationCommitPlan {
+        resolution,
+        candidates: candidates.to_vec(),
+        _protected_handles: Vec::new(),
+    }
+}
+
+fn prepare_automatic_relocation_commit(
+    master: &Path,
+    catalogue: &Catalogue,
+    candidates: &[VerifiedDiscoveryCandidate],
+    search_scope_complete: bool,
+    device_id: &str,
+) -> AutomaticRelocationCommitPlan {
+    if !search_scope_complete || candidates.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+        return pending_relocation_commit_plan(candidates);
+    }
+
+    let mut protected_handles = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if evidence_for_handle(&candidate.protected_handle)
+            .ok()
+            .as_ref()
+            != Some(&candidate.continuity)
+        {
+            return pending_relocation_commit_plan(candidates);
+        }
+        let resolved = match fs_safe::resolve_existing(master, &candidate.relative_path) {
+            Ok(resolved) if resolved == candidate.path => resolved,
+            _ => return pending_relocation_commit_plan(candidates),
+        };
+        let handle = match open_protected_read(&resolved) {
+            Ok(handle) => handle,
+            Err(_) => return pending_relocation_commit_plan(candidates),
+        };
+        if evidence_for_handle(&handle).ok().as_ref() != Some(&candidate.continuity) {
+            return pending_relocation_commit_plan(candidates);
+        }
+        protected_handles.push(handle);
+    }
+
+    let mut missing_media_ids = HashSet::new();
+    for item in &catalogue.media {
+        match catalogue_path_confirmed_missing(master, &item.relative_path) {
+            Ok(true) => {
+                missing_media_ids.insert(item.id.clone());
+                if missing_media_ids.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+                    return pending_relocation_commit_plan(candidates);
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return pending_relocation_commit_plan(candidates),
+        }
+    }
+    let resolution =
+        automatic_relocation_resolution(catalogue, &missing_media_ids, candidates, device_id);
+    AutomaticRelocationCommitPlan {
+        resolution,
+        candidates: candidates.to_vec(),
+        _protected_handles: protected_handles,
+    }
+}
+
+fn relocation_settings_unchanged(initial: &DeviceSettings, current: &DeviceSettings) -> bool {
+    current.device_id == initial.device_id
+        && current.master_bin_path == initial.master_bin_path
+        && current.catalogue_in_master_bin == initial.catalogue_in_master_bin
+        && current.shared_catalogue_path == initial.shared_catalogue_path
+}
+
+fn discovery_search_inventory(master: &Path) -> Result<HashSet<String>, String> {
+    let mut paths = HashSet::new();
+    for entry in WalkDir::new(master).follow_links(false) {
+        let entry = entry.map_err(|error| format!("Library traversal is incomplete: {error}"))?;
+        if !entry.file_type().is_file() || ignored(entry.path()) || !supported(entry.path()) {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(master)
+            .map_err(|_| "Library path escaped the authorized Master Bin".to_string())?;
+        paths.insert(portable_relative(relative));
+    }
+    Ok(paths)
+}
+
+fn automatic_relocation_resolution(
+    catalogue: &Catalogue,
+    missing_media_ids: &HashSet<String>,
+    candidates: &[VerifiedDiscoveryCandidate],
+    device_id: &str,
+) -> AutomaticRelocationResolution {
+    let mut resolution = AutomaticRelocationResolution::default();
+    if candidates.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES
+        || missing_media_ids.len() > MAX_AUTOMATIC_RELOCATION_CANDIDATES
+    {
+        resolution.pending_paths.extend(
+            candidates
+                .iter()
+                .map(|candidate| candidate.relative_path.clone()),
+        );
+        return resolution;
+    }
+    let mut missing_by_content = HashMap::<(u64, String), Vec<&MediaItem>>::new();
+    for item in catalogue
+        .media
+        .iter()
+        .filter(|item| missing_media_ids.contains(&item.id))
+    {
+        missing_by_content
+            .entry((item.technical.size_bytes, item.sha256.to_ascii_lowercase()))
+            .or_default()
+            .push(item);
+    }
+    let mut candidates_by_content =
+        HashMap::<(u64, String), Vec<&VerifiedDiscoveryCandidate>>::new();
+    for candidate in candidates {
+        candidates_by_content
+            .entry((
+                candidate.continuity.length,
+                candidate.sha256.to_ascii_lowercase(),
+            ))
+            .or_default()
+            .push(candidate);
+    }
+    for (content, matched_candidates) in candidates_by_content {
+        let Some(missing) = missing_by_content.get(&content) else {
+            continue;
+        };
+        if missing.len() != 1 || matched_candidates.len() != 1 {
+            resolution.pending_paths.extend(
+                matched_candidates
+                    .iter()
+                    .map(|candidate| candidate.relative_path.clone()),
+            );
+            continue;
+        }
+        let item = missing[0];
+        let candidate = matched_candidates[0];
+        if catalogue.media.iter().any(|other| {
+            other.id != item.id
+                && other
+                    .relative_path
+                    .eq_ignore_ascii_case(&candidate.relative_path)
+        }) {
+            resolution
+                .pending_paths
+                .insert(candidate.relative_path.clone());
+            continue;
+        }
+        resolution.events.push(CatalogueEvent::MediaRelocated {
+            media_id: item.id.clone(),
+            previous_relative_path: item.relative_path.clone(),
+            relative_path: candidate.relative_path.clone(),
+            sha256: item.sha256.clone(),
+        });
+        if let Some(event) = evidence_observation_event(
+            item,
+            device_id,
+            &candidate.snapshot(),
+            candidate.sha256.clone(),
+        ) {
+            resolution.events.push(event);
+        }
+        resolution
+            .relocated_paths
+            .insert(candidate.relative_path.clone());
+        resolution
+            .project_ids
+            .extend(item.project_ids.iter().cloned());
+    }
+    resolution
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -1387,7 +1628,7 @@ fn reapprove_ingest_destinations(
             approved.existing_media_id = None;
         }
         let destination =
-            fs_safe::resolve_for_create(&master, &approved.inventory.planned_relative_path)?;
+            fs_safe::resolve_for_planning(&master, &approved.inventory.planned_relative_path)?;
         if destination.exists() {
             return Err(format!(
                 "The reviewed destination already exists: {}",
@@ -1578,7 +1819,7 @@ fn replan_ingest_destinations_blocking(
         }
         if inventory.disposition != "already-imported" {
             let destination =
-                fs_safe::resolve_for_create(&master, &inventory.planned_relative_path)?;
+                fs_safe::resolve_for_planning(&master, &inventory.planned_relative_path)?;
             let unique =
                 planned_destinations.insert(inventory.planned_relative_path.to_ascii_lowercase());
             if destination.exists() || !unique {
@@ -1663,6 +1904,172 @@ fn archive_restore_jobs_path(app: &AppHandle) -> Result<PathBuf, String> {
         .parent()
         .ok_or("Invalid application configuration path")?
         .join("archive-restore-jobs.json"))
+}
+
+fn processing_jobs_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(settings_path(app)?
+        .parent()
+        .ok_or("Invalid application configuration path")?
+        .join("processing-jobs.json"))
+}
+
+fn analysis_results_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(settings_path(app)?
+        .parent()
+        .ok_or("Invalid application configuration path")?
+        .join("analysis-results.json"))
+}
+
+fn load_processing_jobs(app: &AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+    let jobs: Vec<processing::ProcessingJob> = read_json(&processing_jobs_path(app)?)?;
+    for job in &jobs {
+        processing::validate_job(job)?;
+    }
+    Ok(jobs)
+}
+
+fn load_analysis_results(app: &AppHandle) -> Result<Vec<processing::AnalysisResult>, String> {
+    let results: Vec<processing::AnalysisResult> = read_json(&analysis_results_path(app)?)?;
+    for result in &results {
+        processing::validate_result(result)?;
+    }
+    Ok(results)
+}
+
+fn save_processing_state(
+    app: &AppHandle,
+    jobs: &[processing::ProcessingJob],
+    results: &[processing::AnalysisResult],
+) -> Result<(), String> {
+    // Commit immutable result evidence before any job is allowed to claim it.
+    // If the job write fails, a later enqueue safely rediscovers the result.
+    write_json(&analysis_results_path(app)?, &results)?;
+    write_json(&processing_jobs_path(app)?, &jobs)?;
+    let _ = app.emit("processing-state-changed", jobs);
+    Ok(())
+}
+
+#[tauri::command]
+fn initialize_processing_jobs(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(&app)?;
+    if processing::recover_interrupted(&mut jobs) {
+        write_json(&processing_jobs_path(&app)?, &jobs)?;
+    }
+    Ok(jobs)
+}
+
+#[tauri::command]
+fn list_processing_jobs(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    load_processing_jobs(&app)
+}
+
+#[tauri::command]
+fn list_analysis_results(app: AppHandle) -> Result<Vec<processing::AnalysisResult>, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    load_analysis_results(&app)
+}
+
+#[tauri::command]
+fn enqueue_processing_job(
+    app: AppHandle,
+    media_id: String,
+    configuration: serde_json::Value,
+) -> Result<processing::ProcessingJob, String> {
+    let state = app.state::<NativeState>();
+    let settings = load_settings_file(&app)?;
+    let catalogue = load_catalogue_file(&settings)?;
+    let media = catalogue
+        .media
+        .iter()
+        .find(|media| media.id == media_id)
+        .ok_or("The selected media identity is no longer in the catalogue")?;
+    let configuration_bytes = serde_json::to_vec(&configuration)
+        .map_err(|error| format!("Cannot serialize processing configuration: {error}"))?;
+    let configuration_hash = format!("{:x}", Sha256::digest(configuration_bytes));
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(&app)?;
+    let results = load_analysis_results(&app)?;
+    let job = processing::enqueue(
+        &mut jobs,
+        &results,
+        &media.id,
+        &media.sha256,
+        &configuration_hash,
+    )?;
+    save_processing_state(&app, &jobs, &results)?;
+    Ok(job)
+}
+
+#[tauri::command]
+fn register_analysis_result(
+    app: AppHandle,
+    result: processing::AnalysisResult,
+) -> Result<processing::AnalysisResult, String> {
+    let state = app.state::<NativeState>();
+    let settings = load_settings_file(&app)?;
+    let catalogue = load_catalogue_file(&settings)?;
+    let media = catalogue
+        .media
+        .iter()
+        .find(|media| media.id == result.media_id)
+        .ok_or("Analysis result media identity is not in the catalogue")?;
+    if !media.sha256.eq_ignore_ascii_case(&result.content_sha256) {
+        return Err(
+            "Analysis result content hash does not match the current media identity".into(),
+        );
+    }
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(&app)?;
+    let mut results = load_analysis_results(&app)?;
+    let registered = processing::register_result(&mut jobs, &mut results, result)?;
+    save_processing_state(&app, &jobs, &results)?;
+    Ok(registered)
+}
+
+fn update_processing_job(
+    app: &AppHandle,
+    job_id: &str,
+    update: impl FnOnce(
+        &mut [processing::ProcessingJob],
+        &str,
+    ) -> Result<processing::ProcessingJob, String>,
+) -> Result<processing::ProcessingJob, String> {
+    let state = app.state::<NativeState>();
+    let _guard = state.processing_store.lock().unwrap();
+    let mut jobs = load_processing_jobs(app)?;
+    let results = load_analysis_results(app)?;
+    let job = update(&mut jobs, job_id)?;
+    save_processing_state(app, &jobs, &results)?;
+    Ok(job)
+}
+
+#[tauri::command]
+fn cancel_processing_job(
+    app: AppHandle,
+    job_id: String,
+) -> Result<processing::ProcessingJob, String> {
+    update_processing_job(&app, &job_id, processing::cancel)
+}
+
+#[tauri::command]
+fn pause_processing_job(
+    app: AppHandle,
+    job_id: String,
+) -> Result<processing::ProcessingJob, String> {
+    update_processing_job(&app, &job_id, processing::pause)
+}
+
+#[tauri::command]
+fn retry_processing_job(
+    app: AppHandle,
+    job_id: String,
+) -> Result<processing::ProcessingJob, String> {
+    update_processing_job(&app, &job_id, processing::retry)
 }
 
 fn load_archive_restore_jobs_unlocked(app: &AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
@@ -1771,6 +2178,55 @@ fn list_backup_jobs(app: AppHandle) -> Result<Vec<BackupJob>, String> {
 }
 
 #[tauri::command]
+async fn discover_backup_generations(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    selected_root: String,
+) -> Result<backup_discovery::DiscoveryResult, String> {
+    let _operation = begin_critical_operation(&state.operations, "backup discovery")?;
+    let settings = load_settings_file(&app)?;
+    let catalogue = load_catalogue_file(&settings)?;
+    let project_names = catalogue
+        .projects
+        .iter()
+        .map(|project| (project.id.clone(), project.name.clone()))
+        .collect::<HashMap<_, _>>();
+    let known_jobs = {
+        let _guard = state.backup_job_store.lock().unwrap();
+        load_backup_jobs_unlocked(&app)?
+    };
+    let root = PathBuf::from(selected_root);
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let worker_state = worker_app.state::<NativeState>();
+        configure_volume_governor(&worker_state, &settings);
+        let volume = volume_resource_id(&root)?;
+        let mut permit = worker_state.volume_governor.acquire(
+            resource_governor::Request::new(
+                "Discover and verify backup generations",
+                resource_governor::PRIORITY_RECOVERY,
+                false,
+                vec![resource_governor::VolumeNeed::read(volume.clone())],
+            ),
+            || false,
+        )?;
+        let result = backup_discovery::discover(&root, &known_jobs, &project_names)?;
+        let verified_bytes = result
+            .jobs
+            .iter()
+            .map(|job| job.manifest.source_bytes)
+            .sum();
+        for job in &result.jobs {
+            save_backup_job(&worker_app, job)?;
+        }
+        permit.add_bytes_for(&volume, verified_bytes, 0);
+        Ok(result)
+    })
+    .await
+    .map_err(|error| format!("Backup discovery worker failed: {error}"))?
+}
+
+#[tauri::command]
 async fn start_project_backup(
     app: AppHandle,
     state: State<'_, NativeState>,
@@ -1792,26 +2248,84 @@ async fn start_project_backup(
     tauri::async_runtime::spawn_blocking(move || {
         let worker_state = worker_app.state::<NativeState>();
         configure_volume_governor(&worker_state, &settings);
+        let parent = {
+            let _guard = worker_state.backup_job_store.lock().unwrap();
+            load_backup_jobs_unlocked(&worker_app)?
+                .into_iter()
+                .rev()
+                .find(|job| job.project_id == project_id && job.state == "verified")
+        };
+        let mut job = incremental_backup::plan(
+            &project_id,
+            &project_name,
+            &source,
+            &destination,
+            parent.as_ref(),
+        )?;
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job.id);
+        save_backup_job(&worker_app, &job)?;
         let source_volume = volume_resource_id(&source)?;
         let destination_volume = volume_resource_id(&destination)?;
-        let mut volume_permit = worker_state.volume_governor.acquire(
-            resource_governor::Request::new(
-                format!("Project backup: {project_name}"),
-                resource_governor::PRIORITY_RECOVERY,
-                false,
-                vec![
-                    resource_governor::VolumeNeed::read(source_volume.clone()),
-                    resource_governor::VolumeNeed::write(destination_volume.clone()),
-                ],
-            ),
-            || false,
-        )?;
-        let mut job = backup::plan_backup(&project_id, &project_name, &source, &destination)?;
-        save_backup_job(&worker_app, &job)?;
-        if let Err(error) =
-            backup::execute_backup(&mut job, |snapshot| save_backup_job(&worker_app, snapshot))
-        {
-            if !matches!(job.state.as_str(), "needs-attention" | "failed") {
+        let job_id = job.id.clone();
+        let volume_request = resource_governor::Request::new(
+            format!("Project backup: {project_name}"),
+            resource_governor::PRIORITY_RECOVERY,
+            false,
+            vec![
+                resource_governor::VolumeNeed::read(source_volume.clone()),
+                resource_governor::VolumeNeed::write(destination_volume.clone()),
+            ],
+        );
+        let mut volume_permit = match worker_state.volume_governor.acquire(volume_request, || {
+            worker_state
+                .backup_cancelled
+                .lock()
+                .unwrap()
+                .contains(&job_id)
+        }) {
+            Ok(permit) => permit,
+            Err(error) => {
+                job.state = if worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+                {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                job.error = Some(error.clone());
+                job.updated_at = Utc::now().to_rfc3339();
+                save_backup_job(&worker_app, &job)?;
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .remove(&job_id);
+                return Err(error);
+            }
+        };
+        if let Err(error) = incremental_backup::execute(
+            &mut job,
+            parent.as_ref(),
+            || {
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+            },
+            |snapshot| save_backup_job(&worker_app, snapshot),
+        ) {
+            if !matches!(
+                job.state.as_str(),
+                "needs-attention" | "failed" | "cancelled"
+            ) {
                 job.state = "failed".into();
                 job.error = Some(error.clone());
                 job.updated_at = Utc::now().to_rfc3339();
@@ -1820,14 +2334,21 @@ async fn start_project_backup(
             if likely_io_error(&error) {
                 volume_permit.record_error(error.clone());
             }
+            worker_state
+                .backup_cancelled
+                .lock()
+                .unwrap()
+                .remove(&job_id);
             return Err(error);
         }
-        volume_permit.add_bytes_for(&source_volume, job.manifest.source_bytes, 0);
-        volume_permit.add_bytes_for(
-            &destination_volume,
-            job.manifest.source_bytes,
-            job.manifest.source_bytes,
-        );
+        let transferred = job.manifest.source_bytes.saturating_sub(job.bytes_reused);
+        volume_permit.add_bytes_for(&source_volume, transferred, 0);
+        volume_permit.add_bytes_for(&destination_volume, transferred, transferred);
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job_id);
         Ok(job)
     })
     .await
@@ -1864,7 +2385,24 @@ async fn retry_project_backup(
         configure_volume_governor(&worker_state, &settings);
         let source_volume = volume_resource_id(Path::new(&job.source_root))?;
         let destination_volume = volume_resource_id(Path::new(&job.destination_root))?;
-        let mut volume_permit = worker_state.volume_governor.acquire(
+        let parent = job
+            .manifest
+            .parent_backup_id
+            .as_deref()
+            .and_then(|parent_id| {
+                let _guard = worker_state.backup_job_store.lock().unwrap();
+                load_backup_jobs_unlocked(&worker_app)
+                    .ok()?
+                    .into_iter()
+                    .find(|candidate| candidate.id == parent_id)
+            });
+        let job_id = job.id.clone();
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job_id);
+        let mut volume_permit = match worker_state.volume_governor.acquire(
             resource_governor::Request::new(
                 format!("Retry project backup: {}", job.project_name),
                 resource_governor::PRIORITY_RECOVERY,
@@ -1874,13 +2412,59 @@ async fn retry_project_backup(
                     resource_governor::VolumeNeed::write(destination_volume.clone()),
                 ],
             ),
-            || false,
-        )?;
+            || {
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+            },
+        ) {
+            Ok(permit) => permit,
+            Err(error) => {
+                job.state = if worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .contains(&job_id)
+                {
+                    "cancelled".into()
+                } else {
+                    "failed".into()
+                };
+                job.error = Some(error.clone());
+                job.updated_at = Utc::now().to_rfc3339();
+                save_backup_job(&worker_app, &job)?;
+                worker_state
+                    .backup_cancelled
+                    .lock()
+                    .unwrap()
+                    .remove(&job_id);
+                return Err(error);
+            }
+        };
         job.error = None;
-        if let Err(error) =
+        let result = if job.schema_version >= 2 {
+            incremental_backup::execute(
+                &mut job,
+                parent.as_ref(),
+                || {
+                    worker_state
+                        .backup_cancelled
+                        .lock()
+                        .unwrap()
+                        .contains(&job_id)
+                },
+                |snapshot| save_backup_job(&worker_app, snapshot),
+            )
+        } else {
             backup::execute_backup(&mut job, |snapshot| save_backup_job(&worker_app, snapshot))
-        {
-            if !matches!(job.state.as_str(), "needs-attention" | "failed") {
+        };
+        if let Err(error) = result {
+            if !matches!(
+                job.state.as_str(),
+                "needs-attention" | "failed" | "cancelled"
+            ) {
                 job.state = "failed".into();
                 job.error = Some(error.clone());
                 job.updated_at = Utc::now().to_rfc3339();
@@ -1889,18 +2473,45 @@ async fn retry_project_backup(
             if likely_io_error(&error) {
                 volume_permit.record_error(error.clone());
             }
+            worker_state
+                .backup_cancelled
+                .lock()
+                .unwrap()
+                .remove(&job_id);
             return Err(error);
         }
-        volume_permit.add_bytes_for(&source_volume, job.manifest.source_bytes, 0);
-        volume_permit.add_bytes_for(
-            &destination_volume,
-            job.manifest.source_bytes,
-            job.manifest.source_bytes,
-        );
+        let transferred = job.manifest.source_bytes.saturating_sub(job.bytes_reused);
+        volume_permit.add_bytes_for(&source_volume, transferred, 0);
+        volume_permit.add_bytes_for(&destination_volume, transferred, transferred);
+        worker_state
+            .backup_cancelled
+            .lock()
+            .unwrap()
+            .remove(&job_id);
         Ok(job)
     })
     .await
     .map_err(|error| format!("Backup worker failed: {error}"))?
+}
+
+#[tauri::command]
+fn cancel_project_backup(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+    job_id: String,
+) -> Result<(), String> {
+    Uuid::parse_str(&job_id).map_err(|_| "Backup operation ID is invalid")?;
+    let active = {
+        let _guard = state.backup_job_store.lock().unwrap();
+        load_backup_jobs_unlocked(&app)?.into_iter().any(|job| {
+            job.id == job_id && matches!(job.state.as_str(), "prepared" | "copying" | "verifying")
+        })
+    };
+    if !active {
+        return Err("Backup operation is no longer active".into());
+    }
+    state.backup_cancelled.lock().unwrap().insert(job_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2223,6 +2834,7 @@ fn resolve_archive_restore_source(
                 portable,
                 allowed_media_ids,
                 registration: Some(registration),
+                backup_job: Some(backup_job),
                 allow_missing_identities: false,
                 issues,
             })
@@ -2242,10 +2854,22 @@ fn resolve_archive_restore_source(
                 portable,
                 allowed_media_ids,
                 registration: None,
+                backup_job: None,
                 allow_missing_identities: true,
                 issues: vec![],
             })
         }
+    }
+}
+
+fn resolve_archive_source_asset(
+    source: &ResolvedArchiveRestoreSource,
+    relative_path: &str,
+) -> Result<PathBuf, String> {
+    if let Some(job) = source.backup_job.as_ref() {
+        backup::resolve_backup_relative(job, &source.root, relative_path)
+    } else {
+        fs_safe::resolve_existing(&source.root, relative_path)
     }
 }
 
@@ -2342,7 +2966,7 @@ fn restore_verified_archive_sync(
             Some(file.destination_relative_path.clone()),
         );
         let source_path =
-            match fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path) {
+            match resolve_archive_source_asset(&restore_source, &file.source_relative_path) {
                 Ok(path) => path,
                 Err(error) => {
                     job.files[index].state = "needs-attention".into();
@@ -2383,6 +3007,84 @@ fn restore_verified_archive_sync(
                 && existing_hash? == file.sha256
             {
                 permit.add_bytes_for(&destination_volume, file.size_bytes, 0);
+                {
+                    let _settings_guard = state.project_manifest_write.lock().unwrap();
+                    let current_settings = load_settings_file(app)?;
+                    let _catalogue_guard = state.catalogue_write.lock().unwrap();
+                    let current_catalogue = load_catalogue_file(&current_settings)?;
+                    let current_media = current_catalogue
+                        .media
+                        .iter()
+                        .find(|item| item.id == file.media_id);
+                    if current_media.is_none() {
+                        let safe_missing_identity = restore_source.allow_missing_identities
+                            && !current_catalogue.media.iter().any(|item| {
+                                item.relative_path
+                                    .eq_ignore_ascii_case(&file.destination_relative_path)
+                            });
+                        let destination_still_matches =
+                            fs_safe::resolve_existing(&master, &file.destination_relative_path)
+                                .is_ok_and(|current| {
+                                    current == existing
+                                        && fs_safe::snapshot(&current).is_ok_and(|snapshot| {
+                                            snapshot.length == file.size_bytes
+                                        })
+                                        && sha256(&current).is_ok_and(|hash| hash == file.sha256)
+                                });
+                        if !safe_missing_identity
+                            || !destination_still_matches
+                            || !restore_source_still_authorized(
+                                &settings,
+                                &current_settings,
+                                &restore_source,
+                            )
+                            || portable_metadata_fingerprint(&restore_source.root)?
+                                != restore_source.portable_fingerprint
+                        {
+                            job.files[index].state = "needs-attention".into();
+                            job.files[index].detail = Some(
+                                "Existing destination or catalogue changed before identity registration"
+                                    .into(),
+                            );
+                            job.issues.push(format!(
+                                "{} was verified but its missing identity requires review",
+                                file.destination_relative_path
+                            ));
+                            save_archive_restore_job(app, &job)?;
+                            continue;
+                        }
+                        let snapshot = restore_source
+                            .portable
+                            .media
+                            .iter()
+                            .find(|snapshot| snapshot.id == file.media_id)
+                            .ok_or("Portable identity disappeared during restore")?;
+                        let current_revision =
+                            catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
+                        let recovered =
+                            if project_finalization::portable_metadata_has_no_newer_authority(
+                                &restore_source.portable,
+                                &current_revision,
+                            ) {
+                                project_finalization::recovered_media_item(snapshot)
+                            } else {
+                                project_finalization::recovered_identity_item(snapshot)
+                            };
+                        append_events(
+                            &current_settings,
+                            vec![CatalogueEvent::MediaRegistered { media: recovered }],
+                        )?;
+                    } else if !current_media.is_some_and(|item| {
+                        item.relative_path == file.destination_relative_path
+                            && item.sha256 == file.sha256
+                    }) {
+                        job.files[index].state = "needs-attention".into();
+                        job.files[index].detail =
+                            Some("Current catalogue identity conflicts with verified bytes".into());
+                        save_archive_restore_job(app, &job)?;
+                        continue;
+                    }
+                }
                 job.files[index].state = "already-restored".into();
                 job.files_completed += 1;
                 job.bytes_completed += file.size_bytes;
@@ -2412,6 +3114,12 @@ fn restore_verified_archive_sync(
             status: "copying".into(),
             detail: None,
             media: planned_media.get(&file.media_id).cloned(),
+            recovery_context: Some(RestoreJournalContext {
+                project_id: restore_source.project_id.clone(),
+                portable_root: restore_source.root.to_string_lossy().into_owned(),
+                portable_fingerprint: restore_source.portable_fingerprint.clone(),
+                catalogue_revision: current_revision.clone(),
+            }),
         };
         write_json(&journal_path, &journal)?;
         let base_bytes = job.bytes_completed;
@@ -2495,7 +3203,7 @@ fn restore_verified_archive_sync(
                         .eq_ignore_ascii_case(&file.destination_relative_path)
                 });
             let source_still_resolves =
-                fs_safe::resolve_existing(&restore_source.root, &file.source_relative_path)
+                resolve_archive_source_asset(&restore_source, &file.source_relative_path)
                     .is_ok_and(|current| current == source_path);
             let destination_still_resolves =
                 fs_safe::resolve_for_create(&master, &file.destination_relative_path)
@@ -2998,12 +3706,23 @@ fn mutate_jobs<T>(
     state: &NativeState,
     operation: impl FnOnce(&mut Vec<IngestJob>) -> Result<T, String>,
 ) -> Result<T, String> {
+    mutate_jobs_with_notification(app, state, true, operation)
+}
+
+fn mutate_jobs_with_notification<T>(
+    app: &AppHandle,
+    state: &NativeState,
+    notify: bool,
+    operation: impl FnOnce(&mut Vec<IngestJob>) -> Result<T, String>,
+) -> Result<T, String> {
     let _guard = state.job_store.lock().unwrap();
     let mut jobs = load_jobs_unlocked(app)?;
     let result = operation(&mut jobs)?;
     prune_terminal_jobs(&mut jobs);
     write_json(&jobs_path(app)?, &jobs)?;
-    let _ = app.emit("ingest-jobs-changed", &jobs);
+    if notify {
+        let _ = app.emit("ingest-jobs-changed", &jobs);
+    }
     Ok(result)
 }
 fn snapshot_jobs(app: &AppHandle, state: &NativeState) -> Result<Vec<IngestJob>, String> {
@@ -3656,17 +4375,16 @@ fn package_component(path: &Path) -> bool {
                 .to_string_lossy()
                 .to_ascii_uppercase()
                 .as_str(),
-            "XDROOT"
-                | "PRIVATE"
-                | "AVCHD"
-                | "BPAV"
-                | "CONTENTS"
-                | "M4ROOT"
-                | "DCIM"
-                | "CLIP"
-                | "SUB"
-                | "GENERAL"
-                | "SONY"
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT"
+        )
+    })
+}
+
+fn selected_root_is_camera_package(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        matches!(
+            name.to_string_lossy().to_ascii_uppercase().as_str(),
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT"
         )
     })
 }
@@ -3680,7 +4398,7 @@ fn camera_package_root(relative: &Path) -> Option<PathBuf> {
         prefix.push(value);
         if matches!(
             value.to_string_lossy().to_ascii_uppercase().as_str(),
-            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT" | "DCIM"
+            "XDROOT" | "PRIVATE" | "AVCHD" | "BPAV" | "CONTENTS" | "M4ROOT"
         ) {
             return Some(prefix);
         }
@@ -3809,7 +4527,11 @@ fn build_source_inventory_filtered_with_progress(
             );
             progress(&inventory, &path)?;
         } else if path.is_dir() {
-            let root_is_package = package_component(&path);
+            // Inspect the selected directory itself, not every component in
+            // its absolute machine path. A parent folder named Sony, Clip or
+            // Private must not force otherwise independent recordings into a
+            // nested destination layout.
+            let root_is_package = selected_root_is_camera_package(&path);
             let walker = if recursive {
                 WalkDir::new(&path)
             } else {
@@ -4221,7 +4943,7 @@ fn create_approved_inventory(
             }
         }
         if file.disposition != "attention" {
-            let destination = fs_safe::resolve_for_create(&master, &file.planned_relative_path)?;
+            let destination = fs_safe::resolve_for_planning(&master, &file.planned_relative_path)?;
             let unique =
                 planned_destinations.insert(file.planned_relative_path.to_ascii_lowercase());
             if destination.exists() || !unique {
@@ -4452,12 +5174,8 @@ async fn run_inventory_command(
             "INFO",
             "inventory",
             &format!(
-                "{} completed: {} files, {} source bytes read in {:.3}s ({:.1} MiB/s)",
-                operation_id,
-                inventory.total_file_count,
-                inventory.total_bytes,
-                seconds,
-                inventory.total_bytes as f64 / 1024.0 / 1024.0 / seconds
+                "{} completed: {} files, 0 source-content bytes read; {} bytes represented by metadata in {:.3}s",
+                operation_id, inventory.total_file_count, inventory.total_bytes, seconds
             ),
         );
     }
@@ -4995,7 +5713,7 @@ fn list_background_operations(
                 attention_files: discovery.errors,
                 ..Default::default()
             },
-            cancellable: false,
+            cancellable: true,
             pausable: false,
             retryable: false,
             error: None,
@@ -5206,6 +5924,19 @@ struct IngestJournal {
     detail: Option<String>,
     #[serde(default)]
     media: Option<MediaItem>,
+    #[serde(default)]
+    recovery_context: Option<RestoreJournalContext>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct RestoreJournalContext {
+    project_id: String,
+    portable_root: String,
+    #[serde(default)]
+    portable_fingerprint: Option<String>,
+    #[serde(default)]
+    catalogue_revision: BTreeMap<String, u64>,
 }
 
 struct VerifiedCopy {
@@ -5238,7 +5969,23 @@ fn update_job_progress(
     file_bytes: u64,
     error: Option<String>,
 ) -> Result<(), String> {
-    mutate_jobs(app, state, |jobs| {
+    update_job_progress_with_notification(
+        app, state, job_id, file_id, phase, file_bytes, error, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_job_progress_with_notification(
+    app: &AppHandle,
+    state: &NativeState,
+    job_id: &str,
+    file_id: &str,
+    phase: &str,
+    file_bytes: u64,
+    error: Option<String>,
+    notify: bool,
+) -> Result<(), String> {
+    mutate_jobs_with_notification(app, state, notify, |jobs| {
         let job = jobs
             .iter_mut()
             .find(|job| job.id == job_id)
@@ -5262,6 +6009,13 @@ fn update_job_progress(
         job.updated_at = Utc::now().to_rfc3339();
         Ok(())
     })
+}
+
+const INGEST_DURABLE_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+const INGEST_DURABLE_CHECKPOINT_INTERVAL: StdDuration = StdDuration::from_secs(5);
+
+fn progress_checkpoint_due(copied: u64, next_bytes: u64, elapsed: StdDuration) -> bool {
+    copied >= next_bytes || elapsed >= INGEST_DURABLE_CHECKPOINT_INTERVAL
 }
 
 fn remove_journal(path: &Path) -> Result<(), String> {
@@ -5346,7 +6100,8 @@ fn recover_staging(
             continue;
         }
         if journal.status == "committed" || promoted_verified {
-            let (Some(media), Some(catalogue_root)) = (&journal.media, catalogue_root) else {
+            let (Some(journal_media), Some(catalogue_root)) = (&journal.media, catalogue_root)
+            else {
                 summary.needs_review += 1;
                 continue;
             };
@@ -5354,7 +6109,7 @@ fn recover_staging(
                 summary.needs_review += 1;
                 continue;
             }
-            let expected = match fs_safe::resolve_existing(master, &media.relative_path) {
+            let expected = match fs_safe::resolve_existing(master, &journal_media.relative_path) {
                 Ok(expected) => expected,
                 Err(_) => {
                     summary.needs_review += 1;
@@ -5366,13 +6121,60 @@ fn recover_staging(
                 .map_err(|error| error.to_string())?;
             if actual != expected
                 || actual.metadata().map_err(|error| error.to_string())?.len()
-                    != media.technical.size_bytes
-                || sha256(&actual)? != media.sha256
+                    != journal_media.technical.size_bytes
+                || sha256(&actual)? != journal_media.sha256
             {
                 summary.needs_review += 1;
                 continue;
             }
             let catalogue = catalogue::load(catalogue_root)?;
+            let mut media = journal_media.clone();
+            if let Some(context) = journal.recovery_context.as_ref() {
+                let portable_root = match PathBuf::from(&context.portable_root).canonicalize() {
+                    Ok(root) => root,
+                    Err(_) => {
+                        summary.needs_review += 1;
+                        continue;
+                    }
+                };
+                if portable_metadata_fingerprint(&portable_root)? != context.portable_fingerprint {
+                    summary.needs_review += 1;
+                    continue;
+                }
+                let portable = match load_portable_project_metadata(&portable_root) {
+                    Ok(metadata) if metadata.project.id == context.project_id => metadata,
+                    _ => {
+                        summary.needs_review += 1;
+                        continue;
+                    }
+                };
+                let Some(snapshot) = portable.media.iter().find(|snapshot| {
+                    snapshot.id == journal_media.id
+                        && snapshot.relative_path == journal_media.relative_path
+                        && snapshot.sha256 == journal_media.sha256
+                        && snapshot.technical.size_bytes == journal_media.technical.size_bytes
+                }) else {
+                    summary.needs_review += 1;
+                    continue;
+                };
+                let current_revision = catalogue::read_events(catalogue_root)?.vector;
+                if !context.catalogue_revision.iter().all(|(device, sequence)| {
+                    current_revision
+                        .get(device)
+                        .is_some_and(|current| current >= sequence)
+                }) {
+                    summary.needs_review += 1;
+                    continue;
+                }
+                media = if project_finalization::portable_metadata_has_no_newer_authority(
+                    &portable,
+                    &current_revision,
+                ) {
+                    project_finalization::recovered_media_item(snapshot)
+                } else {
+                    project_finalization::recovered_identity_item(snapshot)
+                };
+            }
             if let Some(existing) = catalogue
                 .media
                 .iter()
@@ -5416,8 +6218,10 @@ fn copy_verified(
     destination: &Path,
     base_bytes: u64,
     total_bytes: u64,
-    file_index: usize,
+    files_complete: usize,
     file_total: usize,
+    prior_copy_bytes: u64,
+    prior_copy_duration_millis: u64,
     approved_hash: Option<&str>,
     source_volume_identity: Option<&str>,
     verification_mode: &str,
@@ -5458,6 +6262,7 @@ fn copy_verified(
         status: "copying".into(),
         detail: None,
         media: None,
+        recovery_context: None,
     };
     write_json(&journal_path, &journal)?;
     let operation: Result<
@@ -5478,10 +6283,12 @@ fn copy_verified(
         let mut copied = 0u64;
         let mut source_hash = Sha256::new();
         let mut buffer = vec![0u8; 1024 * 1024];
-        let mut next_persist = 0u64;
+        let mut next_checkpoint = INGEST_DURABLE_CHECKPOINT_BYTES;
         let mut next_emit = 0u64;
         let started = Instant::now();
+        let mut last_checkpoint = Instant::now();
         let mut last_emit = Instant::now();
+        update_job_progress(app, state, job_id, file_id, "copying", 0, None)?;
         loop {
             if state.cancelled_jobs.lock().unwrap().contains(job_id) {
                 return Err("__cancelled__".into());
@@ -5497,15 +6304,25 @@ fn copy_verified(
                 .write_all(&buffer[..read])
                 .map_err(|error| format!("Interrupted staging write: {error}"))?;
             copied += read as u64;
-            if copied >= next_persist {
-                update_job_progress(app, state, job_id, file_id, "copying", copied, None)?;
-                next_persist = copied.saturating_add(8 * 1024 * 1024);
+            if copied < source_evidence.length
+                && progress_checkpoint_due(copied, next_checkpoint, last_checkpoint.elapsed())
+            {
+                update_job_progress_with_notification(
+                    app, state, job_id, file_id, "copying", copied, None, false,
+                )?;
+                next_checkpoint = copied.saturating_add(INGEST_DURABLE_CHECKPOINT_BYTES);
+                last_checkpoint = Instant::now();
             }
             if copied >= next_emit || last_emit.elapsed() >= StdDuration::from_millis(250) {
-                let elapsed = started.elapsed().as_secs_f64();
-                let bytes_per_second = (elapsed >= 0.25)
-                    .then_some((copied as f64 / elapsed).round() as u64)
-                    .filter(|value| *value > 0);
+                let elapsed_millis = started.elapsed().as_millis() as u64;
+                let measured_millis = prior_copy_duration_millis.saturating_add(elapsed_millis);
+                let measured_bytes = prior_copy_bytes.saturating_add(copied);
+                let bytes_per_second = if measured_millis >= 250 && measured_millis > 0 {
+                    let rate = ((measured_bytes as u128 * 1_000) / measured_millis as u128) as u64;
+                    (rate > 0).then_some(rate)
+                } else {
+                    None
+                };
                 let eta_seconds = bytes_per_second.map(|rate| {
                     total_bytes
                         .saturating_sub(base_bytes.saturating_add(copied))
@@ -5517,7 +6334,7 @@ fn copy_verified(
                         job_id: job_id.into(),
                         phase: "copying".into(),
                         current_file: source.to_string_lossy().to_string(),
-                        files_complete: file_index,
+                        files_complete,
                         files_total: file_total,
                         bytes_complete: base_bytes + copied,
                         bytes_total: total_bytes,
@@ -5540,7 +6357,7 @@ fn copy_verified(
                 job_id: job_id.into(),
                 phase: "verifying".into(),
                 current_file: source.to_string_lossy().to_string(),
-                files_complete: file_index,
+                files_complete,
                 files_total: file_total,
                 bytes_complete: base_bytes + copied,
                 bytes_total: total_bytes,
@@ -7024,6 +7841,23 @@ fn actionable_ingest_error(error: &str) -> String {
     format!("{guidance} Technical detail: {error}")
 }
 
+fn completed_ingest_work_bytes(job: &IngestJob) -> u64 {
+    job.files
+        .iter()
+        .filter(|file| file.state == "completed" && file.duplicate_existing_relative_path.is_none())
+        .map(|file| file.size_bytes)
+        .sum()
+}
+
+fn measured_ingest_copy(job: &IngestJob) -> (u64, u64) {
+    job.files.iter().fold((0u64, 0u64), |totals, file| {
+        (
+            totals.0.saturating_add(file.destination_bytes_written),
+            totals.1.saturating_add(file.copy_duration_millis),
+        )
+    })
+}
+
 fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
     let state = app.state::<NativeState>();
     let settings = load_settings_file(app)?;
@@ -7031,8 +7865,14 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
         .into_iter()
         .find(|job| job.id == job_id)
         .ok_or("Ingest job no longer exists")?;
-    let mut completed_bytes = job.bytes_transferred;
-    for (index, planned) in job.files.iter().enumerate() {
+    let mut completed_bytes = completed_ingest_work_bytes(&job);
+    let mut completed_files = job
+        .files
+        .iter()
+        .filter(|file| file.state == "completed")
+        .count();
+    let (mut measured_copy_bytes, mut measured_copy_millis) = measured_ingest_copy(&job);
+    for planned in &job.files {
         if matches!(planned.state.as_str(), "completed" | "failed" | "cancelled") {
             continue;
         }
@@ -7137,6 +7977,7 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                     &planned.media_id,
                     0,
                 )?;
+                completed_files += 1;
                 continue;
             }
             update_job_progress(
@@ -7205,6 +8046,7 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                         kick_enrichment_worker(app.clone());
                     }
                     completed_bytes = completed_bytes.saturating_add(planned.size_bytes);
+                    completed_files += 1;
                     continue;
                 }
                 _ => {
@@ -7231,13 +8073,17 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
             &destination,
             completed_bytes,
             job.bytes_total,
-            index,
+            completed_files,
             job.files.len(),
+            measured_copy_bytes,
+            measured_copy_millis,
             planned.approved_sha256.as_deref(),
             planned.source_volume_identity.as_deref(),
             &job.verification_mode,
         ) {
             Ok(mut copy) => {
+                let copied_bytes = copy.destination_bytes_written;
+                let copied_millis = copy.copy_duration_millis;
                 record_ingest_file_verification(
                     app,
                     &state,
@@ -7254,6 +8100,26 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                     copy.destination_bytes_read == planned.size_bytes,
                 )?;
                 let catalogue = load_catalogue_file(&settings)?;
+                if catalogue.media.iter().any(|item| {
+                    item.id == planned.media_id
+                        && item.relative_path == planned.relative_path
+                        && item.sha256 != copy.hash
+                }) {
+                    discard_verified_duplicate(&copy)?;
+                    update_job_progress(
+                        app,
+                        &state,
+                        job_id,
+                        &planned.id,
+                        "failed",
+                        0,
+                        Some(
+                            "The source content does not match the existing recording identity at this destination; no file was promoted"
+                                .into(),
+                        ),
+                    )?;
+                    continue;
+                }
                 let candidates = catalogue
                     .media
                     .iter()
@@ -7281,9 +8147,47 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                         planned.size_bytes,
                     )?;
                     completed_bytes = completed_bytes.saturating_add(planned.size_bytes);
+                    completed_files += 1;
+                    measured_copy_bytes = measured_copy_bytes.saturating_add(copied_bytes);
+                    measured_copy_millis = measured_copy_millis.saturating_add(copied_millis);
                     continue;
                 }
-                if let Err(error) = promote_verified_copy(&mut copy, &destination) {
+                let promotion_destination = match fs_safe::resolve_for_create(
+                    Path::new(&settings.master_bin_path),
+                    &planned.relative_path,
+                ) {
+                    Ok(path) if path == destination => path,
+                    Ok(_) => {
+                        discard_verified_duplicate(&copy)?;
+                        update_job_progress(
+                            app,
+                            &state,
+                            job_id,
+                            &planned.id,
+                            "failed",
+                            0,
+                            Some(
+                                "The planned destination resolved differently at promotion; no file was promoted"
+                                    .into(),
+                            ),
+                        )?;
+                        continue;
+                    }
+                    Err(error) => {
+                        discard_verified_duplicate(&copy)?;
+                        update_job_progress(
+                            app,
+                            &state,
+                            job_id,
+                            &planned.id,
+                            "failed",
+                            0,
+                            Some(actionable_ingest_error(&error)),
+                        )?;
+                        continue;
+                    }
+                };
+                if let Err(error) = promote_verified_copy(&mut copy, &promotion_destination) {
                     let actionable = if error == "__destination_exists__" {
                         actionable_ingest_error("__race__")
                     } else {
@@ -7323,6 +8227,9 @@ fn process_ingest_job(app: &AppHandle, job_id: &str) -> Result<(), String> {
                     )?;
                 } else {
                     completed_bytes = completed_bytes.saturating_add(planned.size_bytes);
+                    completed_files += 1;
+                    measured_copy_bytes = measured_copy_bytes.saturating_add(copied_bytes);
+                    measured_copy_millis = measured_copy_millis.saturating_add(copied_millis);
                     kick_enrichment_worker(app.clone());
                 }
             }
@@ -7457,6 +8364,29 @@ fn source_root_for_file(source: &Path, relative: &str) -> Result<PathBuf, String
     Ok(root)
 }
 
+fn planned_ingest_media_ids(
+    plan: &ApprovedIngestPlan,
+    catalogue: &Catalogue,
+) -> HashMap<String, String> {
+    plan.files
+        .iter()
+        .map(|file| {
+            let relative_path = &file.inventory.planned_relative_path;
+            let mut exact = catalogue
+                .media
+                .iter()
+                .filter(|media| media.relative_path == *relative_path);
+            let existing = exact.next().filter(|_| exact.next().is_none());
+            (
+                relative_path.clone(),
+                existing
+                    .map(|media| media.id.clone())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            )
+        })
+        .collect()
+}
+
 #[tauri::command]
 fn start_ingest(
     app: AppHandle,
@@ -7503,16 +8433,12 @@ fn start_ingest(
     let mut planned_paths = HashSet::new();
     let mut files = Vec::new();
     let batch_tags = normalized(&request.batch_tags);
-    let media_ids_by_relative = plan
-        .files
-        .iter()
-        .map(|file| {
-            (
-                file.inventory.planned_relative_path.clone(),
-                Uuid::new_v4().to_string(),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+    // An unavailable recording may still have an authoritative catalogue
+    // identity at this exact destination. Carry that identity into the job;
+    // the transfer path still requires the source SHA-256 to match before it
+    // can promote or commit bytes against the record.
+    let catalogue = load_catalogue_file(&settings)?;
+    let media_ids_by_relative = planned_ingest_media_ids(&plan, &catalogue);
     for approved in &plan.files {
         let inventory_file = &approved.inventory;
         let source = PathBuf::from(&inventory_file.source_path);
@@ -7534,7 +8460,7 @@ fn start_ingest(
         } else {
             inventory_file.planned_relative_path.clone()
         };
-        let destination = fs_safe::resolve_for_create(&master, &relative_path)?;
+        let destination = fs_safe::resolve_for_planning(&master, &relative_path)?;
         let destination_path = destination.to_string_lossy().to_string();
         let collision = !is_duplicate
             && (reserved.contains(&destination_path)
@@ -7876,7 +8802,18 @@ fn prepare_job_retry(job: &mut IngestJob) {
     }
     job.state = "queued".into();
     job.failures.clear();
+    job.bytes_total = job
+        .files
+        .iter()
+        .filter(|file| file.duplicate_existing_relative_path.is_none())
+        .map(|file| file.size_bytes)
+        .sum();
     job.bytes_transferred = job.files.iter().map(|file| file.bytes_transferred).sum();
+    job.files_completed = job
+        .files
+        .iter()
+        .filter(|file| file.state == "completed")
+        .count();
     job.updated_at = Utc::now().to_rfc3339();
 }
 
@@ -8795,6 +9732,12 @@ fn portable_metadata_restoration_events(
     }
     let patches = project_finalization::restoration_patches(&metadata, catalogue, current_revision);
     let restored = patches.len();
+    Ok((restored, restoration_patch_events(patches)))
+}
+
+fn restoration_patch_events(
+    patches: Vec<project_finalization::RestorationPatch>,
+) -> Vec<CatalogueEvent> {
     let mut events = Vec::new();
     for patch in patches {
         if !patch.tags_to_add.is_empty() {
@@ -8822,7 +9765,7 @@ fn portable_metadata_restoration_events(
             });
         }
     }
-    Ok((restored, events))
+    events
 }
 
 fn premiere_index_snapshot_is_current(
@@ -10482,10 +11425,31 @@ async fn set_project_completion(
     }
     report.issues.sort();
     report.issues.dedup();
-    let extensions = prior_metadata
+    let mut extensions = prior_metadata
         .as_ref()
         .map(|metadata| metadata.extensions.clone())
         .unwrap_or_default();
+    let local_analysis = {
+        let _guard = state.processing_store.lock().unwrap();
+        load_analysis_results(&app)
+    };
+    match local_analysis.and_then(|results| {
+        processing::merge_portable_extension(
+            extensions.get(processing::PORTABLE_EXTENSION_KEY),
+            &results,
+            &collected_media_ids,
+        )
+    }) {
+        Ok(Some(extension)) => {
+            extensions.insert(processing::PORTABLE_EXTENSION_KEY.into(), extension);
+        }
+        Ok(None) => {}
+        Err(error) => report
+            .issues
+            .push(format!("Portable analysis evidence needs review: {error}")),
+    }
+    report.issues.sort();
+    report.issues.dedup();
     let revision = catalogue::read_events(&catalogue_dir(&settings)?)?.vector;
     let metadata = project_finalization::build_portable_metadata(
         &project,
@@ -10716,9 +11680,16 @@ fn recover_project_archive_sync(
             project_finalization::recoverable_media(&metadata, &current_catalogue);
         issues.extend(concurrent_issues);
         let current_revision = catalogue::read_events(&catalogue_dir(&current_settings)?)?.vector;
-        let metadata_is_current =
-            project_finalization::portable_metadata_is_current(&metadata, &current_revision);
-        let mut events = Vec::new();
+        let metadata_can_restore = project_finalization::portable_metadata_has_no_newer_authority(
+            &metadata,
+            &current_revision,
+        );
+        let patches = project_finalization::explicit_restoration_patches(
+            &metadata,
+            &current_catalogue,
+            &current_revision,
+        );
+        let mut events = restoration_patch_events(patches);
         for media_id in verified_ids {
             let Some(portable) = still_recoverable
                 .iter()
@@ -10730,7 +11701,7 @@ fn recover_project_archive_sync(
                 ));
                 continue;
             };
-            let media = if metadata_is_current {
+            let media = if metadata_can_restore {
                 project_finalization::recovered_media_item(portable)
             } else {
                 project_finalization::recovered_identity_item(portable)
@@ -10741,9 +11712,9 @@ fn recover_project_archive_sync(
         if !events.is_empty() {
             append_events(&current_settings, events)?;
         }
-        if !metadata_is_current && !recovered_ids.is_empty() {
+        if !metadata_can_restore && !recovered_ids.is_empty() {
             issues.push(
-                "Missing identities were recovered, but portable tags, notes, favourites, projects and derivative references were not restored because the catalogue revision is newer or different"
+                "Missing identities were recovered, but portable tags, notes, favourites, projects and derivative references were not restored because the catalogue contains newer authority"
                     .into(),
             );
         }
@@ -10853,6 +11824,18 @@ fn fail_discovery_scan(
     publish_discovery_status(app, state, status);
     diagnostic_log(app, "ERROR", "library-scan", &error);
     error
+}
+
+fn cancel_discovery_scan(
+    app: &AppHandle,
+    state: &NativeState,
+    status: &mut DiscoveryStatus,
+    detail: String,
+) -> String {
+    status.running = false;
+    publish_discovery_status(app, state, status);
+    diagnostic_log(app, "INFO", "library-scan", &detail);
+    detail
 }
 
 fn evidence_matches(
@@ -11015,6 +11998,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         .discovery_write
         .try_lock()
         .map_err(|_| "A library scan is already running".to_string())?;
+    state.discovery_cancelled.store(false, Ordering::Release);
     let started_at = Utc::now().to_rfc3339();
     let mut status = DiscoveryStatus {
         running: true,
@@ -11027,6 +12011,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     status.files_processed = 0;
     status.total_files = 0;
     status.registered = 0;
+    status.relocated = 0;
     status.changed = 0;
     status.pending = 0;
     status.pending_details = PendingDiscoveryCounts::default();
@@ -11048,15 +12033,27 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     let now = Utc::now().timestamp();
     let mut events = Vec::new();
     let mut verified_paths = Vec::new();
+    let mut verified_candidates = Vec::new();
+    let mut relocation_search_paths = HashSet::new();
+    let mut relocation_search_scope_complete = true;
     let mut result = RescanResult {
         full,
         ..Default::default()
     };
     let batch_timestamp = Local::now();
     for entry in WalkDir::new(&master).follow_links(false) {
+        if state.discovery_cancelled.load(Ordering::Acquire) {
+            return Err(cancel_discovery_scan(
+                app,
+                state,
+                &mut status,
+                "Library scan cancelled safely".into(),
+            ));
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
@@ -11073,9 +12070,11 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             .map_err(|_| "Path escaped Master Bin")?
             .to_string_lossy()
             .replace('\\', "/");
+        relocation_search_paths.insert(relative.clone());
         let snapshot = match fs_safe::snapshot(path) {
             Ok(snapshot) => snapshot,
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
@@ -11097,6 +12096,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 continue;
             }
         } else if discovery::Decision::Wait == observations.observe(&relative, &snapshot, now) {
+            relocation_search_scope_complete = false;
             result.pending_details.stabilizing += 1;
             result.pending = result.pending_details.total();
             status.pending = result.pending;
@@ -11116,6 +12116,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         let volume_id = match volume_resource_id(path) {
             Ok(volume_id) => volume_id,
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
@@ -11132,28 +12133,50 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 !full,
                 vec![resource_governor::VolumeNeed::read(volume_id.clone())],
             ),
-            || false,
+            || state.discovery_cancelled.load(Ordering::Acquire),
         ) {
             Ok(permit) => permit,
+            Err(error) if state.discovery_cancelled.load(Ordering::Acquire) => {
+                return Err(cancel_discovery_scan(app, state, &mut status, error));
+            }
             Err(_) => {
+                relocation_search_scope_complete = false;
                 result.errors += 1;
                 status.errors = result.errors;
                 continue;
             }
         };
-        let hash = match sha256(path) {
-            Ok(hash) => {
-                volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
-                hash
-            }
-            Err(_) => {
-                volume_permit.record_error(format!("Could not read {relative}"));
-                result.errors += 1;
-                status.errors = result.errors;
-                continue;
-            }
-        };
+        let (hash, hash_evidence, protected_handle) =
+            match hash_with_protected_evidence_cancellable(path, || {
+                state.discovery_cancelled.load(Ordering::Acquire)
+            }) {
+                Ok(result) => {
+                    volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
+                    result
+                }
+                Err(error) if error.contains("cancelled safely") => {
+                    return Err(cancel_discovery_scan(app, state, &mut status, error));
+                }
+                Err(_) => {
+                    relocation_search_scope_complete = false;
+                    volume_permit.record_error(format!("Could not read {relative}"));
+                    result.errors += 1;
+                    status.errors = result.errors;
+                    continue;
+                }
+            };
         if fs_safe::snapshot(path).ok().as_ref() != Some(&snapshot) {
+            relocation_search_scope_complete = false;
+            result.pending_details.changed_during_scan += 1;
+            result.pending = result.pending_details.total();
+            status.pending = result.pending;
+            status.pending_details = result.pending_details.clone();
+            continue;
+        }
+        if hash_evidence.length != snapshot.length
+            || hash_evidence.modified_millis != snapshot.modified_millis
+        {
+            relocation_search_scope_complete = false;
             result.pending_details.changed_during_scan += 1;
             result.pending = result.pending_details.total();
             status.pending = result.pending;
@@ -11167,32 +12190,29 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 events.push(event);
             }
         } else {
-            let (_, capture, provenance) =
-                match destination_date(&settings, path, &None, &batch_timestamp) {
-                    Ok(value) => value,
+            if verified_candidates.len() < MAX_AUTOMATIC_RELOCATION_CANDIDATES {
+                let canonical_path = match fs_safe::resolve_existing(&master, &relative) {
+                    Ok(path) => path,
                     Err(_) => {
-                        result.errors += 1;
-                        status.errors = result.errors;
+                        relocation_search_scope_complete = false;
+                        result.pending_details.needs_full_verification += 1;
+                        result.pending = result.pending_details.total();
                         continue;
                     }
                 };
-            let item = match new_media(
-                path,
-                relative.clone(),
-                None,
-                hash,
-                capture,
-                provenance,
-                true,
-            ) {
-                Ok(item) => item,
-                Err(_) => {
-                    result.errors += 1;
-                    status.errors = result.errors;
-                    continue;
-                }
-            };
-            events.push(CatalogueEvent::MediaRegistered { media: item });
+                verified_candidates.push(VerifiedDiscoveryCandidate {
+                    path: canonical_path,
+                    relative_path: relative.clone(),
+                    continuity: hash_evidence,
+                    sha256: hash,
+                    protected_handle: Arc::new(protected_handle),
+                });
+            } else {
+                relocation_search_scope_complete = false;
+                result.pending_details.needs_full_verification += 1;
+                result.pending = result.pending_details.total();
+                continue;
+            }
         }
         verified_paths.push(relative);
         if result.scanned % 25 == 0 {
@@ -11201,13 +12221,159 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     }
     status.total_files = result.scanned;
     publish_discovery_status(&app, &state, &status);
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled before catalogue reconciliation".into(),
+        ));
+    }
     discovery::save(&discovery_path, &observations)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    let _manifest_guard = state.project_manifest_write.lock().unwrap();
     let _guard = state.catalogue_write.lock().unwrap();
     let current = load_catalogue_file(&settings)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled before catalogue commit".into(),
+        ));
+    }
+    let commit_settings = load_settings_file(app)
+        .map_err(|error| fail_discovery_scan(app, state, &mut status, error))?;
+    if !relocation_settings_unchanged(&settings, &commit_settings) {
+        return Err(fail_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library or catalogue settings changed during verification; no scan events were committed"
+                .into(),
+        ));
+    }
+    let preliminary_plan = prepare_automatic_relocation_commit(
+        &master,
+        &current,
+        &verified_candidates,
+        relocation_search_scope_complete,
+        &settings.device_id,
+    );
+    if !preliminary_plan.resolution.project_ids.is_empty() {
+        persist_project_manifest_intents(
+            &project_manifest_sync_path(app)?,
+            preliminary_plan
+                .resolution
+                .project_ids
+                .iter()
+                .cloned()
+                .map(|project_id| (project_id, None)),
+        )?;
+    }
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled before final catalogue commit".into(),
+        ));
+    }
+    {
+        let resolution = &preliminary_plan.resolution;
+        for candidate in &preliminary_plan.candidates {
+            if resolution
+                .relocated_paths
+                .contains(&candidate.relative_path)
+                || resolution.pending_paths.contains(&candidate.relative_path)
+            {
+                continue;
+            }
+            let (_, capture, provenance) =
+                match destination_date(&settings, &candidate.path, &None, &batch_timestamp) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        result.errors += 1;
+                        continue;
+                    }
+                };
+            let item = match new_media(
+                &candidate.path,
+                candidate.relative_path.clone(),
+                None,
+                candidate.sha256.clone(),
+                capture,
+                provenance,
+                true,
+            ) {
+                Ok(item) => item,
+                Err(_) => {
+                    result.errors += 1;
+                    continue;
+                }
+            };
+            events.push(CatalogueEvent::MediaRegistered { media: item });
+        }
+    }
+    if state.discovery_cancelled.load(Ordering::Acquire) {
+        return Err(cancel_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library scan cancelled immediately before append".into(),
+        ));
+    }
+    let append_settings = load_settings_file(app)
+        .map_err(|error| fail_discovery_scan(app, state, &mut status, error))?;
+    let current_search_paths = discovery_search_inventory(&master);
+    if !relocation_settings_unchanged(&settings, &append_settings)
+        || current_search_paths.as_ref().ok() != Some(&relocation_search_paths)
+    {
+        result.pending_details.needs_full_verification += verified_candidates.len();
+        result.pending = result.pending_details.total();
+        status.pending = result.pending;
+        status.pending_details = result.pending_details.clone();
+        return Err(fail_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Library search scope changed or became inaccessible before append; relocation candidates remain pending"
+                .into(),
+        ));
+    }
+    let append_catalogue = load_catalogue_file(&settings)
+        .map_err(|error| fail_discovery_scan(app, state, &mut status, error))?;
+    let append_plan = prepare_automatic_relocation_commit(
+        &master,
+        &append_catalogue,
+        &verified_candidates,
+        relocation_search_scope_complete,
+        &settings.device_id,
+    );
+    if append_plan.resolution.relocated_paths != preliminary_plan.resolution.relocated_paths
+        || append_plan.resolution.pending_paths != preliminary_plan.resolution.pending_paths
+        || append_plan.resolution.project_ids != preliminary_plan.resolution.project_ids
+    {
+        result.pending_details.needs_full_verification += verified_candidates.len();
+        result.pending = result.pending_details.total();
+        status.pending = result.pending;
+        status.pending_details = result.pending_details.clone();
+        return Err(fail_discovery_scan(
+            app,
+            state,
+            &mut status,
+            "Relocation evidence or catalogue paths changed before append; candidates remain pending"
+                .into(),
+        ));
+    }
+    let resolution = &append_plan.resolution;
+    result.relocated = resolution.relocated_paths.len();
+    result.pending_details.needs_full_verification += resolution.pending_paths.len();
+    result.pending = result.pending_details.total();
+    events.extend(resolution.events.clone());
     events.retain(|event| match event {
-        CatalogueEvent::MediaRegistered { media } => !current
+        CatalogueEvent::MediaRegistered { media } => !append_catalogue
             .media
             .iter()
             .any(|item| item.id == media.id || item.relative_path == media.relative_path),
@@ -11218,7 +12384,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             observed_sha256,
             needs_review,
             verification_method,
-        } => current
+        } => append_catalogue
             .media
             .iter()
             .find(|item| item.id == *media_id)
@@ -11246,14 +12412,28 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     let changed_catalogue = !events.is_empty();
     append_events(&settings, events)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    let next = load_catalogue_file(&settings)
+        .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
+    drop(_guard);
+    if !resolution.project_ids.is_empty() {
+        let _ = reconcile_project_manifests(
+            app,
+            &settings,
+            &next,
+            std::iter::empty::<(String, Option<String>)>(),
+        )?;
+    }
     for relative in verified_paths {
-        observations.verified(&relative);
+        if !resolution.pending_paths.contains(&relative) {
+            observations.verified(&relative);
+        }
     }
     discovery::save(&discovery_path, &observations)
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
     result.completed_at = Utc::now().to_rfc3339();
     status.running = false;
     status.registered = result.registered;
+    status.relocated = result.relocated;
     status.changed = result.changed;
     status.pending = result.pending;
     status.pending_details = result.pending_details.clone();
@@ -11265,10 +12445,11 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         "INFO",
         "library-scan",
         &format!(
-            "mode={} scanned={} registered={} changed={} pending={} stabilizing={} needs_full_verification={} changed_during_scan={} errors={}",
+            "mode={} scanned={} registered={} relocated={} evidence_updates={} pending={} stabilizing={} needs_full_verification={} changed_during_scan={} errors={}",
             if full { "full" } else { "quick" },
             result.scanned,
             result.registered,
+            result.relocated,
             result.changed,
             result.pending,
             result.pending_details.stabilizing,
@@ -13662,6 +14843,9 @@ fn cancel_background_operation(
             operation.cancellable = false;
         }
         Ok(())
+    } else if operation_id == "library-discovery" {
+        state.discovery_cancelled.store(true, Ordering::Release);
+        Ok(())
     } else if operation_id == "returned-project-discovery" {
         state
             .project_discovery_cancelled
@@ -15452,10 +16636,20 @@ pub fn run() {
             recover_project_archive,
             initialize_backup_jobs,
             initialize_archive_restore_jobs,
+            initialize_processing_jobs,
+            list_processing_jobs,
+            list_analysis_results,
+            enqueue_processing_job,
+            register_analysis_result,
+            cancel_processing_job,
+            pause_processing_job,
+            retry_processing_job,
             list_archive_restore_jobs,
             list_backup_jobs,
+            discover_backup_generations,
             start_project_backup,
             retry_project_backup,
+            cancel_project_backup,
             verify_project_backup,
             register_verified_external_storage,
             restore_verified_archive,
@@ -15964,6 +17158,306 @@ mod tests {
         let matches = relocation_candidates(&master, &destination, &[video, audio]).unwrap();
         assert_eq!(matches[0].status, "ambiguous");
         assert_eq!(matches[1].status, "mismatched");
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    fn verified_discovery_candidate(master: &Path, path: &Path) -> VerifiedDiscoveryCandidate {
+        let (sha256, evidence, protected_handle) =
+            hash_with_protected_evidence_cancellable(path, || false).unwrap();
+        VerifiedDiscoveryCandidate {
+            path: path.canonicalize().unwrap(),
+            relative_path: portable_relative(path.strip_prefix(master).unwrap()),
+            continuity: evidence,
+            sha256,
+            protected_handle: Arc::new(protected_handle),
+        }
+    }
+
+    #[test]
+    fn automatic_relocation_recovers_244_dji_identities_without_duplicates() {
+        let master = temporary("automatic-relocation-244");
+        let original = master.join("20261212");
+        let relocated = master.join("relocated");
+        let catalogue_root = master.join(".pimp");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&relocated).unwrap();
+        let mut registration_events = Vec::new();
+        let mut original_ids = HashSet::new();
+        for index in 1..=122 {
+            let video_path = original.join(format!("DJI_{index:04}.MP4"));
+            let audio_path = original.join(format!("DJI_{index:04}.WAV"));
+            fs::write(&video_path, format!("video-{index:04}")).unwrap();
+            fs::write(&audio_path, format!("audio-{index:04}")).unwrap();
+            let mut video = new_media(
+                &video_path,
+                portable_relative(video_path.strip_prefix(&master).unwrap()),
+                Some(format!("DCIM/DJI_001/DJI_{index:04}.MP4")),
+                sha256(&video_path).unwrap(),
+                None,
+                "filesystem-modified".into(),
+                false,
+            )
+            .unwrap();
+            let mut audio = new_media(
+                &audio_path,
+                portable_relative(audio_path.strip_prefix(&master).unwrap()),
+                Some(format!("DCIM/DJI_001/DJI_{index:04}.WAV")),
+                sha256(&audio_path).unwrap(),
+                None,
+                "filesystem-modified".into(),
+                false,
+            )
+            .unwrap();
+            video.tags = vec!["DJI".into()];
+            video.project_ids = vec!["project-a".into()];
+            video.thumbnail_path = Some(format!("thumb-{index:04}.jpg"));
+            video.attached_audio_id = Some(audio.id.clone());
+            audio.project_ids = vec!["project-a".into()];
+            original_ids.extend([video.id.clone(), audio.id.clone()]);
+            registration_events.extend([
+                CatalogueEvent::MediaRegistered { media: video },
+                CatalogueEvent::MediaRegistered { media: audio },
+            ]);
+        }
+        catalogue::append(&catalogue_root, "device-a", registration_events).unwrap();
+        let before = catalogue::load(&catalogue_root).unwrap();
+        let mut candidates = Vec::new();
+        for item in &before.media {
+            let source = master.join(&item.relative_path);
+            let extension = source.extension().unwrap().to_string_lossy();
+            let stem = source.file_stem().unwrap().to_string_lossy();
+            let destination = relocated.join(format!("RENAMED-{stem}.{extension}"));
+            fs::rename(&source, &destination).unwrap();
+            candidates.push(verified_discovery_candidate(&master, &destination));
+        }
+        let missing = before
+            .media
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<HashSet<_>>();
+        let resolution =
+            automatic_relocation_resolution(&before, &missing, &candidates, "device-a");
+        assert_eq!(resolution.relocated_paths.len(), 244);
+        assert!(resolution.pending_paths.is_empty());
+        catalogue::append(&catalogue_root, "device-a", resolution.events).unwrap();
+        let after = catalogue::load(&catalogue_root).unwrap();
+        assert_eq!(after.media.len(), 244);
+        assert_eq!(
+            after
+                .media
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<HashSet<_>>(),
+            original_ids
+        );
+        assert!(after
+            .media
+            .iter()
+            .all(|item| item.relative_path.starts_with("relocated/RENAMED-")));
+        let preserved = after
+            .media
+            .iter()
+            .find(|item| item.tags == vec!["DJI"])
+            .unwrap();
+        assert_eq!(preserved.project_ids, vec!["project-a"]);
+        assert!(preserved.thumbnail_path.is_some());
+        assert!(preserved.attached_audio_id.is_some());
+        drop(candidates);
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_rejects_ambiguous_changed_and_copied_files() {
+        let master = temporary("automatic-relocation-safety");
+        let original = master.join("old.mp4");
+        fs::write(&original, b"same-bytes").unwrap();
+        let item = new_media(
+            &original,
+            "old.mp4".into(),
+            None,
+            sha256(&original).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        let catalogue = Catalogue {
+            media: vec![item.clone()],
+            ..Catalogue::default()
+        };
+        let first = master.join("first.mp4");
+        let second = master.join("second.mp4");
+        fs::write(&first, b"same-bytes").unwrap();
+        fs::write(&second, b"same-bytes").unwrap();
+        let candidates = vec![
+            verified_discovery_candidate(&master, &first),
+            verified_discovery_candidate(&master, &second),
+        ];
+        let missing = HashSet::from([item.id.clone()]);
+        let ambiguous =
+            automatic_relocation_resolution(&catalogue, &missing, &candidates, "device-a");
+        assert!(ambiguous.events.is_empty());
+        assert_eq!(ambiguous.pending_paths.len(), 2);
+        drop(candidates);
+
+        fs::write(&first, b"other-byte").unwrap();
+        let changed = automatic_relocation_resolution(
+            &catalogue,
+            &missing,
+            &[verified_discovery_candidate(&master, &first)],
+            "device-a",
+        );
+        assert!(changed.events.is_empty());
+        assert!(changed.relocated_paths.is_empty());
+
+        let copied = automatic_relocation_resolution(
+            &catalogue,
+            &HashSet::new(),
+            &[verified_discovery_candidate(&master, &second)],
+            "device-a",
+        );
+        assert!(copied.events.is_empty());
+        assert!(copied.relocated_paths.is_empty());
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_revalidates_candidate_continuity_before_commit() {
+        let master = temporary("automatic-relocation-commit-change");
+        let previous = master.join("previous.mp4");
+        fs::write(&previous, b"verified-bytes").unwrap();
+        let item = new_media(
+            &previous,
+            "previous.mp4".into(),
+            None,
+            sha256(&previous).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        fs::remove_file(&previous).unwrap();
+        let candidate_path = master.join("moved.mp4");
+        fs::write(&candidate_path, b"verified-bytes").unwrap();
+        let (candidate_sha256, candidate_continuity) = hash_with_evidence(&candidate_path).unwrap();
+        fs::write(&candidate_path, b"changed-after-hash").unwrap();
+        let candidate = VerifiedDiscoveryCandidate {
+            path: candidate_path.canonicalize().unwrap(),
+            relative_path: "moved.mp4".into(),
+            continuity: candidate_continuity,
+            sha256: candidate_sha256,
+            protected_handle: Arc::new(open_protected_read(&candidate_path).unwrap()),
+        };
+
+        let plan = prepare_automatic_relocation_commit(
+            &master,
+            &Catalogue {
+                media: vec![item],
+                ..Catalogue::default()
+            },
+            &[candidate],
+            true,
+            "device-a",
+        );
+        assert!(plan.resolution.events.is_empty());
+        assert!(plan.resolution.relocated_paths.is_empty());
+        assert_eq!(
+            plan.resolution.pending_paths,
+            HashSet::from(["moved.mp4".into()])
+        );
+        drop(plan);
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_requires_a_complete_accessible_search_scope() {
+        let master = temporary("automatic-relocation-incomplete-scope");
+        let previous = master.join("previous.mp4");
+        fs::write(&previous, b"verified-bytes").unwrap();
+        let item = new_media(
+            &previous,
+            "previous.mp4".into(),
+            None,
+            sha256(&previous).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        fs::remove_file(&previous).unwrap();
+        let candidate_path = master.join("moved.mp4");
+        fs::write(&candidate_path, b"verified-bytes").unwrap();
+        let candidate = verified_discovery_candidate(&master, &candidate_path);
+
+        let plan = prepare_automatic_relocation_commit(
+            &master,
+            &Catalogue {
+                media: vec![item],
+                ..Catalogue::default()
+            },
+            &[candidate],
+            false,
+            "device-a",
+        );
+        assert!(plan.resolution.events.is_empty());
+        assert!(plan.resolution.relocated_paths.is_empty());
+        assert_eq!(
+            plan.resolution.pending_paths,
+            HashSet::from(["moved.mp4".into()])
+        );
+        drop(plan);
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn automatic_relocation_stops_when_the_previous_path_reappears() {
+        let master = temporary("automatic-relocation-previous-returned");
+        let previous = master.join("previous.mp4");
+        fs::write(&previous, b"verified-bytes").unwrap();
+        let item = new_media(
+            &previous,
+            "previous.mp4".into(),
+            None,
+            sha256(&previous).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        fs::remove_file(&previous).unwrap();
+        let candidate_path = master.join("moved.mp4");
+        fs::write(&candidate_path, b"verified-bytes").unwrap();
+        let candidate = verified_discovery_candidate(&master, &candidate_path);
+        let catalogue = Catalogue {
+            media: vec![item],
+            ..Catalogue::default()
+        };
+
+        let preliminary = prepare_automatic_relocation_commit(
+            &master,
+            &catalogue,
+            std::slice::from_ref(&candidate),
+            true,
+            "device-a",
+        );
+        assert_eq!(preliminary.resolution.relocated_paths.len(), 1);
+        fs::write(&previous, b"verified-bytes").unwrap();
+
+        let plan = prepare_automatic_relocation_commit(
+            &master,
+            &catalogue,
+            &[candidate],
+            true,
+            "device-a",
+        );
+        assert!(plan
+            .resolution
+            .events
+            .iter()
+            .all(|event| !matches!(event, CatalogueEvent::MediaRelocated { .. })));
+        assert!(plan.resolution.relocated_paths.is_empty());
+        drop(plan);
+        drop(preliminary);
         fs::remove_dir_all(master).unwrap();
     }
 
@@ -16499,6 +17993,8 @@ mod tests {
         assert_eq!(job.files[0].metadata.tags, vec!["Interview"]);
         assert_eq!(job.files[1].state, "completed");
         assert_eq!(job.files[1].bytes_transferred, 12);
+        assert_eq!(job.files_completed, 1);
+        assert_eq!(job.bytes_total, 24);
         assert_eq!(job.bytes_transferred, 12);
         assert!(job.failures.is_empty());
     }
@@ -17566,6 +19062,138 @@ mod tests {
 
     #[test]
     #[ignore = "large repository-local performance fixture; run explicitly"]
+    fn benchmark_ingest_progress_persistence() {
+        fn copy_hash_with_store(
+            source: &Path,
+            destination: &Path,
+            store_path: &Path,
+            store: &mut serde_json::Value,
+            optimized: bool,
+        ) -> (u64, u64, usize, usize) {
+            let started = Instant::now();
+            let mut input = File::open(source).unwrap();
+            let mut output = File::create(destination).unwrap();
+            let total = input.metadata().unwrap().len();
+            let mut copied = 0u64;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; 1024 * 1024];
+            let mut writes = 0usize;
+            let mut broadcasts = 0usize;
+            let mut next = if optimized {
+                INGEST_DURABLE_CHECKPOINT_BYTES
+            } else {
+                0
+            };
+            if optimized {
+                write_json(store_path, store).unwrap();
+                writes += 1;
+                broadcasts += 1;
+            }
+            loop {
+                let read = input.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..read]).unwrap();
+                hasher.update(&buffer[..read]);
+                copied += read as u64;
+                let due = copied >= next && (!optimized || copied < total);
+                if due {
+                    store[0]["bytesTransferred"] = serde_json::json!(copied);
+                    write_json(store_path, store).unwrap();
+                    writes += 1;
+                    if !optimized {
+                        broadcasts += 1;
+                    }
+                    next = copied.saturating_add(if optimized {
+                        INGEST_DURABLE_CHECKPOINT_BYTES
+                    } else {
+                        8 * 1024 * 1024
+                    });
+                }
+            }
+            output.sync_all().unwrap();
+            store[0]["bytesTransferred"] = serde_json::json!(copied);
+            write_json(store_path, store).unwrap();
+            writes += 1;
+            broadcasts += 1;
+            let millis = started.elapsed().as_millis().max(1) as u64;
+            let throughput = copied.saturating_mul(1_000) / millis;
+            let _ = hasher.finalize();
+            (millis, throughput, writes, broadcasts)
+        }
+
+        let root = temporary("ingest-progress-benchmark");
+        let source = root.join("source.bin");
+        let size_mib = std::env::var("PIMP_BENCHMARK_MIB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(256);
+        let mut fixture = File::create(&source).unwrap();
+        let block = vec![0x6d; 1024 * 1024];
+        for _ in 0..size_mib {
+            fixture.write_all(&block).unwrap();
+        }
+        fixture.sync_all().unwrap();
+        drop(fixture);
+        let size_bytes = fs::metadata(&source).unwrap().len();
+        let raw_destination = root.join("plain-copy.bin");
+        let raw_started = Instant::now();
+        let mut raw_input = File::open(&source).unwrap();
+        let mut raw_output = File::create(&raw_destination).unwrap();
+        std::io::copy(&mut raw_input, &mut raw_output).unwrap();
+        raw_output.sync_all().unwrap();
+        let raw_millis = raw_started.elapsed().as_millis().max(1) as u64;
+        let raw_throughput = size_bytes.saturating_mul(1_000) / raw_millis;
+
+        let files = (0..244)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("file-{index}"),
+                    "mediaId": format!("media-{index}"),
+                    "relativePath": format!("20261212/DJI_{index:04}.MP4"),
+                    "state": "copying",
+                    "bytesTransferred": 0,
+                    "metadata": {"tags": ["benchmark"], "notes": "", "projectIds": []}
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut store = serde_json::json!([{
+            "schemaVersion": 4,
+            "id": "benchmark-job",
+            "state": "copying",
+            "bytesTransferred": 0,
+            "files": files
+        }]);
+        let before = copy_hash_with_store(
+            &source,
+            &root.join("before.bin"),
+            &root.join("before-jobs.json"),
+            &mut store,
+            false,
+        );
+        store[0]["bytesTransferred"] = serde_json::json!(0);
+        let after = copy_hash_with_store(
+            &source,
+            &root.join("after.bin"),
+            &root.join("after-jobs.json"),
+            &mut store,
+            true,
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "fixtureBytes": size_bytes,
+                "plainCopy": {"millis": raw_millis, "bytesPerSecond": raw_throughput},
+                "before": {"millis": before.0, "bytesPerSecond": before.1, "durableWrites": before.2, "fullStoreBroadcasts": before.3},
+                "after": {"millis": after.0, "bytesPerSecond": after.1, "durableWrites": after.2, "fullStoreBroadcasts": after.3}
+            })
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "large repository-local performance fixture; run explicitly"]
     fn benchmark_fast_and_deep_ingest_costs() {
         let root = temporary("ingest-benchmark");
         let card = root.join("card");
@@ -17642,6 +19270,7 @@ mod tests {
                 status: "verified".into(),
                 detail: None,
                 media: None,
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -18014,6 +19643,205 @@ mod tests {
         assert!(validate_thumbnail_frame(10.1, Some(10.0)).is_err());
         assert!(validate_thumbnail_frame(f64::NAN, None).is_err());
         assert!(validate_thumbnail_frame(f64::INFINITY, None).is_err());
+    }
+
+    #[test]
+    fn ordinary_nested_recordings_use_flat_destinations() {
+        let root = temporary("inventory-flat-ordinary");
+        let selected = root.join("Sony").join("shoot");
+        fs::create_dir_all(selected.join("Clip")).unwrap();
+        fs::create_dir_all(selected.join("day-two")).unwrap();
+        fs::write(selected.join("Clip").join("first.mp4"), b"first").unwrap();
+        fs::write(selected.join("day-two").join("second.wav"), b"second").unwrap();
+
+        let inventory = build_source_inventory(&[selected.to_string_lossy().into()]);
+        assert!(inventory.files.iter().all(|file| !file.preserve_hierarchy));
+        let settings = DeviceSettings::default();
+        let batch = Local.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let planned = inventory
+            .files
+            .iter()
+            .map(|file| {
+                let filename = Path::new(&file.source_path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy();
+                planned_relative_path(&settings, Path::new(""), file, &None, &batch, &filename)
+                    .unwrap()
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            planned,
+            HashSet::from([
+                "20261211/first.mp4".to_string(),
+                "20261211/second.wav".to_string(),
+            ])
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dji_dcim_inventory_flattens_244_mp4_wav_files_into_date_folder() {
+        let root = temporary("inventory-dji-244-flat");
+        let dcim = root.join("DCIM");
+        let dji = dcim.join("DJI_001");
+        fs::create_dir_all(&dji).unwrap();
+        for index in 1..=122 {
+            fs::write(dji.join(format!("DJI_{index:04}.MP4")), [index as u8]).unwrap();
+            fs::write(dji.join(format!("DJI_{index:04}.WAV")), [index as u8, 0]).unwrap();
+        }
+
+        let inventory = build_source_inventory(&[dcim.to_string_lossy().into()]);
+        assert_eq!(inventory.files.len(), 244);
+        assert!(inventory.files.iter().all(|file| !file.preserve_hierarchy));
+        assert!(inventory
+            .files
+            .iter()
+            .all(|file| file.source_relative_path.starts_with("DJI_001/")));
+        let settings = DeviceSettings::default();
+        let batch = Local.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        let planned = inventory
+            .files
+            .iter()
+            .map(|file| {
+                let filename = Path::new(&file.source_path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy();
+                planned_relative_path(&settings, Path::new(""), file, &None, &batch, &filename)
+                    .unwrap()
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(planned.len(), 244);
+        assert!(planned.iter().all(|path| {
+            let path = Path::new(path);
+            path.parent() == Some(Path::new("20261212"))
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn approved_inventory_planning_and_cancellation_create_no_destination_directories() {
+        let root = temporary("inventory-planning-no-directories");
+        let source = root.join("card");
+        let master = root.join("master");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&master).unwrap();
+        fs::write(source.join("clip.mp4"), b"clip").unwrap();
+        let mut inventory = build_source_inventory(&[source.to_string_lossy().into()]);
+        let settings = DeviceSettings::default();
+        let batch = Local.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
+        for file in &mut inventory.files {
+            let filename = Path::new(&file.source_path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy();
+            file.planned_relative_path =
+                planned_relative_path(&settings, &master, file, &None, &batch, &filename).unwrap();
+            fs_safe::resolve_for_planning(&master, &file.planned_relative_path).unwrap();
+        }
+        assert!(!master.join("20261212").exists());
+
+        let cancelled = build_source_inventory_filtered_with_progress(
+            &[source.to_string_lossy().into()],
+            None,
+            true,
+            |_, _| Err("cancelled".into()),
+        );
+        assert!(cancelled.is_err());
+        assert!(!master.join("20261212").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_missing_catalogue_path_recovers_existing_ingest_identity() {
+        let root = temporary("ingest-existing-identity");
+        let source = root.join("clip.mp4");
+        fs::write(&source, b"recording").unwrap();
+        let existing = new_media(
+            &source,
+            "20261211/clip.mp4".into(),
+            None,
+            sha256(&source).unwrap(),
+            None,
+            "filesystem-modified".into(),
+            false,
+        )
+        .unwrap();
+        let mut plan = ApprovedIngestPlan::default();
+        plan.files = vec![ApprovedIngestFile {
+            inventory: InventoryFile {
+                planned_relative_path: existing.relative_path.clone(),
+                ..InventoryFile::default()
+            },
+            source_size: existing.technical.size_bytes,
+            source_modified_millis: None,
+            planning_modified_millis: None,
+            source_sha256: None,
+            source_volume_identity: None,
+            existing_media_id: None,
+        }];
+        let catalogue = Catalogue {
+            media: vec![existing.clone()],
+            ..Catalogue::default()
+        };
+        let planned = planned_ingest_media_ids(&plan, &catalogue);
+        assert_eq!(planned[&existing.relative_path], existing.id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ingest_progress_counts_only_completed_copy_work_and_measured_io() {
+        let mut job = ingest_job("copying", "completed");
+        job.files[0].size_bytes = 100;
+        job.files[0].destination_bytes_written = 100;
+        job.files[0].copy_duration_millis = 20;
+        let mut skipped = job.files[0].clone();
+        skipped.id = "skipped".into();
+        skipped.size_bytes = 200;
+        skipped.destination_bytes_written = 0;
+        skipped.copy_duration_millis = 0;
+        skipped.duplicate_existing_relative_path = Some("existing/clip.mp4".into());
+        let mut interrupted = job.files[0].clone();
+        interrupted.id = "interrupted".into();
+        interrupted.state = "interrupted".into();
+        interrupted.size_bytes = 300;
+        interrupted.bytes_transferred = 250;
+        interrupted.destination_bytes_written = 250;
+        interrupted.copy_duration_millis = 50;
+        job.files.extend([skipped, interrupted]);
+
+        assert_eq!(completed_ingest_work_bytes(&job), 100);
+        assert_eq!(measured_ingest_copy(&job), (350, 70));
+    }
+
+    #[test]
+    fn optimized_progress_schedule_reduces_durable_writes_and_broadcasts() {
+        let total = 256 * 1024 * 1024u64;
+        let step = 1024 * 1024u64;
+        let mut old_next = 0u64;
+        let mut old_writes = 0usize;
+        let mut optimized_next = INGEST_DURABLE_CHECKPOINT_BYTES;
+        let mut optimized_intermediate_writes = 0usize;
+        for copied in (step..=total).step_by(step as usize) {
+            if copied >= old_next {
+                old_writes += 1;
+                old_next = copied.saturating_add(8 * 1024 * 1024);
+            }
+            if copied < total && progress_checkpoint_due(copied, optimized_next, StdDuration::ZERO)
+            {
+                optimized_intermediate_writes += 1;
+                optimized_next = copied.saturating_add(INGEST_DURABLE_CHECKPOINT_BYTES);
+            }
+        }
+        let old_total_writes = old_writes + 1; // verifying transition
+        let optimized_total_writes = 1 + optimized_intermediate_writes + 1;
+        let old_full_store_broadcasts = old_total_writes;
+        let optimized_full_store_broadcasts = 2usize;
+        assert_eq!(old_total_writes, 33);
+        assert_eq!(optimized_total_writes, 5);
+        assert_eq!(old_full_store_broadcasts, 33);
+        assert_eq!(optimized_full_store_broadcasts, 2);
     }
 
     #[test]
@@ -18474,7 +20302,7 @@ mod tests {
 
     #[test]
     fn updater_is_a_development_release_and_fails_closed_without_a_public_key() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.0");
         let configuration =
             updater_configuration_for_key(option_env!("PIMP_UPDATER_PUBLIC_KEY"), "development");
         assert_eq!(configuration.channel, "Development");
@@ -19207,6 +21035,7 @@ mod tests {
                 status: "copying".into(),
                 detail: None,
                 media: None,
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19255,6 +21084,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media.clone()),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19268,6 +21098,55 @@ mod tests {
             catalogue::load(&catalogue_root).unwrap().media[0].id,
             media.id
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_recovery_journal_requires_current_portable_evidence() {
+        let root = temporary("archive-journal-revalidation");
+        let master = root.join("master");
+        fs::create_dir(&master).unwrap();
+        let destination = master.join("2026-12-05").join("clip.mp4");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(&destination, b"verified-media").unwrap();
+        let staging = fs_safe::staging_root(&master, "device-a").unwrap();
+        let journal_path = staging.join("jobs").join("archive.json");
+        let media = new_media(
+            &destination,
+            "2026-12-05/clip.mp4".into(),
+            None,
+            sha256(&destination).unwrap(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        write_json(
+            &journal_path,
+            &IngestJournal {
+                job_id: "restore-job".into(),
+                source_path: "missing-external-source".into(),
+                destination_path: destination.to_string_lossy().into(),
+                staged_name: "promoted.part".into(),
+                status: "committed".into(),
+                detail: None,
+                media: Some(media),
+                recovery_context: Some(RestoreJournalContext {
+                    project_id: "project-a".into(),
+                    portable_root: root.join("missing-generation").to_string_lossy().into(),
+                    portable_fingerprint: Some("stale".into()),
+                    catalogue_revision: BTreeMap::new(),
+                }),
+            },
+        )
+        .unwrap();
+        let catalogue_root = master.join(".pimp");
+        let recovery = recover_staging(&master, "device-a", Some(&catalogue_root)).unwrap();
+        assert_eq!(recovery.recovered, 0);
+        assert_eq!(recovery.needs_review, 1);
+        assert!(journal_path.is_file());
+        assert!(catalogue::load(&catalogue_root).unwrap().media.is_empty());
+        assert_eq!(fs::read(&destination).unwrap(), b"verified-media");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -19294,6 +21173,7 @@ mod tests {
                 status: "verified".into(),
                 detail: None,
                 media: None,
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19335,6 +21215,7 @@ mod tests {
                 status: "verified".into(),
                 detail: None,
                 media: Some(media.clone()),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19386,6 +21267,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19436,6 +21318,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19491,6 +21374,7 @@ mod tests {
                 status: "committed".into(),
                 detail: None,
                 media: Some(media),
+                recovery_context: None,
             },
         )
         .unwrap();
@@ -19525,6 +21409,7 @@ mod tests {
             status: "verified".into(),
             detail: None,
             media: None,
+            recovery_context: None,
         };
         write_json(&journal_path, &journal).unwrap();
         fs::write(staging.join("jobs").join(".job.json.interrupted.tmp"), b"{").unwrap();

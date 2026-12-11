@@ -138,6 +138,30 @@ pub(crate) fn hash_with_evidence(path: &Path) -> Result<(String, ContinuityEvide
     Ok((hash, before))
 }
 
+pub(crate) fn hash_with_protected_evidence_cancellable(
+    path: &Path,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<(String, ContinuityEvidence, File), String> {
+    let mut file = open_protected_read(path)?;
+    let before = evidence_for_handle(&file)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        if cancelled() {
+            return Err("Content verification cancelled safely".into());
+        }
+        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if evidence_for_handle(&file)? != before {
+        return Err("File identity or snapshot changed while hashing".into());
+    }
+    Ok((format!("{:x}", hasher.finalize()), before, file))
+}
+
 pub(crate) fn verify_approved_source_hash(actual: &str, approved: &str) -> Result<(), String> {
     if actual == approved {
         Ok(())
@@ -337,6 +361,22 @@ mod tests {
             format!("{:x}", Sha256::digest(b"staged"))
         );
         drop(file);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancellable_hash_stops_without_returning_partial_evidence() {
+        let root = std::env::temp_dir().join(format!("pimp-cancel-hash-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("fixture.bin");
+        fs::write(&path, vec![0x5a; 2 * 1024 * 1024]).unwrap();
+        let mut checks = 0;
+        let result = hash_with_protected_evidence_cancellable(&path, || {
+            checks += 1;
+            checks > 1
+        });
+        assert!(result.unwrap_err().contains("cancelled safely"));
+        assert!(path.is_file());
         fs::remove_dir_all(root).unwrap();
     }
 }

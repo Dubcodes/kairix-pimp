@@ -1,4 +1,12 @@
-# Kairix PIMP Light 0.5 — Development preview
+# Kairix PIMP Light 0.6 — Development preview
+
+0.6 adds manually initiated incremental Working Project backups. Complete schema-2 generation manifests reference immutable verified SHA-256 objects, so unchanged and renamed content can be reused without another project copy while changed and removed historical versions remain restorable. Portable project metadata, thumbnail/hover assets and compatible future extensions are included. Jobs expose durable progress, safe cancellation, interruption retry and generation history. Schema-1 full-copy backups remain supported.
+
+The corrected 0.6 Development candidate also flattens ordinary DJI `DCIM/DJI_001` MP4/WAV recordings directly beneath the date folder while retaining genuine structure-dependent packages and true cross-root collisions. Inventory planning no longer creates destination folders. Explicit full Library verification can recover unique moved/renamed recordings by protected-handle SHA-256 without reimport, while ambiguous, changed and copied candidates fail closed. Transfer presentation uses decimal GB/MB and MB/s units, and transient progress no longer rewrites/broadcasts the full durable job store at UI frequency.
+
+Explicit archive recovery can add archived metadata only when the current catalogue has no newer authority, and it can register a missing stable identity against an already present Master Bin destination after a final content and state recheck. No retention, pruning, destructive cleanup, cloud adapter or AI implementation is included.
+
+The sections below retain the 0.5 foundation notes that 0.6 builds upon.
 
 The 0.5 source milestone adds portable project recovery and non-destructive restoration from a registered, independently verified external-drive generation. **Restore to Master Bin** preserves stable media IDs and relative paths, stages outside the synchronized Master Bin, independently verifies SHA-256, atomically promotes without overwrite, records interruption/cancellation evidence, and leaves the external originals intact. Portable thumbnails and hover previews are restored when compatible; missing or conflicting derivatives are reported for review without undoing successful recording restores.
 

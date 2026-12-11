@@ -190,7 +190,10 @@ pub fn resolve_project_directory(
     for component in missing {
         let next = current.join(component);
         fs::create_dir(&next).map_err(|error| {
-            format!("Cannot create project directory {}: {error}", next.display())
+            format!(
+                "Cannot create project directory {}: {error}",
+                next.display()
+            )
         })?;
         current = next
             .canonicalize()
@@ -279,6 +282,62 @@ pub fn resolve_for_create(root: &Path, relative: &str) -> Result<PathBuf, String
                         );
                     }
                     current = canonical;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot inspect destination directory {}: {error}",
+                        next.display()
+                    ))
+                }
+            }
+        }
+    }
+    Ok(current.join(filename))
+}
+
+/// Validates a future destination without creating any directory. Existing
+/// ancestors are resolved so links/junctions cannot escape the authorized
+/// root; missing descendants remain lexical until promotion revalidates them.
+pub fn resolve_for_planning(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("Cannot resolve authorized root: {error}"))?;
+    let relative = validate_relative(relative)?;
+    let filename = relative.file_name().ok_or("Destination has no filename")?;
+    let mut current = root.clone();
+    let mut missing = false;
+    if let Some(parent) = relative.parent() {
+        for component in parent.components() {
+            let Component::Normal(component) = component else {
+                return Err("Destination parent contains an unsafe component".into());
+            };
+            let next = current.join(component);
+            if missing {
+                current = next;
+                continue;
+            }
+            match fs::symlink_metadata(&next) {
+                Ok(metadata) => {
+                    if !metadata.is_dir() && !metadata.file_type().is_symlink() {
+                        return Err(format!(
+                            "Destination parent is not a directory: {}",
+                            next.display()
+                        ));
+                    }
+                    let canonical = next.canonicalize().map_err(|error| {
+                        format!(
+                            "Cannot resolve destination parent {}: {error}",
+                            next.display()
+                        )
+                    })?;
+                    if !within(&root, &canonical) || !canonical.is_dir() {
+                        return Err("Destination parent escapes the authorized root".into());
+                    }
+                    current = canonical;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing = true;
+                    current = next;
                 }
                 Err(error) => {
                     return Err(format!(
@@ -423,6 +482,34 @@ mod tests {
         let result = resolve_for_create(&master, "escape/new/clip.mp4");
         assert!(result.is_err());
         assert!(!outside.join("new").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn planning_validation_creates_no_directories_and_rejects_link_escape() {
+        let root = temporary("planning-no-side-effects");
+        let master = root.join("master");
+        let outside = root.join("outside");
+        fs::create_dir(&master).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let planned = resolve_for_planning(&master, "2026-12-12/nested/clip.mp4").unwrap();
+        assert_eq!(
+            planned,
+            master
+                .canonicalize()
+                .unwrap()
+                .join("2026-12-12/nested/clip.mp4")
+        );
+        assert!(!master.join("2026-12-12").exists());
+
+        let link = master.join("escape");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link);
+        if linked.is_ok() {
+            assert!(resolve_for_planning(&master, "escape/clip.mp4").is_err());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
