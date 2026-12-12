@@ -292,7 +292,10 @@ mod tests {
     fn previous_path_observation_distinguishes_present_missing_and_indeterminate() {
         let root = temporary("previous-path");
         fs::create_dir_all(&root).unwrap();
-        assert_eq!(observe_previous_path(&root), PreviousPathObservation::Present);
+        assert_eq!(
+            observe_previous_path(&root),
+            PreviousPathObservation::Present
+        );
         assert_eq!(
             observe_previous_path(&root.join("missing/project")),
             PreviousPathObservation::ConfirmedMissing

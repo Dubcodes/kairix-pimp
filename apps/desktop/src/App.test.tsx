@@ -139,11 +139,23 @@ const mocks = vi.hoisted(() => ({
   backupJobs: [] as import('./bridge').BackupJob[],
   initializeBackupJobs: vi.fn(),
   listBackupJobs: vi.fn(),
+  discoverBackupGenerations: vi.fn(),
   startProjectBackup: vi.fn(),
   retryProjectBackup: vi.fn(),
+  cancelProjectBackup: vi.fn(),
   verifyProjectBackup: vi.fn(),
   registerVerifiedExternalStorage: vi.fn(),
   testProjectBackupRestore: vi.fn(),
+  processingJobs: [] as import('./bridge').ProcessingJob[],
+  analysisResults: [] as import('./bridge').AnalysisResult[],
+  initializeProcessingJobs: vi.fn(),
+  listProcessingJobs: vi.fn(),
+  listAnalysisResults: vi.fn(),
+  enqueueProcessingJob: vi.fn(),
+  cancelProcessingJob: vi.fn(),
+  pauseProcessingJob: vi.fn(),
+  retryProcessingJob: vi.fn(),
+  onProcessingStateChanged: vi.fn(),
   archiveRestoreJobs: [] as import('./bridge').ArchiveRestoreJob[],
   initializeArchiveRestoreJobs: vi.fn(),
   listArchiveRestoreJobs: vi.fn(),
@@ -246,11 +258,21 @@ vi.mock('./bridge', () => ({
     recoverProjectArchive: mocks.recoverProjectArchive,
     initializeBackupJobs: mocks.initializeBackupJobs,
     listBackupJobs: mocks.listBackupJobs,
+    discoverBackupGenerations: mocks.discoverBackupGenerations,
     startProjectBackup: mocks.startProjectBackup,
     retryProjectBackup: mocks.retryProjectBackup,
+    cancelProjectBackup: mocks.cancelProjectBackup,
     verifyProjectBackup: mocks.verifyProjectBackup,
     registerVerifiedExternalStorage: mocks.registerVerifiedExternalStorage,
     testProjectBackupRestore: mocks.testProjectBackupRestore,
+    initializeProcessingJobs: mocks.initializeProcessingJobs,
+    listProcessingJobs: mocks.listProcessingJobs,
+    listAnalysisResults: mocks.listAnalysisResults,
+    enqueueProcessingJob: mocks.enqueueProcessingJob,
+    cancelProcessingJob: mocks.cancelProcessingJob,
+    pauseProcessingJob: mocks.pauseProcessingJob,
+    retryProcessingJob: mocks.retryProcessingJob,
+    onProcessingStateChanged: mocks.onProcessingStateChanged,
     initializeArchiveRestoreJobs: mocks.initializeArchiveRestoreJobs,
     listArchiveRestoreJobs: mocks.listArchiveRestoreJobs,
     restoreVerifiedArchive: mocks.restoreVerifiedArchive,
@@ -349,11 +371,11 @@ describe('native application integration', () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Archive' }));
     expect(
-      screen.getByRole('heading', { name: 'Verified backup' }),
+      screen.getByRole('heading', { name: 'Verified incremental backup' }),
     ).toBeTruthy();
     expect(screen.getByText('Cleanup is unavailable')).toBeTruthy();
     expect(
-      screen.getByRole('button', { name: 'Start verified backup' }),
+      screen.getByRole('button', { name: 'Start incremental backup' }),
     ).toBeDisabled();
     expect(
       screen.getByRole('button', {
@@ -363,6 +385,78 @@ describe('native application integration', () => {
     expect(
       screen.getByRole('button', { name: 'Open official Degoo web app' }),
     ).toBeTruthy();
+  });
+
+  it('cancels an active incremental backup by keyboard', async () => {
+    mocks.backupJobs = [
+      {
+        schemaVersion: 2,
+        id: 'backup-active',
+        projectId: 'project-a',
+        projectName: 'Active Project',
+        sourceRoot: 'C:\\Projects\\Active',
+        destinationRoot: 'E:\\Backups',
+        generationPath: 'E:\\Backups\\generation-a',
+        generationRelativePath: 'Kairix PIMP Backups/project-a/generation-a',
+        destinationVolumeId: 'volume-e',
+        state: 'copying',
+        createdAt: '2026-12-05T00:00:00Z',
+        updatedAt: '2026-12-05T00:00:01Z',
+        filesCompleted: 1,
+        bytesCompleted: 4,
+        manifest: {
+          schemaVersion: 2,
+          backupId: 'backup-active',
+          projectId: 'project-a',
+          createdAt: '2026-12-05T00:00:00Z',
+          sourceFileCount: 2,
+          sourceBytes: 8,
+          collectionComplete: false,
+          assets: [],
+        },
+      },
+    ];
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    const cancel = await screen.findByRole('button', { name: 'Cancel backup' });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.cancelProjectBackup).toHaveBeenCalledWith('backup-active'),
+    );
+  });
+
+  it('discovers existing verified backup generations from the selected root', async () => {
+    mocks.discoverBackupGenerations.mockResolvedValue({
+      root: 'E:\\Backups',
+      manifestsInspected: 2,
+      registered: 1,
+      alreadyRegistered: 1,
+      issues: [],
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    await user.type(
+      screen.getByRole('textbox', {
+        name: /External-drive destination/,
+      }),
+      'E:\\Backups',
+    );
+    const discover = screen.getByRole('button', {
+      name: 'Discover existing backup generations',
+    });
+    discover.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.discoverBackupGenerations).toHaveBeenCalledWith(
+        'E:\\Backups',
+      ),
+    );
+    expect(
+      await screen.findByText(/registered 1 verified generations/),
+    ).toBeVisible();
   });
 
   it('offers registered verified restoration by keyboard and retains external originals', async () => {
@@ -555,10 +649,40 @@ describe('native application integration', () => {
     mocks.initializeBackupJobs.mockImplementation(async () => mocks.backupJobs);
     mocks.listBackupJobs.mockReset();
     mocks.listBackupJobs.mockImplementation(async () => mocks.backupJobs);
+    mocks.discoverBackupGenerations.mockReset();
+    mocks.discoverBackupGenerations.mockResolvedValue({
+      root: 'E:\\Backups',
+      manifestsInspected: 0,
+      registered: 0,
+      alreadyRegistered: 0,
+      issues: [],
+    });
     mocks.startProjectBackup.mockReset();
     mocks.retryProjectBackup.mockReset();
+    mocks.cancelProjectBackup.mockReset();
+    mocks.cancelProjectBackup.mockResolvedValue(undefined);
     mocks.verifyProjectBackup.mockReset();
     mocks.testProjectBackupRestore.mockReset();
+    mocks.processingJobs = [];
+    mocks.analysisResults = [];
+    mocks.initializeProcessingJobs.mockReset();
+    mocks.initializeProcessingJobs.mockImplementation(
+      async () => mocks.processingJobs,
+    );
+    mocks.listProcessingJobs.mockReset();
+    mocks.listProcessingJobs.mockImplementation(
+      async () => mocks.processingJobs,
+    );
+    mocks.listAnalysisResults.mockReset();
+    mocks.listAnalysisResults.mockImplementation(
+      async () => mocks.analysisResults,
+    );
+    mocks.enqueueProcessingJob.mockReset();
+    mocks.cancelProcessingJob.mockReset();
+    mocks.pauseProcessingJob.mockReset();
+    mocks.retryProcessingJob.mockReset();
+    mocks.onProcessingStateChanged.mockReset();
+    mocks.onProcessingStateChanged.mockResolvedValue(() => undefined);
     mocks.archiveRestoreJobs = [];
     mocks.initializeArchiveRestoreJobs.mockReset();
     mocks.initializeArchiveRestoreJobs.mockImplementation(
@@ -2093,7 +2217,7 @@ describe('native application integration', () => {
     expect(mocks.rescan).toHaveBeenCalledWith(false);
     expect(
       await screen.findByText(
-        'Scan complete: 2 registered, 0 changed, 1 pending (0 stabilizing, 1 require full verification, 0 changed during scan), 0 errors.',
+        'Scan complete: 2 registered, 0 relocated, 0 evidence updates, 1 pending (0 stabilizing, 1 require full verification, 0 changed during scan), 0 errors.',
       ),
     ).toBeVisible();
   });
@@ -2176,7 +2300,7 @@ describe('native application integration', () => {
     await user.click(await screen.findByRole('button', { name: 'Ingest' }));
     await user.click(screen.getByRole('button', { name: 'Choose files' }));
     expect(
-      await screen.findByText('1 of 2 files will be copied (4 KB)'),
+      await screen.findByText('1 of 2 files will be copied (4.1 KB)'),
     ).toBeVisible();
     expect(
       screen.getByText(/Excluded:.*Syncthing temporary file/),
@@ -2233,7 +2357,7 @@ describe('native application integration', () => {
       render(<App />);
       await user.click(await screen.findByRole('button', { name: 'Ingest' }));
       await user.click(screen.getByRole('button', { name: 'Choose files' }));
-      await screen.findByText('1 of 1 files will be copied (0 KB)');
+      await screen.findByText('1 of 1 files will be copied (100 B)');
 
       expect(screen.getByRole('radio', { name: initialLabel })).toBeChecked();
       await user.click(screen.getByRole('radio', { name: 'Yesterday' }));
@@ -2320,7 +2444,7 @@ describe('native application integration', () => {
     render(<App />);
     await user.click(await screen.findByRole('button', { name: 'Ingest' }));
     await user.click(screen.getByRole('button', { name: 'Choose files' }));
-    await screen.findByText('1 of 1 files will be copied (0 KB)');
+    await screen.findByText('1 of 1 files will be copied (100 B)');
     await user.click(screen.getByRole('radio', { name: 'Yesterday' }));
     await waitFor(() =>
       expect(mocks.replanIngestDestinations).toHaveBeenCalledWith(
@@ -2447,7 +2571,7 @@ describe('native application integration', () => {
       screen.getByRole('region', { name: 'Background Operations' }),
     ).toBeVisible();
     expect(screen.getByText(/Calculating checksums · A001.MP4/)).toBeVisible();
-    expect(screen.getByText(/0 KB \/ 1 KB read/)).toBeVisible();
+    expect(screen.getByText(/256 B \/ 1.0 KB read/)).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Cancel scan' }));
     expect(mocks.cancelBackgroundOperation).toHaveBeenCalledWith(
       '00000000-0000-4000-8000-000000000099',
@@ -2638,6 +2762,7 @@ describe('native application integration', () => {
       ...testJob('cleanup', 'copying'),
       cleanupRequested: false,
       cleanupAuthorizationRevision: 4,
+      cleanupAuthorizationLockedRevision: null,
       cleanupState: 'authorized',
       cleanupIssues: [
         {

@@ -271,6 +271,8 @@ export interface BackupAsset {
   relativePath: string;
   sizeBytes: number;
   sha256: string;
+  modifiedMillis?: number;
+  objectRelativePath?: string;
 }
 export interface BackupManifest {
   schemaVersion: number;
@@ -280,6 +282,8 @@ export interface BackupManifest {
   sourceFileCount: number;
   sourceBytes: number;
   collectionComplete: boolean;
+  backupKind?: string;
+  parentBackupId?: string;
   assets: BackupAsset[];
 }
 export type BackupJobState =
@@ -288,6 +292,7 @@ export type BackupJobState =
   | 'verifying'
   | 'verified'
   | 'interrupted'
+  | 'cancelled'
   | 'failed'
   | 'needs-attention';
 export interface BackupJob {
@@ -307,6 +312,8 @@ export interface BackupJob {
   bytesCompleted: number;
   currentFile?: string;
   error?: string;
+  filesReused?: number;
+  bytesReused?: number;
   manifest: BackupManifest;
 }
 export interface RestoreTestResult {
@@ -314,6 +321,70 @@ export interface RestoreTestResult {
   filesVerified: number;
   bytesVerified: number;
   verifiedAt: string;
+}
+export interface BackupDiscoveryResult {
+  root: string;
+  manifestsInspected: number;
+  registered: number;
+  alreadyRegistered: number;
+  issues: string[];
+}
+export interface AnalysisResult {
+  schemaVersion: 1;
+  id: string;
+  mediaId: string;
+  contentSha256: string;
+  configurationHash: string;
+  startedAt: string;
+  completedAt: string;
+  provenance: {
+    pipeline: string;
+    pipelineVersion: string;
+    modelId: string;
+    modelVersion: string;
+    runtime: string;
+    configuration: Record<string, unknown>;
+  };
+  summary: string;
+  transcript: Array<{
+    startSeconds: number;
+    endSeconds: number;
+    text: string;
+    speaker?: string;
+    confidence?: number;
+  }>;
+  visualObservations: Array<{
+    timestampSeconds: number;
+    kind: string;
+    label: string;
+    confidence?: number;
+    detail: string;
+  }>;
+  extensions: Record<string, unknown>;
+}
+export interface ProcessingJob {
+  schemaVersion: 1;
+  id: string;
+  mediaId: string;
+  contentSha256: string;
+  configurationHash: string;
+  state:
+    | 'queued'
+    | 'running'
+    | 'paused'
+    | 'interrupted'
+    | 'failed'
+    | 'cancelled'
+    | 'completed';
+  stage: string;
+  progress: number;
+  attempt: number;
+  queuedAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  resultId?: string;
+  error?: string;
 }
 export interface ExternalStorageRegistration {
   backupId: string;
@@ -387,6 +458,7 @@ export interface Catalogue {
 export interface RescanResult {
   scanned: number;
   registered: number;
+  relocated?: number;
   changed: number;
   pending: number;
   pendingDetails: PendingDiscoveryCounts;
@@ -405,6 +477,7 @@ export interface DiscoveryStatus {
   filesProcessed: number;
   totalFiles: number;
   registered: number;
+  relocated?: number;
   changed: number;
   pending: number;
   pendingDetails: PendingDiscoveryCounts;
@@ -655,7 +728,7 @@ export interface IngestJob {
   filesCompleted: number;
   cleanupRequested?: boolean;
   cleanupAuthorizationRevision?: number;
-  cleanupAuthorizationLockedRevision?: number;
+  cleanupAuthorizationLockedRevision?: number | null;
   cleanupState?: string;
   cleanupIssues?: CleanupIssue[];
   cleanupScopeComplete?: boolean;
@@ -891,6 +964,12 @@ export const desktopBridge = {
     listen<BackupJob[]>('backup-jobs-changed', (event) =>
       handler(event.payload),
     ),
+  onProcessingStateChanged: (
+    handler: (jobs: ProcessingJob[]) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ProcessingJob[]>('processing-state-changed', (event) =>
+      handler(event.payload),
+    ),
   onArchiveRestoreJobsChanged: (
     handler: (jobs: ArchiveRestoreJob[]) => void,
   ): Promise<UnlistenFn> =>
@@ -949,6 +1028,30 @@ export const desktopBridge = {
   listArchiveRestoreJobs: () =>
     invoke<ArchiveRestoreJob[]>('list_archive_restore_jobs'),
   listBackupJobs: () => invoke<BackupJob[]>('list_backup_jobs'),
+  initializeProcessingJobs: () =>
+    invoke<ProcessingJob[]>('initialize_processing_jobs'),
+  listProcessingJobs: () => invoke<ProcessingJob[]>('list_processing_jobs'),
+  listAnalysisResults: () => invoke<AnalysisResult[]>('list_analysis_results'),
+  enqueueProcessingJob: (
+    mediaId: string,
+    configuration: Record<string, unknown>,
+  ) =>
+    invoke<ProcessingJob>('enqueue_processing_job', {
+      mediaId,
+      configuration,
+    }),
+  registerAnalysisResult: (result: AnalysisResult) =>
+    invoke<AnalysisResult>('register_analysis_result', { result }),
+  cancelProcessingJob: (jobId: string) =>
+    invoke<ProcessingJob>('cancel_processing_job', { jobId }),
+  pauseProcessingJob: (jobId: string) =>
+    invoke<ProcessingJob>('pause_processing_job', { jobId }),
+  retryProcessingJob: (jobId: string) =>
+    invoke<ProcessingJob>('retry_processing_job', { jobId }),
+  discoverBackupGenerations: (selectedRoot: string) =>
+    invoke<BackupDiscoveryResult>('discover_backup_generations', {
+      selectedRoot,
+    }),
   startProjectBackup: (projectId: string, destinationRoot: string) =>
     invoke<BackupJob>('start_project_backup', {
       projectId,
@@ -956,6 +1059,8 @@ export const desktopBridge = {
     }),
   retryProjectBackup: (jobId: string, destinationRoot?: string) =>
     invoke<BackupJob>('retry_project_backup', { jobId, destinationRoot }),
+  cancelProjectBackup: (jobId: string) =>
+    invoke<void>('cancel_project_backup', { jobId }),
   verifyProjectBackup: (jobId: string) =>
     invoke<BackupJob>('verify_project_backup', { jobId }),
   registerVerifiedExternalStorage: (jobId: string) =>

@@ -377,6 +377,82 @@ pub fn restoration_patches(
         .collect()
 }
 
+/// Explicit recovery may use a portable snapshot when the current event vector
+/// is an ancestor of (or equal to) that snapshot. Any event unknown to the
+/// snapshot is newer authority and blocks additive metadata recovery.
+pub fn explicit_restoration_patches(
+    metadata: &PortableProjectMetadata,
+    catalogue: &Catalogue,
+    current_revision: &BTreeMap<String, u64>,
+) -> Vec<RestorationPatch> {
+    if !portable_metadata_has_no_newer_authority(metadata, current_revision) {
+        return vec![];
+    }
+    restoration_patches_at_allowed_revision(metadata, catalogue)
+}
+
+pub fn portable_metadata_has_no_newer_authority(
+    metadata: &PortableProjectMetadata,
+    current_revision: &BTreeMap<String, u64>,
+) -> bool {
+    metadata.schema_version > 0
+        && metadata.schema_version <= PORTABLE_METADATA_SCHEMA_VERSION
+        && !metadata.catalogue_revision.is_empty()
+        && current_revision.iter().all(|(device, sequence)| {
+            metadata
+                .catalogue_revision
+                .get(device)
+                .is_some_and(|portable| sequence <= portable)
+        })
+}
+
+fn restoration_patches_at_allowed_revision(
+    metadata: &PortableProjectMetadata,
+    catalogue: &Catalogue,
+) -> Vec<RestorationPatch> {
+    metadata
+        .media
+        .iter()
+        .filter_map(|portable| {
+            let current = catalogue
+                .media
+                .iter()
+                .find(|media| media.id == portable.id && media.sha256 == portable.sha256)?;
+            let tags_to_add = portable
+                .tags
+                .iter()
+                .filter(|tag| {
+                    !current
+                        .tags
+                        .iter()
+                        .any(|value| value.eq_ignore_ascii_case(tag))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let projects_to_add = portable
+                .project_ids
+                .iter()
+                .filter(|project| !current.project_ids.contains(project))
+                .cloned()
+                .collect::<Vec<_>>();
+            let notes_if_empty = (current.notes.is_empty() && !portable.notes.is_empty())
+                .then(|| portable.notes.clone());
+            let favourite_if_false = !current.favourite && portable.favourite;
+            (!tags_to_add.is_empty()
+                || !projects_to_add.is_empty()
+                || notes_if_empty.is_some()
+                || favourite_if_false)
+                .then(|| RestorationPatch {
+                    media_id: current.id.clone(),
+                    tags_to_add,
+                    projects_to_add,
+                    notes_if_empty,
+                    favourite_if_false,
+                })
+        })
+        .collect()
+}
+
 pub fn portable_metadata_is_current(
     metadata: &PortableProjectMetadata,
     current_revision: &BTreeMap<String, u64>,
@@ -748,6 +824,50 @@ mod tests {
     }
 
     #[test]
+    fn explicit_recovery_accepts_ancestor_revision_but_rejects_newer_authority() {
+        let source = Catalogue {
+            media: vec![media("stable", "hash", &["project-a"])],
+            projects: vec![project("project-a", true)],
+            ..Default::default()
+        };
+        let metadata = build_portable_metadata(
+            &source.projects[0],
+            &source,
+            ProjectFinalizationReport {
+                project_id: "project-a".into(),
+                generated_at: "now".into(),
+                collected_recordings: vec![],
+                unresolved_dependencies: vec![],
+                missing_files: vec![],
+                shared_with_unfinished_projects: vec![],
+                issues: vec![],
+                premiere_evidence_state: "current".into(),
+                archive_complete: false,
+            },
+            BTreeMap::from([("device-a".into(), 5), ("device-b".into(), 2)]),
+            BTreeMap::new(),
+            &HashMap::new(),
+        );
+        let mut current = media("stable", "hash", &[]);
+        current.tags.clear();
+        current.notes.clear();
+        current.favourite = false;
+        let target = Catalogue {
+            media: vec![current],
+            ..Default::default()
+        };
+        let ancestor = BTreeMap::from([("device-a".into(), 4)]);
+        assert_eq!(
+            explicit_restoration_patches(&metadata, &target, &ancestor).len(),
+            1
+        );
+        let unrelated_newer = BTreeMap::from([("device-a".into(), 4), ("device-c".into(), 1)]);
+        assert!(explicit_restoration_patches(&metadata, &target, &unrelated_newer).is_empty());
+        let newer_known = BTreeMap::from([("device-a".into(), 6)]);
+        assert!(explicit_restoration_patches(&metadata, &target, &newer_known).is_empty());
+    }
+
+    #[test]
     fn portable_metadata_includes_content_collected_unassigned_media() {
         let mut collected_media = media("stable", "hash", &[]);
         collected_media.file_type = "mp4".into();
@@ -1016,6 +1136,8 @@ mod tests {
                 relative_path: "Collected/first.mp4".into(),
                 size_bytes: 4,
                 sha256: "hash-a".into(),
+                modified_millis: None,
+                object_relative_path: None,
             }],
             ..Default::default()
         };
