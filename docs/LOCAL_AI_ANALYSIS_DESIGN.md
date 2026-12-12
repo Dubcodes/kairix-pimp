@@ -2,7 +2,9 @@
 
 ## Status and edition boundary
 
-This is a design for a future PIMP Full milestone. No inference runtime, model or analysis worker ships in PIMP Light. Analysis is opt-in, offline and device-local; ingest, verification, browsing and manual metadata remain usable when the worker is absent, paused or failed. Generated evidence never changes original media or silently replaces manual metadata.
+The schema, persistent queue, reuse boundary, portable preservation and read-only review workspace are implemented as the 0.6 Light-safe foundation. No inference runtime, model or analysis worker ships in PIMP Light. Analysis is opt-in, offline and device-local; ingest, verification, browsing and manual metadata remain usable when the worker is absent, paused or failed. Generated evidence never changes original media or silently replaces manual metadata.
+
+The implemented schema-1 result binds a stable result/media ID to the media content SHA-256 and a canonical processing-configuration SHA-256. It records RFC 3339 start/completion timestamps, pipeline/model/runtime provenance, timestamped transcript segments, timestamped visual observations, a summary and forward-compatible extensions. Unsupported schemas and invalid hashes, timestamps, confidence values or observation ranges are rejected. A result ID is immutable: an identical repeat is idempotent and different evidence with the same ID conflicts.
 
 ## Bounded pipeline
 
@@ -77,6 +79,8 @@ Observations are immutable evidence for one pipeline run. Summaries are separate
 3. Add scene sampling and one licensed small vision model; measure coverage and false certainty before enabling summaries.
 4. Add optional non-speech audio events and summary regeneration.
 5. Run installed, long-recording, interruption, upgrade and model-migration acceptance before calling Full operational.
+
+Phase 1 is implemented. Jobs are device-local and persist queued, paused, interrupted, failed, cancelled and completed terminal evidence. Restart converts an in-flight job to explicit retryable interruption. Content plus configuration identity reuses a compatible registered result. The future worker entry point must hold the existing governor's background maintenance permit for its entire operation, so ingest, verification, playback and interactive preview admission remain higher priority. The Processing workspace can search compatible synthetic transcript/visual evidence and open the Clip Viewer at its timestamp. Portable project extension `kairix.analysis.v1` merges relevant immutable results without discarding compatible prior evidence; project backup already includes that metadata. No model acquisition, decoding, inference, external API request or automatic metadata mutation is implemented.
 
 Indicative—not measured—resource targets are a 1–3 GB quantized model footprint per enabled worker, 4–8 GB available system RAM for CPU inference, optional 4–8 GB VRAM for accelerated vision, and a default of one decode/inference job at a time. Actual models, sampling intervals, throughput and minimum hardware must be chosen from repository-recorded benchmarks and license review, not these estimates.
 

@@ -10,7 +10,7 @@ use walkdir::WalkDir;
 
 use crate::{fs_safe, sha256};
 
-pub const BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const BACKUP_SCHEMA_VERSION: u32 = 2;
 pub const BACKUP_MANIFEST_NAME: &str = "kairix-pimp-backup-manifest.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -25,6 +25,10 @@ pub struct BackupManifest {
     #[serde(default)]
     pub collection_complete: bool,
     #[serde(default)]
+    pub backup_kind: String,
+    #[serde(default)]
+    pub parent_backup_id: Option<String>,
+    #[serde(default)]
     pub assets: Vec<BackupAsset>,
 }
 
@@ -34,6 +38,30 @@ pub struct BackupAsset {
     pub relative_path: String,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub modified_millis: Option<u64>,
+    /// Schema-2 assets live in the immutable destination-root object store.
+    /// Absence means the schema-1 generation-relative full-copy layout.
+    #[serde(default)]
+    pub object_relative_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupAssetEvidence {
+    pub relative_path: String,
+    #[serde(default)]
+    pub source_identity: String,
+    #[serde(default)]
+    pub source_modified_millis: Option<u64>,
+    #[serde(default)]
+    pub source_modified_nanos: Option<String>,
+    #[serde(default)]
+    pub stored_identity: String,
+    #[serde(default)]
+    pub stored_modified_millis: Option<u64>,
+    #[serde(default)]
+    pub stored_modified_nanos: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -61,6 +89,12 @@ pub struct BackupJob {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub files_reused: usize,
+    #[serde(default)]
+    pub bytes_reused: u64,
+    #[serde(default)]
+    pub evidence: Vec<BackupAssetEvidence>,
+    #[serde(default)]
     pub manifest: BackupManifest,
 }
 
@@ -73,6 +107,7 @@ pub struct RestoreTestResult {
     pub verified_at: String,
 }
 
+#[allow(dead_code)]
 pub fn plan_backup(
     project_id: &str,
     project_name: &str,
@@ -122,6 +157,8 @@ pub fn plan_backup(
             relative_path,
             size_bytes,
             sha256: sha256(entry.path())?,
+            modified_millis: None,
+            object_relative_path: None,
         });
     }
     assets.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -154,7 +191,7 @@ pub fn plan_backup(
     let generation_path = destination_root.join(&generation_relative_path);
     let volume_id = destination_volume_identity(&destination_root)?;
     Ok(BackupJob {
-        schema_version: BACKUP_SCHEMA_VERSION,
+        schema_version: 1,
         id: backup_id.clone(),
         project_id: project_id.into(),
         project_name: project_name.into(),
@@ -172,14 +209,19 @@ pub fn plan_backup(
         bytes_completed: 0,
         current_file: None,
         error: None,
+        files_reused: 0,
+        bytes_reused: 0,
+        evidence: vec![],
         manifest: BackupManifest {
-            schema_version: BACKUP_SCHEMA_VERSION,
+            schema_version: 1,
             backup_id,
             project_id: project_id.into(),
             created_at,
             source_file_count: assets.len(),
             source_bytes,
             collection_complete: false,
+            backup_kind: "full-copy".into(),
+            parent_backup_id: None,
             assets,
         },
     })
@@ -352,7 +394,7 @@ pub fn execute_backup(
 pub fn verify_backup(job: &BackupJob) -> Result<(), String> {
     let generation = verify_backup_location(job)?;
     for asset in &job.manifest.assets {
-        let destination = fs_safe::resolve_existing(&generation, &asset.relative_path)?;
+        let destination = resolve_backup_asset(job, &generation, asset)?;
         if destination
             .metadata()
             .map_err(|error| error.to_string())?
@@ -364,6 +406,24 @@ pub fn verify_backup(job: &BackupJob) -> Result<(), String> {
                 "Backup verification failed for {}",
                 asset.relative_path
             ));
+        }
+        if asset.object_relative_path.is_some()
+            && (asset.relative_path == crate::project_finalization::PORTABLE_METADATA_FILENAME
+                || asset.relative_path.starts_with(".pimp-portable/"))
+        {
+            let portable = fs_safe::resolve_existing(&generation, &asset.relative_path)?;
+            if portable
+                .metadata()
+                .map_err(|error| error.to_string())?
+                .len()
+                != asset.size_bytes
+                || sha256(&portable)? != asset.sha256
+            {
+                return Err(format!(
+                    "Portable generation asset verification failed for {}",
+                    asset.relative_path
+                ));
+            }
         }
     }
     Ok(())
@@ -386,6 +446,35 @@ pub fn verify_backup_location(job: &BackupJob) -> Result<PathBuf, String> {
         return Err("Backup generation escaped the destination root".into());
     }
     Ok(generation)
+}
+
+pub fn resolve_backup_asset(
+    job: &BackupJob,
+    generation: &Path,
+    asset: &BackupAsset,
+) -> Result<PathBuf, String> {
+    if let Some(relative) = asset.object_relative_path.as_deref() {
+        let destination_root = PathBuf::from(&job.destination_root)
+            .canonicalize()
+            .map_err(|error| format!("Backup destination is unavailable: {error}"))?;
+        fs_safe::resolve_existing(&destination_root, relative)
+    } else {
+        fs_safe::resolve_existing(generation, &asset.relative_path)
+    }
+}
+
+pub fn resolve_backup_relative(
+    job: &BackupJob,
+    generation: &Path,
+    relative_path: &str,
+) -> Result<PathBuf, String> {
+    let asset = job
+        .manifest
+        .assets
+        .iter()
+        .find(|asset| asset.relative_path == relative_path)
+        .ok_or_else(|| format!("Backup manifest has no asset for {relative_path}"))?;
+    resolve_backup_asset(job, generation, asset)
 }
 
 pub fn restore_backup_test(
@@ -424,7 +513,7 @@ pub fn restore_backup_test(
         .ok_or("Restore-test staging has no parent directory")?
         .to_path_buf();
     for asset in &job.manifest.assets {
-        let source = fs_safe::resolve_existing(&generation, &asset.relative_path)?;
+        let source = resolve_backup_asset(job, &generation, asset)?;
         let staged = fs_safe::resolve_for_create(&staging, &asset.relative_path)?;
         copy_and_flush(&source, &staged)?;
         if sha256(&staged)? != asset.sha256 {
@@ -474,7 +563,7 @@ pub fn restore_backup_test(
     })
 }
 
-fn copy_and_flush(source: &Path, destination: &Path) -> Result<(), String> {
+pub(crate) fn copy_and_flush(source: &Path, destination: &Path) -> Result<(), String> {
     let mut input = File::open(source)
         .map_err(|error| format!("Cannot open backup source {}: {error}", source.display()))?;
     let mut output = OpenOptions::new()
@@ -495,7 +584,7 @@ fn copy_and_flush(source: &Path, destination: &Path) -> Result<(), String> {
     output.sync_all().map_err(|error| error.to_string())
 }
 
-fn write_new_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn write_new_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -519,12 +608,12 @@ fn fail_job(
     Err(message.into())
 }
 
-fn touch(job: &mut BackupJob) {
+pub(crate) fn touch(job: &mut BackupJob) {
     job.updated_at = Utc::now().to_rfc3339();
 }
 
 #[cfg(windows)]
-fn destination_volume_identity(path: &Path) -> Result<String, String> {
+pub(crate) fn destination_volume_identity(path: &Path) -> Result<String, String> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -579,7 +668,7 @@ fn destination_volume_identity(path: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn destination_volume_identity(path: &Path) -> Result<String, String> {
+pub(crate) fn destination_volume_identity(path: &Path) -> Result<String, String> {
     Ok(format!(
         "path:{}",
         path.canonicalize()

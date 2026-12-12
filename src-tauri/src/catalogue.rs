@@ -225,7 +225,11 @@ pub enum CatalogueEvent {
         observed_sha256: Option<String>,
         #[serde(rename = "needsReview")]
         needs_review: bool,
-        #[serde(default, rename = "verificationMethod", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "verificationMethod",
+            skip_serializing_if = "Option::is_none"
+        )]
         verification_method: Option<String>,
     },
     #[serde(rename = "media.relocated")]
@@ -683,16 +687,14 @@ fn add_conflict(catalogue: &mut Catalogue, conflict: MetadataConflict) {
 }
 
 fn normalized_media_identity_path(value: &str) -> String {
-    value
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_lowercase()
+    value.replace('\\', "/").trim_matches('/').to_lowercase()
 }
 
 fn registration_aliases(
     events: &[EventEnvelope],
 ) -> (HashMap<String, String>, Vec<MetadataConflict>) {
-    let mut by_path = BTreeMap::<String, BTreeMap<String, Vec<(&EventEnvelope, &MediaItem)>>>::new();
+    let mut by_path =
+        BTreeMap::<String, BTreeMap<String, Vec<(&EventEnvelope, &MediaItem)>>>::new();
     let mut identities_by_id = HashMap::<String, HashSet<(String, String)>>::new();
     for envelope in events {
         let CatalogueEvent::MediaRegistered { media } = &envelope.event else {
@@ -761,7 +763,10 @@ fn registration_aliases(
 }
 
 fn canonical_media_id<'a>(aliases: &'a HashMap<String, String>, media_id: &'a str) -> &'a str {
-    aliases.get(media_id).map(String::as_str).unwrap_or(media_id)
+    aliases
+        .get(media_id)
+        .map(String::as_str)
+        .unwrap_or(media_id)
 }
 
 pub fn rebuild(mut read: EventRead) -> Catalogue {
@@ -839,8 +844,7 @@ pub fn rebuild(mut read: EventRead) -> Catalogue {
                 for (field, values) in [
                     ("tags", item.tags.clone()),
                     ("projectIds", item.project_ids.clone()),
-                ]
-                {
+                ] {
                     let set = additions
                         .entry(format!("{canonical_id}:{field}"))
                         .or_default();
@@ -1147,24 +1151,31 @@ pub fn rebuild(mut read: EventRead) -> Catalogue {
                     continue;
                 }
                 let key = format!("{media_id}:relativePath");
-                let should_apply = if let Some((previous, previous_value)) = scalar_versions.get(&key) {
-                    if !happens_before(previous, &envelope) {
-                        add_conflict(
-                            &mut catalogue,
-                            MetadataConflict {
-                                entity_id: media_id.clone(),
-                                field: "relativePath".into(),
-                                event_ids: vec![previous.event_id.clone(), envelope.event_id.clone()],
-                                values: vec![previous_value.clone(), Value::String(relative_path.clone())],
-                            },
-                        );
-                        concurrent_key(&envelope) > concurrent_key(previous)
+                let should_apply =
+                    if let Some((previous, previous_value)) = scalar_versions.get(&key) {
+                        if !happens_before(previous, &envelope) {
+                            add_conflict(
+                                &mut catalogue,
+                                MetadataConflict {
+                                    entity_id: media_id.clone(),
+                                    field: "relativePath".into(),
+                                    event_ids: vec![
+                                        previous.event_id.clone(),
+                                        envelope.event_id.clone(),
+                                    ],
+                                    values: vec![
+                                        previous_value.clone(),
+                                        Value::String(relative_path.clone()),
+                                    ],
+                                },
+                            );
+                            concurrent_key(&envelope) > concurrent_key(previous)
+                        } else {
+                            true
+                        }
                     } else {
                         true
-                    }
-                } else {
-                    true
-                };
+                    };
                 if should_apply {
                     if let Some(item) = media.get_mut(&media_id) {
                         item.relative_path = relative_path.clone();
@@ -1304,17 +1315,21 @@ pub fn rebuild(mut read: EventRead) -> Catalogue {
         project.media_ids.sort();
     }
     catalogue.media = media.into_values().collect();
-    catalogue
-        .media
-        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then_with(|| a.id.cmp(&b.id)));
+    catalogue.media.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     catalogue.projects = projects.into_values().collect();
     catalogue
         .projects
         .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     catalogue.folders = folders.into_values().collect();
-    catalogue
-        .folders
-        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then_with(|| a.id.cmp(&b.id)));
+    catalogue.folders.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     catalogue.issues.extend(read.issues);
     catalogue.updated_at = Utc::now().to_rfc3339();
     pair_audio(&mut catalogue);
@@ -1465,16 +1480,12 @@ pub fn pair_audio(catalogue: &mut Catalogue) {
         );
         videos.entry(key).or_default().push(item.id.clone());
     }
-    for item in catalogue
-        .media
-        .iter_mut()
-        .filter(|item| {
-            matches!(
-                item.file_type.to_ascii_lowercase().as_str(),
-                "mp4" | "mov" | "m4v"
-            )
-        })
-    {
+    for item in catalogue.media.iter_mut().filter(|item| {
+        matches!(
+            item.file_type.to_ascii_lowercase().as_str(),
+            "mp4" | "mov" | "m4v"
+        )
+    }) {
         let path = Path::new(&item.relative_path);
         let key = (
             path.parent()
@@ -1529,7 +1540,9 @@ pub fn migrate_legacy_snapshot(root: &Path, _device_id: &str) -> Result<(), Stri
                 Some(stream) => stream.to_owned(),
                 None => recover_legacy_migration_stream(root, &legacy)?,
             };
-            if Path::new(&stream).file_name().and_then(|name| name.to_str())
+            if Path::new(&stream)
+                .file_name()
+                .and_then(|name| name.to_str())
                 != Some(stream.as_str())
                 || !stream.ends_with(".jsonl")
             {
@@ -1696,8 +1709,7 @@ fn migration_stream_matches(legacy: &Catalogue, stream: &str, bytes: &[u8]) -> b
     let Some(device) = stream.strip_suffix(".jsonl") else {
         return false;
     };
-    device.starts_with("migration-")
-        && bytes == legacy_migration_content(legacy, device).as_bytes()
+    device.starts_with("migration-") && bytes == legacy_migration_content(legacy, device).as_bytes()
 }
 
 fn recover_legacy_migration_stream(root: &Path, legacy: &Catalogue) -> Result<String, String> {
@@ -1805,8 +1817,16 @@ mod tests {
         let audio_hash = audio.sha256.clone();
         let catalogue = rebuild(EventRead {
             events: vec![
-                envelope("device-a", 1, CatalogueEvent::MediaRegistered { media: video }),
-                envelope("device-a", 2, CatalogueEvent::MediaRegistered { media: audio }),
+                envelope(
+                    "device-a",
+                    1,
+                    CatalogueEvent::MediaRegistered { media: video },
+                ),
+                envelope(
+                    "device-a",
+                    2,
+                    CatalogueEvent::MediaRegistered { media: audio },
+                ),
                 envelope(
                     "device-a",
                     3,
@@ -1830,7 +1850,11 @@ mod tests {
             ],
             ..Default::default()
         });
-        let video = catalogue.media.iter().find(|item| item.id == "video").unwrap();
+        let video = catalogue
+            .media
+            .iter()
+            .find(|item| item.id == "video")
+            .unwrap();
         assert_eq!(video.relative_path, "20261120/clip.mp4");
         assert_eq!(video.tags, vec!["DJI"]);
         assert_eq!(video.project_ids, vec!["project-1"]);
@@ -1846,8 +1870,16 @@ mod tests {
         let second = item("second", "new/clip.mp4", "mp4");
         let catalogue = rebuild(EventRead {
             events: vec![
-                envelope("device-a", 1, CatalogueEvent::MediaRegistered { media: first }),
-                envelope("device-a", 2, CatalogueEvent::MediaRegistered { media: second }),
+                envelope(
+                    "device-a",
+                    1,
+                    CatalogueEvent::MediaRegistered { media: first },
+                ),
+                envelope(
+                    "device-a",
+                    2,
+                    CatalogueEvent::MediaRegistered { media: second },
+                ),
                 envelope(
                     "device-a",
                     3,
@@ -1872,7 +1904,12 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            catalogue.media.iter().find(|item| item.id == "first").unwrap().relative_path,
+            catalogue
+                .media
+                .iter()
+                .find(|item| item.id == "first")
+                .unwrap()
+                .relative_path,
             "old/clip.mp4"
         );
         let fields = catalogue
@@ -2004,10 +2041,7 @@ mod tests {
             .find(|media| media.file_type.eq_ignore_ascii_case("mp4"))
             .unwrap();
         assert_eq!(video.id, "media-a");
-        assert_eq!(
-            video.tags,
-            vec!["Camera A", "Camera B", "Synced later"]
-        );
+        assert_eq!(video.tags, vec!["Camera A", "Camera B", "Synced later"]);
         assert_eq!(video.project_ids, vec!["project-a", "project-b"]);
         assert!(video.favourite);
         assert_eq!(video.attached_audio_id.as_deref(), Some("audio"));
@@ -2110,10 +2144,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(catalogue.media.len(), 2);
-        assert!(catalogue
-            .media
-            .iter()
-            .any(|media| media.id == "decomposed"));
+        assert!(catalogue.media.iter().any(|media| media.id == "decomposed"));
     }
 
     #[test]
@@ -2897,11 +2928,7 @@ mod tests {
         };
         let backup = serde_json::to_vec_pretty(&legacy).unwrap();
         fs::write(root.join("catalogue.json"), &backup).unwrap();
-        fs::write(
-            root.join("catalogue.pre-events-v1.backup.json"),
-            &backup,
-        )
-        .unwrap();
+        fs::write(root.join("catalogue.pre-events-v1.backup.json"), &backup).unwrap();
         fs::create_dir_all(event_dir(&root)).unwrap();
         let stream_name = "migration-desktop.jsonl";
         let stream = legacy_migration_content(&legacy, "migration-desktop");
@@ -2920,11 +2947,12 @@ mod tests {
 
         migrate_legacy_snapshot(&root, "desktop").unwrap();
 
-        assert_eq!(fs::read_to_string(event_dir(&root).join(stream_name)).unwrap(), stream);
-        let marker: Value = serde_json::from_slice(
-            &fs::read(root.join("migration-v2.json")).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(
+            fs::read_to_string(event_dir(&root).join(stream_name)).unwrap(),
+            stream
+        );
+        let marker: Value =
+            serde_json::from_slice(&fs::read(root.join("migration-v2.json")).unwrap()).unwrap();
         assert_eq!(marker["eventStream"], stream_name);
         assert_eq!(marker["sourceSha256"], sha256_bytes(&backup));
         assert_eq!(load(&root).unwrap().media[0].id, "legacy-media");

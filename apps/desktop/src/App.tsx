@@ -18,6 +18,7 @@ import {
   Clock3,
   Coffee,
   Copy,
+  Cpu,
   FileText,
   Folder,
   FolderOpen,
@@ -42,6 +43,7 @@ import {
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
 import { MediaThumbnail } from './components/MediaThumbnail';
+import { ProcessingWorkspace } from './components/ProcessingWorkspace';
 import {
   desktopBridge,
   emptyCatalogue,
@@ -52,6 +54,8 @@ import {
   type Catalogue,
   type AppInfo,
   type BackupJob,
+  type AnalysisResult,
+  type ProcessingJob,
   type ArchiveRestoreJob,
   type BackgroundOperation,
   type DeviceSettings,
@@ -99,8 +103,19 @@ import {
 } from './media-grouping';
 import { sortLibraryMedia, type LibraryMediaSort } from './library-sort';
 import { nextDiscoveryDelay } from './discovery-schedule';
+import {
+  hasActiveProgressJob,
+  measuredIngestThroughput,
+} from './ingest-progress';
+import {
+  formatDecimalBytes,
+  formatEta,
+  formatTransferBytes,
+  formatTransferRate,
+} from './format-units';
 
-type View = 'Ingest' | 'Library' | 'Projects' | 'Archive' | 'Settings';
+type View =
+  'Ingest' | 'Library' | 'Projects' | 'Processing' | 'Archive' | 'Settings';
 type SettingsSection =
   | 'General'
   | 'Library & Storage'
@@ -124,6 +139,7 @@ const icons = {
   Ingest: Inbox,
   Library,
   Projects: UsersRound,
+  Processing: Cpu,
   Archive,
   Settings,
 };
@@ -137,10 +153,7 @@ const projectCategoryLabels: Record<string, string> = {
   'notes-documentation': 'Notes and documentation',
   other: 'Other project assets',
 };
-const size = (bytes: number) =>
-  bytes < 1024 * 1024
-    ? `${Math.round(bytes / 1024)} KB`
-    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+const size = formatDecimalBytes;
 const duration = (seconds?: number) =>
   seconds == null
     ? '—'
@@ -430,6 +443,7 @@ export function App() {
   const [ingestBatchTags, setIngestBatchTags] = useState<string[]>([]);
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [viewerMediaId, setViewerMediaId] = useState<string>();
+  const [viewerSeekSeconds, setViewerSeekSeconds] = useState<number>();
   const [viewerSource, setViewerSource] = useState<string>();
   const [viewerError, setViewerError] = useState('');
   const [viewerProxyBusy, setViewerProxyBusy] = useState(false);
@@ -490,6 +504,9 @@ export function App() {
   const [backupProjectId, setBackupProjectId] = useState<string>();
   const [backupDestination, setBackupDestination] = useState('');
   const [backupJobs, setBackupJobs] = useState<BackupJob[]>([]);
+  const [processingJobs, setProcessingJobs] = useState<ProcessingJob[]>([]);
+  const [analysisResults, setAnalysisResults] = useState<AnalysisResult[]>([]);
+  const [processingBusy, setProcessingBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const [archiveRestoreJobs, setArchiveRestoreJobs] = useState<
     ArchiveRestoreJob[]
@@ -671,7 +688,7 @@ export function App() {
         }
         if (announce) {
           setMessage(
-            `${full ? 'Full verification' : 'Scan'} complete: ${result.registered} registered, ${result.changed} changed, ${result.pending} pending (${result.pendingDetails.stabilizing} stabilizing, ${result.pendingDetails.needsFullVerification} require full verification, ${result.pendingDetails.changedDuringScan} changed during scan), ${result.errors} errors.`,
+            `${full ? 'Full verification' : 'Scan'} complete: ${result.registered} registered, ${result.relocated ?? 0} relocated, ${result.changed} evidence updates, ${result.pending} pending (${result.pendingDetails.stabilizing} stabilizing, ${result.pendingDetails.needsFullVerification} require full verification, ${result.pendingDetails.changedDuringScan} changed during scan), ${result.errors} errors.`,
           );
         }
         return result;
@@ -862,6 +879,8 @@ export function App() {
           setView((loaded.startupPage as View | undefined) ?? 'Library');
           setJobs(await desktopBridge.initializeIngestJobs());
           setBackupJobs(await desktopBridge.initializeBackupJobs());
+          setProcessingJobs(await desktopBridge.initializeProcessingJobs());
+          setAnalysisResults(await desktopBridge.listAnalysisResults());
           setArchiveRestoreJobs(
             await desktopBridge.initializeArchiveRestoreJobs(),
           );
@@ -896,6 +915,22 @@ export function App() {
     void desktopBridge.onBackupJobsChanged(setBackupJobs).then((unlisten) => {
       stop = unlisten;
     });
+    return () => stop?.();
+  }, [native]);
+  useEffect(() => {
+    if (!native) return;
+    let stop: (() => void) | undefined;
+    void desktopBridge
+      .onProcessingStateChanged((nextJobs) => {
+        setProcessingJobs(nextJobs);
+        void desktopBridge
+          .listAnalysisResults()
+          .then(setAnalysisResults)
+          .catch(() => undefined);
+      })
+      .then((unlisten) => {
+        stop = unlisten;
+      });
     return () => stop?.();
   }, [native]);
   useEffect(() => {
@@ -3062,7 +3097,7 @@ export function App() {
       );
       setBackupJobs(await desktopBridge.listBackupJobs());
       setMessage(
-        `Verified ${completed.manifest.sourceFileCount} files on the destination drive.`,
+        `Verified generation with ${completed.manifest.sourceFileCount} files; ${completed.filesReused ?? 0} unchanged files reused without another project copy.`,
       );
     } catch (reason) {
       setBackupJobs(
@@ -3072,6 +3107,84 @@ export function App() {
     } finally {
       setBackupBusy(false);
     }
+  };
+  const cancelBackup = async (jobId: string) => {
+    try {
+      await desktopBridge.cancelProjectBackup(jobId);
+      setMessage(
+        'Cancellation requested. The worker will stop at a safe file boundary.',
+      );
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+  };
+  const discoverBackups = async () => {
+    if (!backupDestination) return;
+    setBackupBusy(true);
+    setError('');
+    try {
+      const result =
+        await desktopBridge.discoverBackupGenerations(backupDestination);
+      setBackupJobs(await desktopBridge.listBackupJobs());
+      setMessage(
+        `Inspected ${result.manifestsInspected} backup manifests; registered ${result.registered} verified generations and reused ${result.alreadyRegistered} existing records.`,
+      );
+      if (result.issues.length) setError(result.issues.join(' '));
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+  const refreshProcessing = async () => {
+    const [nextJobs, nextResults] = await Promise.all([
+      desktopBridge.listProcessingJobs(),
+      desktopBridge.listAnalysisResults(),
+    ]);
+    setProcessingJobs(nextJobs);
+    setAnalysisResults(nextResults);
+  };
+  const queueProcessing = async (mediaIds: string[]) => {
+    setProcessingBusy(true);
+    setError('');
+    try {
+      for (const mediaId of mediaIds) {
+        await desktopBridge.enqueueProcessingJob(mediaId, {
+          schemaVersion: 1,
+          transcript: true,
+          visualObservations: true,
+          execution: 'local-only',
+        });
+      }
+      await refreshProcessing();
+      setMessage(
+        `${mediaIds.length} recording${mediaIds.length === 1 ? '' : 's'} queued. PIMP Light will not run inference until a compatible local worker is installed in a future milestone.`,
+      );
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setProcessingBusy(false);
+    }
+  };
+  const updateProcessing = async (
+    operation: (jobId: string) => Promise<ProcessingJob>,
+    jobId: string,
+  ) => {
+    setProcessingBusy(true);
+    setError('');
+    try {
+      await operation(jobId);
+      await refreshProcessing();
+    } catch (reason) {
+      setError(errorText(reason));
+    } finally {
+      setProcessingBusy(false);
+    }
+  };
+  const openAnalysisTimecode = (mediaId: string, seconds: number) => {
+    setView('Library');
+    setViewerSeekSeconds(seconds);
+    openClipViewer(mediaId);
   };
   const retryBackup = async (jobId: string) => {
     const destinationRoot = await desktopBridge.chooseFolder();
@@ -3228,6 +3341,8 @@ export function App() {
       'removing',
     ].includes(job.state),
   );
+  const activeProgress =
+    progress && hasActiveProgressJob(progress, jobs) ? progress : undefined;
   const completedJobs = jobs.filter(jobIsClearableHistory);
   const needsAttentionJobs = jobs.filter(
     (job) => !activeJobs.includes(job) && !completedJobs.includes(job),
@@ -3504,7 +3619,7 @@ export function App() {
                     </>
                   )}
                   {operation.bytesTotal
-                    ? ` · ${size(operation.bytesCompleted)} / ${size(operation.bytesTotal)} read`
+                    ? ` · ${formatTransferBytes(operation.bytesCompleted)} / ${formatTransferBytes(operation.bytesTotal)} read`
                     : ''}
                   {operation.kind ===
                   'playback-proxy' ? null : operation.kind ===
@@ -3542,11 +3657,14 @@ export function App() {
                     <strong>{job.files.length} file ingest</strong>
                     <small>
                       {job.state} · {job.filesCompleted}/{job.files.length}{' '}
-                      complete · {size(job.bytesTransferred)} /{' '}
-                      {size(job.bytesTotal)} ·{' '}
+                      complete · {formatTransferBytes(job.bytesTransferred)} /{' '}
+                      {formatTransferBytes(job.bytesTotal)} ·{' '}
                       {(job.verificationMode ?? 'deep') === 'deep'
                         ? 'Deep verification'
                         : 'Fast verification'}
+                      {measuredIngestThroughput(job)
+                        ? ` · ${formatTransferRate(measuredIngestThroughput(job)!)} measured copy throughput`
+                        : ''}
                     </small>
                   </div>
                   <div className="job-actions">
@@ -3592,7 +3710,7 @@ export function App() {
                     type="checkbox"
                     checked={job.cleanupRequested ?? false}
                     disabled={
-                      job.cleanupAuthorizationLockedRevision !== undefined ||
+                      job.cleanupAuthorizationLockedRevision != null ||
                       (![
                         'queued',
                         'copying',
@@ -3612,7 +3730,7 @@ export function App() {
                   Automatically delete ingested files from SD card
                 </label>
                 <small>
-                  {job.cleanupAuthorizationLockedRevision !== undefined
+                  {job.cleanupAuthorizationLockedRevision != null
                     ? `Locked at authorization revision ${job.cleanupAuthorizationLockedRevision} because cleanup revalidation began.`
                     : 'Job-specific and editable until native cleanup revalidation begins.'}{' '}
                   {cleanupAcceptanceMode
@@ -3848,7 +3966,7 @@ export function App() {
                               verified
                             </strong>
                             <small>
-                              {size(job.bytesTotal)} ·{' '}
+                              {formatTransferBytes(job.bytesTotal)} ·{' '}
                               {new Date(job.updatedAt).toLocaleString()} ·{' '}
                               {exceptions === 0
                                 ? 'No exceptions'
@@ -5317,7 +5435,7 @@ export function App() {
                       <dt>Measured throughput</dt>
                       <dd>
                         {primaryOperationThroughput
-                          ? `${size(primaryOperationThroughput)}/s`
+                          ? formatTransferRate(primaryOperationThroughput)
                           : 'Unavailable for the current operation'}
                       </dd>
                     </div>
@@ -5385,6 +5503,29 @@ export function App() {
               )}
             </div>
           </section>
+        ) : view === 'Processing' ? (
+          <ProcessingWorkspace
+            media={catalogue.media}
+            selectedMediaIds={selected}
+            jobs={processingJobs}
+            results={analysisResults}
+            backgroundPaused={settings.backgroundProcessingPaused}
+            busy={processingBusy}
+            onQueue={queueProcessing}
+            onPauseJob={(jobId) =>
+              updateProcessing(desktopBridge.pauseProcessingJob, jobId)
+            }
+            onRetryJob={(jobId) =>
+              updateProcessing(desktopBridge.retryProcessingJob, jobId)
+            }
+            onCancelJob={(jobId) =>
+              updateProcessing(desktopBridge.cancelProcessingJob, jobId)
+            }
+            onSetBackgroundPaused={async (paused) => {
+              persistPreference({ backgroundProcessingPaused: paused });
+            }}
+            onOpenTimecode={openAnalysisTimecode}
+          />
         ) : view === 'Library' ? (
           <>
             <section className="toolbar">
@@ -5552,6 +5693,20 @@ export function App() {
                         playsInline
                         aria-label={`Playback ${viewerRecording.originalFilename}`}
                         onLoadedMetadata={() => {
+                          if (
+                            viewerSeekSeconds != null &&
+                            viewerVideoRef.current
+                          ) {
+                            viewerVideoRef.current.currentTime = Math.min(
+                              viewerSeekSeconds,
+                              Math.max(
+                                0,
+                                viewerVideoRef.current.duration ||
+                                  viewerSeekSeconds,
+                              ),
+                            );
+                            setViewerSeekSeconds(undefined);
+                          }
                           const elapsed = Math.round(
                             performance.now() - viewerPlaybackStartedAt.current,
                           );
@@ -7116,14 +7271,14 @@ export function App() {
                 <div className="source-list" aria-label="Source inventory">
                   <strong>
                     {sdGrabberMode
-                      ? `${inventory.copyFileCount} new recording${inventory.copyFileCount === 1 ? '' : 's'} — ${size(inventory.copyBytes)}`
-                      : `${inventory.copyFileCount} of ${inventory.totalFileCount} files will be copied (${size(inventory.copyBytes)})`}
+                      ? `${inventory.copyFileCount} new recording${inventory.copyFileCount === 1 ? '' : 's'} — ${formatTransferBytes(inventory.copyBytes)}`
+                      : `${inventory.copyFileCount} of ${inventory.totalFileCount} files will be copied (${formatTransferBytes(inventory.copyBytes)})`}
                   </strong>
                   {sdGrabberMode && (
                     <>
                       <small>
                         {inventory.alreadyImportedFileCount} already imported —{' '}
-                        {size(inventory.alreadyImportedBytes)}
+                        {formatTransferBytes(inventory.alreadyImportedBytes)}
                       </small>
                       <small
                         className={
@@ -7131,7 +7286,7 @@ export function App() {
                         }
                       >
                         {inventory.attentionFileCount} require attention —{' '}
-                        {size(inventory.attentionBytes)}
+                        {formatTransferBytes(inventory.attentionBytes)}
                       </small>
                     </>
                   )}
@@ -7143,7 +7298,8 @@ export function App() {
                         {inventory.alreadyImportedFileCount === 1
                           ? ''
                           : 's'}{' '}
-                        will be skipped ({size(inventory.alreadyImportedBytes)})
+                        will be skipped (
+                        {formatTransferBytes(inventory.alreadyImportedBytes)})
                       </small>
                     )}
                   <small>
@@ -7212,23 +7368,23 @@ export function App() {
               {inventoryError && (
                 <small className="error">{inventoryError}</small>
               )}
-              {progress && (
+              {activeProgress && (
                 <div className="ingest-transfer-progress" role="status">
                   <progress
-                    value={progress.bytesComplete}
-                    max={progress.bytesTotal || 1}
+                    value={activeProgress.bytesComplete}
+                    max={activeProgress.bytesTotal || 1}
                   />
                   <small>
-                    {progress.phase === 'verifying'
+                    {activeProgress.phase === 'verifying'
                       ? 'Finalizing staged copy'
                       : 'Copying and hashing source'}{' '}
-                    · {size(progress.bytesComplete)} /{' '}
-                    {size(progress.bytesTotal)}
-                    {progress.bytesPerSecond
-                      ? ` · ${size(progress.bytesPerSecond)}/s`
+                    · {formatTransferBytes(activeProgress.bytesComplete)} /{' '}
+                    {formatTransferBytes(activeProgress.bytesTotal)}
+                    {activeProgress.bytesPerSecond
+                      ? ` · ${formatTransferRate(activeProgress.bytesPerSecond)}`
                       : ''}
-                    {progress.etaSeconds !== undefined
-                      ? ` · about ${duration(progress.etaSeconds)} remaining`
+                    {activeProgress.etaSeconds !== undefined
+                      ? ` · about ${formatEta(activeProgress.etaSeconds)} remaining`
                       : ''}
                   </small>
                 </div>
@@ -8346,12 +8502,12 @@ export function App() {
           )
         ) : (
           <section className="settings-form backup-workspace">
-            <h2>Verified backup</h2>
+            <h2>Verified incremental backup</h2>
             <p>
-              Copy a complete project folder to a separate drive. PIMP stages
-              each file on that drive, preserves its hierarchy, refuses
-              overwrites, and verifies every SHA-256 hash before marking the
-              backup verified.
+              Create a complete historical generation on a separate drive. PIMP
+              reuses identity-bound verified content that has not changed,
+              stores changed versions immutably, preserves project metadata and
+              portable derivatives, and refuses overwrites.
             </p>
             <SearchableComboBox
               label="Project to back up"
@@ -8390,13 +8546,20 @@ export function App() {
             </button>
             <button
               type="button"
+              disabled={backupBusy || archiveRestoreBusy || !backupDestination}
+              onClick={() => void discoverBackups()}
+            >
+              Discover existing backup generations
+            </button>
+            <button
+              type="button"
               className="primary"
               disabled={backupBusy || !backupProjectId || !backupDestination}
               onClick={() => void startBackup()}
             >
               {backupBusy
                 ? 'Backup operation running…'
-                : 'Start verified backup'}
+                : 'Start incremental backup'}
             </button>
 
             <div className="backup-safety" role="note">
@@ -8452,9 +8615,24 @@ export function App() {
                         files · {size(job.bytesCompleted)} /{' '}
                         {size(job.manifest.sourceBytes)}
                       </small>
+                      {(job.filesReused ?? 0) > 0 && (
+                        <small>
+                          Reused {job.filesReused} unchanged files ·{' '}
+                          {size(job.bytesReused ?? 0)}
+                        </small>
+                      )}
                       {job.error && <p role="alert">{job.error}</p>}
                       <div className="project-actions">
-                        {job.state === 'verified' ? (
+                        {['prepared', 'copying', 'verifying'].includes(
+                          job.state,
+                        ) ? (
+                          <button
+                            type="button"
+                            onClick={() => void cancelBackup(job.id)}
+                          >
+                            Cancel backup
+                          </button>
+                        ) : job.state === 'verified' ? (
                           <>
                             <button
                               type="button"
@@ -8544,7 +8722,8 @@ export function App() {
                       />
                       <small>
                         {job.filesCompleted} / {job.files.length} recordings ·{' '}
-                        {size(job.bytesCompleted)} / {size(job.bytesTotal)}
+                        {formatTransferBytes(job.bytesCompleted)} /{' '}
+                        {formatTransferBytes(job.bytesTotal)}
                       </small>
                       {job.issues.length > 0 && (
                         <p role="alert">{job.issues.join(' ')}</p>
