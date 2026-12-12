@@ -1,6 +1,16 @@
-# Kairix PIMP Light 0.4 — Development candidate
+# Kairix PIMP Light 0.5 — Development preview
 
-Kairix PIMP Light 0.4 is the next Windows Development candidate. Public `v0.3.0` remains the current immutable download until this source is reviewed and explicitly promoted. PIMP remains copy-only in ordinary builds: original source removal is unavailable.
+The 0.5 source milestone adds portable project recovery and non-destructive restoration from a registered, independently verified external-drive generation. **Restore to Master Bin** preserves stable media IDs and relative paths, stages outside the synchronized Master Bin, independently verifies SHA-256, atomically promotes without overwrite, records interruption/cancellation evidence, and leaves the external originals intact. Portable thumbnails and hover previews are restored when compatible; missing or conflicting derivatives are reported for review without undoing successful recording restores.
+
+External registration now includes only recordings proven present in the verified generation. Recovery revalidates catalogue identity, paths, storage settings, portable metadata revision and concurrent edits immediately before commits. Unsupported portable schemas remain untouched. Project completion cannot be committed after cancellation.
+
+Final 0.5 corrections separate missing-identity recovery from mutable metadata restoration, so unrelated catalogue activity no longer blocks a verified identity while newer edits and removals remain protected. Restore to Master Bin can also use the authorized returned-project folder directly. Native restore execution is single-flight with per-operation cancellation, immediate pre-promotion scope checks and accurate durable terminal states; registered restores avoid a redundant full-generation content pass while retaining independent per-recording verification.
+
+This is still Development source, not a published 0.5 release. It does not authorize cleanup, prove Premiere archive independence, schedule backups or settle Syncthing/retention policy. Installed removable-drive, interruption, low-space and two-device acceptance remains required.
+
+## Public 0.4 baseline
+
+Kairix PIMP Light 0.4 is the current public Windows Development release. The project-finalization milestone continues from its immutable `v0.4.0` source baseline. PIMP remains copy-only in ordinary builds: original source removal is unavailable.
 
 ## What is working
 
@@ -32,7 +42,7 @@ These cleanup corrections do not enable production deletion. The ordinary applic
 
 - Production SD-card/source deletion remains disabled pending physical removable-media acceptance and a separate activation review.
 - Full automatic project finalization is not implemented.
-- Returned-project discovery reconnects identity and the device-local path only; complete archived-media/project restoration and portable analysis-result packaging are not implemented.
+- Returned-project discovery reconnects identity and the device-local path. The 0.5 source can explicitly recover portable identity and restore verified registered recordings, but installed-device acceptance and portable analysis-result packaging remain incomplete.
 - AI analysis and Storyteller functionality are not implemented.
 - The Premiere companion proof has automated interchange coverage but has not completed broad installed Premiere acceptance.
 - Real two-device Syncthing, production-camera/card, large-library installed performance and complete production-codec acceptance remain open.

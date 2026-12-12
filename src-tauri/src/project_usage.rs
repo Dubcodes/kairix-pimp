@@ -147,6 +147,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: String::new(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         }
     }
 

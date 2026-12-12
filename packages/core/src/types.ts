@@ -95,6 +95,9 @@ export interface ProjectRecord {
   createdAt: string;
   notes?: string;
   tags?: string[];
+  completedAt?: string;
+  reopenedAt?: string;
+  archiveVerifiedAt?: string;
 }
 
 export type CatalogueEvent =

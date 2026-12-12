@@ -94,6 +94,14 @@ pub struct ProjectRecord {
     #[serde(default)]
     pub tags: Vec<String>,
     pub created_at: String,
+    /// User workflow state only. Completion never implies archive verification
+    /// or cleanup eligibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_verified_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1899,6 +1907,9 @@ mod tests {
             notes: String::new(),
             tags: vec![],
             created_at: "2026-10-23T00:00:00Z".into(),
+            completed_at: None,
+            reopened_at: None,
+            archive_verified_at: None,
         };
         let events = vec![
             envelope(
@@ -2844,6 +2855,9 @@ mod tests {
                 notes: "note".into(),
                 tags: vec!["tag".into()],
                 created_at: "2026-10-22T00:00:00Z".into(),
+                completed_at: None,
+                reopened_at: None,
+                archive_verified_at: None,
             }],
             folders: vec![FolderRecord {
                 id: "legacy-folder".into(),
