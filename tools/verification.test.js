@@ -90,4 +90,33 @@ describe('mandatory release verification', () => {
       }
     }
   });
+
+  it('preflights the same public-key config that signed NSIS packaging consumes', () => {
+    const workflow = readFileSync(
+      '.github/workflows/signed-beta-update.yml',
+      'utf8',
+    );
+    const configPath = "Join-Path $env:RUNNER_TEMP 'pimp-signed-updater.json'";
+    const preflight = workflow.slice(
+      workflow.indexOf(
+        'Validate updater key and prepare Tauri packaging configuration',
+      ),
+      workflow.indexOf('Install FFmpeg for mandatory media tests'),
+    );
+    const build = workflow.slice(
+      workflow.indexOf('Build signed NSIS updater payload'),
+      workflow.indexOf('Resolve immutable versioned signed assets'),
+    );
+    expect(preflight).toContain('--write-packaging-config $configPath');
+    expect(preflight).toContain(configPath);
+    expect(preflight).not.toContain('TAURI_SIGNING_PRIVATE_KEY');
+    expect(build).toContain(configPath);
+    expect(build).toContain(
+      '$config.plugins.updater.pubkey -cne $env:PIMP_UPDATER_PUBLIC_KEY',
+    );
+    expect(build).toContain('build --bundles nsis --config $configPath');
+    expect(
+      workflow.indexOf('New updater assets fail signature verification'),
+    ).toBeLessThan(workflow.indexOf('gh release upload $env:RELEASE_TAG'));
+  });
 });
