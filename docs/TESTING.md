@@ -9,6 +9,10 @@ Never mark a check passed unless it was executed against the reported revision. 
 - Component coverage opens folder actions by keyboard, requires a visible relocation review, and approves only exact matches.
 - Installed acceptance must use disposable synthetic files inside a configured Master Bin. Confirm Explorer navigation and that relinking changes no source bytes. Production media remains read-only.
 
+The 0.6.1 regression additionally exercises targeted quick-scan candidate admission, actual hashed-byte reporting, relocation-only frontend refresh and queued manual scans. Use Windows-style mixed-case `.MP4`/`.WAV` paths with a pre-existing catalogue, 244 flattened DJI files and 37 unrelated/new candidates. Confirm the 244 identities survive restart without duplicates and the other candidates are not falsely relocated. Ambiguous sizes, changed bytes, inaccessible traversal and a reappearing previous path must remain pending.
+
+Premiere discovery coverage uses disposable top-level project folders with one stable primary `.prproj`, excluded autosave/recovery/preview/generated paths and an explicit multiple-primary conflict. Usage tests keep current identity-matched imports positive when timeline evidence is partial. Folder-date tests include leap/calendar validation, suffixes, nested separators and proof that underlying selection/sort keys are unchanged.
+
 ## Current repository commands
 
 From `J:\projects\kairix-pimp`:

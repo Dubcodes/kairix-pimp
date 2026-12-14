@@ -1,6 +1,12 @@
 # Windows releases and signed updates
 
-Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.4.0` is the current immutable Development release.
+Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.6.0` is immutable; `0.6.1` remains Development source until separately reviewed and published.
+
+## Signing-key continuity and recovery
+
+The updater public key embedded in an installed build defines that installation's trust continuity. Every later automatic-update payload must be signed by the matching protected private key; rotating or regenerating a key does not transparently migrate existing installations. The encrypted private key and its recovery material must therefore have an access-controlled, tested offline backup owned by the release operator, with documented custodians and restoration drills outside this public repository.
+
+If the signing key or password is lost, do not regenerate a replacement under the same channel and do not publish unverifiable payloads. Freeze signed-channel promotion, preserve existing immutable releases, document the incident, and ship a manually reviewed installer bootstrap that embeds a newly approved public key. If private material may be compromised, revoke channel publication access immediately and treat every not-yet-independently-reviewed signed artifact as untrusted. Keys, passwords, recovery material and private-key fingerprints tied to secret storage never belong in source, logs, issues, prompts or release assets.
 
 ## Version and classification policy
 

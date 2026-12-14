@@ -4,6 +4,8 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
 
 export type DateMode = 'today' | 'original-file-dates';
+export type FolderDateDisplay =
+  'original' | 'readable' | 'long' | 'numeric' | 'iso';
 export type ThumbnailHoldFrame =
   | 'first'
   | '10-percent'
@@ -45,6 +47,7 @@ export interface DeviceSettings {
     | 'system'
     | 'high-contrast';
   density: 'comfortable' | 'compact';
+  folderDateDisplay?: FolderDateDisplay;
   libraryThumbnailWidth: number;
   showAttachedAudioSeparately: boolean;
   sidebarCollapsed?: boolean;
@@ -102,6 +105,8 @@ export interface NativeDragThreshold {
 export interface ReturnedProjectDiscoveryResult {
   foldersInspected: number;
   manifestsFound: number;
+  primaryProjectsFound?: number;
+  projectsRegistered?: number;
   reassociated: number;
   metadataRestored: number;
   conflicts: number;
@@ -195,6 +200,7 @@ export interface RelocationMatch {
   detail: string;
 }
 export interface RelocationReview {
+  searchedDestination?: string;
   matches: RelocationMatch[];
   exact: number;
   unresolved: number;
@@ -253,6 +259,12 @@ export interface ProjectInventory {
         | 'unclassified-project-reference'
         | 'previously-referenced-in-saved-project';
       mediaId?: string;
+      location?:
+        | 'master-bin'
+        | 'project-local'
+        | 'external-shared'
+        | 'missing'
+        | 'unclassified';
       sequenceIds: string[];
       timelinePlacements: number;
     }>;
@@ -463,6 +475,7 @@ export interface RescanResult {
   pending: number;
   pendingDetails: PendingDiscoveryCounts;
   errors: number;
+  bytesHashed?: number;
   full: boolean;
   completedAt: string;
 }
@@ -482,6 +495,7 @@ export interface DiscoveryStatus {
   pending: number;
   pendingDetails: PendingDiscoveryCounts;
   errors: number;
+  bytesHashed?: number;
   startedAt?: string;
   lastCompletedAt?: string;
 }
@@ -767,6 +781,7 @@ export const emptySettings = (): DeviceSettings => ({
   updateChannel: 'development',
   theme: 'graphite',
   density: 'comfortable',
+  folderDateDisplay: 'original',
   libraryThumbnailWidth: 240,
   showAttachedAudioSeparately: false,
   sidebarCollapsed: false,
@@ -946,6 +961,11 @@ export const desktopBridge = {
     invoke<ReturnedProjectDiscoveryResult>('discover_returned_projects'),
   listProjectUsageEvidence: () =>
     invoke<ProjectUsageEvidence[]>('list_project_usage_evidence'),
+  getSavedProjectIndex: (projectId: string) =>
+    invoke<NonNullable<ProjectInventory['premiereIndex']> | null>(
+      'get_saved_project_index',
+      { projectId },
+    ),
   onProgress: (
     handler: (progress: IngestProgress) => void,
   ): Promise<UnlistenFn> =>

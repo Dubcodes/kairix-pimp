@@ -4,6 +4,8 @@
 
 PIMP uses a Tauri 2 desktop shell, a React/TypeScript frontend, portable TypeScript domain logic, and narrow native adapters. The Node adapter remains the detailed automated-test reference for filesystem behavior. The compiled Rust/Tauri host exposes only settings, catalogue, ingest, metadata, project, rescan and known-media path operations; normal UI state comes from the persisted catalogue rather than fixtures. Windows Explorer actions accept a media ID, reload the catalogue, canonically resolve the stored relative path beneath Master Bin and reject unavailable or escaping paths before calling `SHOpenFolderAndSelectItems`; the webview never supplies an arbitrary path.
 
+Library quick discovery is metadata-first. It can schedule maintenance-priority SHA-256 reconciliation for stable unknown files whose sizes match confirmed missing identities. Full integrity verification remains an explicit separate operation. Working Projects discovery similarly observes bounded top-level metadata, registers one stable primary Premiere file through the existing project identity/manifest transaction, and leaves ambiguous folders for review. The frontend polls these bounded native operations independently of catalogue event delivery and never edits a `.prproj`.
+
 Tauri was selected over Electron for a smaller runtime distribution and explicit capability boundaries. React supports composable accessible UI. Rust is reserved for trusted host operations and durable orchestration; FFmpeg remains an external child process invoked with explicit argument arrays.
 
 ```text
