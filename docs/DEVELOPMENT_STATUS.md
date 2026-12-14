@@ -4,7 +4,15 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Manual incremental project backups and the Light-safe local-processing foundation for source version `0.6.0` Development, extending the completed 0.5 portable archive and restoration foundation.
+Installed-workflow corrections for source version `0.6.1` Development, retaining the completed 0.5/0.6 archive, incremental-backup, processing-foundation and ingest work.
+
+The 0.6.1 checkpoint adds metadata-first background relocation reconciliation for uniquely plausible missing identities, while optional full integrity verification remains separate. Targeted reads use the volume governor, retain protected-handle and commit-time scope/continuity safeguards, and report actual bytes hashed. Manual scans queue behind an active scan instead of disappearing, and relocation-only results refresh the frontend catalogue. Manual review now shows the exact searched destination and narrow-scope guidance.
+
+Working Projects discovery recognizes one stable top-level primary `.prproj` in a new project folder. Autosave, recovery, preview and generated paths are excluded. Multiple primary files require review. While the app is open, an independent 60-second poll indexes eligible saved projects in bounded passes and refreshes Library usage and the open Projects workspace. Unchanged snapshots are reused.
+
+Current identity-matched Premiere import evidence establishes project membership independently of timeline coverage. Manual assignments, current imports, timeline use and historical evidence remain distinct. Missing saved paths can resolve via a direct verified catalogue relocation to the current path. References distinguish Master Bin, project-local, external shared, missing and unclassified locations. Numeric pseudo-paths remain unclassified.
+
+Folder date display is a device-local presentation choice (original, readable, long, numeric or ISO). It validates `YYYYMMDD` prefixes and preserves suffixes/nesting without changing physical folders, portable paths, ingest grouping or sorting.
 
 Completed checkpoints in this milestone:
 
@@ -45,11 +53,12 @@ Completed checkpoints in this milestone:
 ## Partial or unaccepted functionality
 
 - Finalization produces review evidence; it does not prove a self-contained archive or authorize cleanup. Missing, stale or incomplete Premiere evidence remains uncertain.
-- Automatic reindexing is bounded to previously indexed projects. Newly discovered project files still require Project inventory.
+- Automatic project indexing is bounded and metadata-polled. Installed acceptance must still cover unstable Premiere save replacement, very large projects and multiple-primary review on a production-like disposable project tree.
+- Saved-project rebind currently covers direct relocation events. Validate multi-hop relocation, unsupported Premiere graphs and time-base fields separately. No real Premiere host session was exercised in this checkpoint.
 - Registered external generations normally require an existing exact catalogue identity. Authorized returned projects may recover a missing identity during explicit restoration, including an exact already-present Master Bin destination after immediate content/state revalidation; identity-only fields are used whenever newer authority exists.
 - External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved. Shared objects are intentionally never pruned in 0.6.
 - Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
-- Automatic relocation still requires installed large-catalogue, slow-volume, cancellation and real moved-project acceptance; automated evidence uses synthetic files only.
+- Automatic relocation still requires installed 1,274-record catalogue acceptance, slow-volume/cancellation measurement and confirmation that the reported 244 moved DJI plus 37 additional candidates reconcile without unrelated rereads. Automated evidence uses synthetic files only.
 - Future targeted UI work includes stable-ID workspace restoration, multi-selection preservation, focus restoration, clearer availability presentation, compact card metadata, anchored contextual menus and optional shared-element Clip Viewer transitions. These improvements must retain the compact Ingest layout, unobstructed thumbnail scrubbing, existing motion tokens and reduced-motion behavior rather than triggering a visual overhaul.
 - Backup-root discovery is explicit and bounded; automatic drive watching, retention, pruning and generation repair remain unimplemented.
 - Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.

@@ -9,6 +9,7 @@ use walkdir::WalkDir;
 
 const MANIFEST_NAME: &str = ".pimp-project.json";
 const MAX_PROJECT_FOLDERS: usize = 5_000;
+const MAX_DISCOVERY_ENTRIES: usize = 100_000;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,13 +51,104 @@ pub struct ProjectCandidate {
     pub manifest_fingerprint: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryProjectCandidate {
+    pub directory: PathBuf,
+    pub project_path: PathBuf,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub modified_millis: Option<u128>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectDiscoveryScan {
     pub authorized_root: PathBuf,
     pub folders_inspected: usize,
     pub candidates: Vec<ProjectCandidate>,
+    pub primary_projects: Vec<PrimaryProjectCandidate>,
     pub issues: Vec<String>,
     pub cancelled: bool,
+}
+
+fn modified_millis(metadata: &fs::Metadata) -> Option<u128> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis())
+}
+
+fn excluded_project_component(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase();
+    normalized.contains("auto-save")
+        || normalized.contains("autosave")
+        || normalized.contains("recovery")
+        || normalized.contains("preview")
+        || normalized.contains("generated")
+}
+
+pub fn is_primary_project_name(name: &str) -> bool {
+    !excluded_project_component(name)
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("prproj"))
+}
+
+pub fn primary_project_in(directory: &Path) -> Result<Option<String>, String> {
+    let mut primary = None;
+    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_primary_project_name(&name)
+            && entry
+                .file_type()
+                .map_err(|error| error.to_string())?
+                .is_file()
+        {
+            if primary.is_some() {
+                return Err("Multiple primary Premiere files require explicit review".into());
+            }
+            primary = Some(name);
+        }
+    }
+    Ok(primary)
+}
+
+pub fn revalidate_primary_candidate(
+    authorized_root: &Path,
+    candidate: &PrimaryProjectCandidate,
+) -> Result<PrimaryProjectCandidate, String> {
+    let root = authorized_root
+        .canonicalize()
+        .map_err(|error| format!("Cannot revalidate Working Projects root: {error}"))?;
+    let directory = candidate
+        .directory
+        .canonicalize()
+        .map_err(|error| format!("Project folder is no longer accessible: {error}"))?;
+    let project_path = candidate
+        .project_path
+        .canonicalize()
+        .map_err(|error| format!("Premiere project is no longer accessible: {error}"))?;
+    if directory.parent() != Some(root.as_path())
+        || project_path.parent() != Some(directory.as_path())
+        || primary_project_in(&directory)?.as_deref() != Some(candidate.file_name.as_str())
+        || !matches!(fs::symlink_metadata(directory.join(MANIFEST_NAME)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return Err("Premiere project escaped the authorized Working Projects root".into());
+    }
+    let metadata = fs::metadata(&project_path)
+        .map_err(|error| format!("Cannot recheck Premiere project: {error}"))?;
+    if !metadata.is_file()
+        || metadata.len() != candidate.size_bytes
+        || modified_millis(&metadata) != candidate.modified_millis
+    {
+        return Err(format!(
+            "Premiere project {} changed during discovery; it will be retried after saving stabilizes",
+            candidate.file_name
+        ));
+    }
+    Ok(candidate.clone())
 }
 
 #[derive(Deserialize)]
@@ -157,18 +249,28 @@ pub fn scan_working_projects(
         authorized_root: root.clone(),
         ..Default::default()
     };
-    for entry in WalkDir::new(&root)
+    let mut primary_by_directory =
+        std::collections::BTreeMap::<PathBuf, Vec<PrimaryProjectCandidate>>::new();
+    let mut manifest_directories = std::collections::BTreeSet::<PathBuf>::new();
+    let mut complete = true;
+    for (offset, entry) in WalkDir::new(&root)
         .min_depth(1)
         .max_depth(2)
         .follow_links(false)
+        .into_iter()
+        .enumerate()
     {
         if cancelled() {
             result.cancelled = true;
             break;
         }
+        if offset >= MAX_DISCOVERY_ENTRIES {
+            return Err("Working Projects discovery exceeded the 100,000-entry limit".into());
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
+                complete = false;
                 result
                     .issues
                     .push(format!("Project discovery entry failed: {error}"));
@@ -185,7 +287,7 @@ pub fn scan_working_projects(
             progress(result.folders_inspected);
             continue;
         }
-        if entry.depth() != 2 || entry.file_name() != MANIFEST_NAME {
+        if entry.depth() != 2 {
             continue;
         }
         let Some(directory) = entry.path().parent() else {
@@ -200,13 +302,71 @@ pub fn scan_working_projects(
                 continue;
             }
         };
-        match read_identity(entry.path()) {
-            Ok((project_id, manifest_fingerprint)) => result.candidates.push(ProjectCandidate {
-                project_id,
+        if entry.file_name() == MANIFEST_NAME {
+            manifest_directories.insert(directory.clone());
+            match read_identity(entry.path()) {
+                Ok((project_id, manifest_fingerprint)) => {
+                    result.candidates.push(ProjectCandidate {
+                        project_id,
+                        directory,
+                        manifest_fingerprint,
+                    })
+                }
+                Err(error) => result.issues.push(error),
+            }
+            continue;
+        }
+        let is_prproj = entry
+            .path()
+            .extension()
+            .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("prproj"));
+        if !is_prproj
+            || entry
+                .path()
+                .strip_prefix(&root)
+                .unwrap_or(entry.path())
+                .components()
+                .any(|component| {
+                    excluded_project_component(&component.as_os_str().to_string_lossy())
+                })
+        {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(error) => {
+                complete = false;
+                result
+                    .issues
+                    .push(format!("Cannot inspect Premiere project: {error}"));
+                continue;
+            }
+        };
+        primary_by_directory
+            .entry(directory.clone())
+            .or_default()
+            .push(PrimaryProjectCandidate {
                 directory,
-                manifest_fingerprint,
-            }),
-            Err(error) => result.issues.push(error),
+                project_path: entry.path().to_path_buf(),
+                file_name: entry.file_name().to_string_lossy().into_owned(),
+                size_bytes: metadata.len(),
+                modified_millis: modified_millis(&metadata),
+            });
+    }
+    for (directory, mut candidates) in primary_by_directory {
+        if !complete || manifest_directories.contains(&directory) {
+            continue;
+        }
+        candidates.sort_by(|left, right| left.file_name.cmp(&right.file_name));
+        if candidates.len() == 1 {
+            result.primary_projects.push(candidates.remove(0));
+        } else {
+            result.issues.push(format!(
+                "{} contains multiple primary Premiere projects ({}); choose or register the intended project explicitly",
+                directory.display(),
+                candidates.iter().map(|candidate| candidate.file_name.as_str()).collect::<Vec<_>>().join(", ")
+            ));
         }
     }
     result.candidates.sort_by(|left, right| {
@@ -214,6 +374,9 @@ pub fn scan_working_projects(
             .cmp(&right.project_id)
             .then_with(|| left.directory.cmp(&right.directory))
     });
+    result
+        .primary_projects
+        .sort_by(|left, right| left.directory.cmp(&right.directory));
     Ok(result)
 }
 
@@ -304,6 +467,32 @@ mod tests {
             observe_previous_path(Path::new("single-missing-component")),
             PreviousPathObservation::Indeterminate
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovers_one_stable_primary_project_and_rejects_ambiguous_or_generated_files() {
+        let root = temporary("premiere");
+        fs::create_dir_all(root.join("New Project")).unwrap();
+        fs::write(root.join("New Project/main.PRPROJ"), b"stable").unwrap();
+        fs::create_dir_all(root.join("Ambiguous")).unwrap();
+        fs::write(root.join("Ambiguous/a.prproj"), b"a").unwrap();
+        fs::write(root.join("Ambiguous/b.prproj"), b"b").unwrap();
+        fs::create_dir_all(root.join("Adobe Premiere Pro Auto-Save")).unwrap();
+        fs::write(
+            root.join("Adobe Premiere Pro Auto-Save/backup.prproj"),
+            b"backup",
+        )
+        .unwrap();
+
+        let scan = scan_working_projects(&root, || false, |_| {}).unwrap();
+        assert_eq!(scan.primary_projects.len(), 1);
+        assert_eq!(scan.primary_projects[0].file_name, "main.PRPROJ");
+        assert!(scan
+            .issues
+            .iter()
+            .any(|issue| issue.contains("multiple primary")));
+        revalidate_primary_candidate(&scan.authorized_root, &scan.primary_projects[0]).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

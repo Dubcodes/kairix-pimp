@@ -1,6 +1,12 @@
 # Windows releases and signed updates
 
-Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.4.0` is the current immutable Development release.
+Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.6.0` is immutable; `0.6.1` remains Development source until separately reviewed and published.
+
+## Signing-key continuity and recovery
+
+The updater public key embedded in an installed build defines that installation's trust continuity. Every later automatic-update payload must be signed by the matching protected private key; rotating or regenerating a key does not transparently migrate existing installations. The encrypted private key and its recovery material must therefore have an access-controlled, tested offline backup owned by the release operator, with documented custodians and restoration drills outside this public repository.
+
+If the signing key or password is lost, do not regenerate a replacement under the same channel and do not publish unverifiable payloads. Freeze signed-channel promotion, preserve existing immutable releases, document the incident, and ship a manually reviewed installer bootstrap that embeds a newly approved public key. If private material may be compromised, revoke channel publication access immediately and treat every not-yet-independently-reviewed signed artifact as untrusted. Keys, passwords, recovery material and private-key fingerprints tied to secret storage never belong in source, logs, issues, prompts or release assets.
 
 ## Version and classification policy
 
@@ -30,6 +36,10 @@ Installed builds select a device-local channel:
 
 The Tauri endpoint is `https://github.com/Dubcodes/kairix-pimp/releases/download/{{target}}/latest.json`; the native host supplies the selected channel target only after validating the embedded public key. Channel changes never bypass Tauri version ordering and therefore cannot downgrade the application. Existing settings default conservatively to Development because all current testers are on development-era builds.
 
+Signed packaging preflights `PIMP_UPDATER_PUBLIC_KEY` and writes a runner-local Tauri configuration override. The override supplies the same base64-wrapped minisign document (comment and encoded key lines) to `plugins.updater.pubkey` that the application embeds at build time. The checked-in base configuration remains usable for keyless builds. The signed workflow preserves the existing NSIS ZIP artifact format, checks the configuration again before packaging, and independently verifies the signature and signed version before uploading a new payload.
+
+The published v0.6.0 bootstrap's [BUILD-INFO.txt](https://github.com/Dubcodes/kairix-pimp/releases/download/v0.6.0/BUILD-INFO.txt) records that automatic updates were configured with the validated repository public key. It can accept a higher Development update through its existing channel when the matching signing identity is retained and a verified manifest is published. The build record does not identify the key fingerprint, and an installed v0.6.0-to-v0.6.1 handoff still requires acceptance testing.
+
 When enabled, PIMP checks shortly after startup and every six hours, with a manual check always available. Offline failures, timeouts, malformed classifications and missing signing configuration fail closed without blocking normal use. The update client keeps one check and one installation attempt in flight. A failed or interrupted download is discarded and must be checked and signature-verified again.
 
 The protected **Publish signed automatic update** workflow runs for an approved published release or an explicit existing tag. Release publication and signed-channel publication each use a repository-wide non-cancelling concurrency group, so duplicate events and different versions cannot race. It verifies source reachability, version/classification agreement, public installer checksums and build identity before signing. Versioned updater assets are immutable: a retry either verifies and reuses the complete existing signed set or stops on a partial/ambiguous set. The workflow downloads the published payload again, compares SHA-256, independently verifies the signature, and promotes the channel manifest last. It compares integer SemVer components against the current channel and refuses rollback or same-version different bytes. Stable manifests contain both Stable and Development target entries before the same verified payload advances both channels.
@@ -42,12 +52,12 @@ The native operation gate refuses installation while ingest, backup, verificatio
 
 ## Owner configuration checklist
 
-1. Generate a password-protected Tauri signing pair on a secured operator machine: `npm run tauri -- signer generate --write-keys <secure-private-key-path>`.
-2. Add repository variable `PIMP_UPDATER_PUBLIC_KEY` with the complete public-key value.
+1. Retain the existing signing pair and its protected backup for installations that already trust it.
+2. Set repository variable `PIMP_UPDATER_PUBLIC_KEY` to the matching single-line base64 value emitted by the Tauri signer, including the encoded comment.
 3. Configure protected environments `public-beta-release`, `stable-release`, and `beta-release`; require owner review, prevent self-review where available, and restrict deployments to trusted `main` revisions.
 4. Add `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` only to `beta-release`.
 5. Never place private material in Git, workflow inputs, issues, prompts, release assets or logs.
 6. Promote and manually install the first reviewed public-key-enabled NSIS build. Keyless legacy installations cannot authenticate an update and require this one-time bootstrap.
 7. Promote a higher signed Development release and complete the installed A-to-B acceptance matrix, including tamper rejection, interrupted-download retry, critical-operation refusal, restart, and preservation of settings, device ID, catalogue and recoverable jobs.
 
-The code and fail-closed workflows are ready for owner signing configuration, but repository inspection on 2026-11-26 found no Actions variables or secrets, no updater public-key variable or signing-secret names, no `stable-release` environment, no protection rules on the existing `beta-release` or `public-beta-release` environments, and no `main` branch protection. Public `v0.3.0` therefore supports the safe unsigned manual-download path, not signed automatic installation. No installed signed upgrade has been performed; after protected signing is configured, promote a strictly higher Development version for genuine A-to-B acceptance. Do not replace different public binaries under the immutable `v0.3.0` version.
+For A-to-B acceptance, start from the immutable v0.6.0 NSIS bootstrap and use a strictly higher reviewed Development release signed by the existing key.

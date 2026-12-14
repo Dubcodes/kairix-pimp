@@ -1,5 +1,9 @@
 # Data model
 
+Device settings include a local-only `folderDateDisplay` preference. It affects rendered labels for valid `YYYYMMDD` path-component prefixes only; authoritative folder/media relative paths and catalogue ordering are unchanged.
+
+Saved Premiere index references retain independent evidence dimensions: parsed import/timeline evidence, stable `mediaId` association, current snapshot state and a derived local location class (`master-bin`, `project-local`, `external-shared`, `missing` or `unclassified`). The local index is disposable evidence, not authoritative project membership metadata.
+
 ## Authoritative layout
 
 ```text

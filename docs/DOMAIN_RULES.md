@@ -1,5 +1,12 @@
 # Domain rules
 
+## 0.6.1 installed-workflow invariants
+
+- A quick Library scan may hash stable unknown files whose sizes match a confirmed missing catalogue identity. A unique content match requires ruling out same-size alternatives in the authorized scope.
+- A relocation event requires authoritative SHA-256 equality plus the existing protected-handle, authorized-scope, complete-traversal, previous-path-absence and immediate commit-time revalidation rules.
+- A current structurally parsed Premiere import matched to a stable Master Bin identity is positive project-membership evidence even when timeline graph support is incomplete. It must not be labelled unused.
+- Folder-date formatting is presentation-only. It never changes physical names, stored paths, grouping, selection keys or ordering.
+
 These invariants are release gates. Each rule states observable behavior that tests or an explicit external verification procedure must establish.
 
 | ID     | Invariant                                                                                                                                                                                                                                                                                                                                                                                                        | Required evidence                                                                                                                                                                                                                                                                                                                                          |

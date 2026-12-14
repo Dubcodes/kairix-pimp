@@ -704,3 +704,11 @@ Known early decisions predate this log; their original dates were not recorded. 
 - **Status:** Accepted for 0.6 Development
 - **Decision:** Keep schema-1 full-copy generations readable. Schema-2 generation manifests record the complete project-relative path, size and SHA-256 map while referring to immutable destination-root objects. Select unchanged and renamed candidates from path metadata plus protected filesystem identity, and reuse them only while both source and stored-object snapshot/identity evidence still matches. Stage, flush, independently reread and atomically publish all changed or untrusted content. Do not require hard links and do not implement object pruning.
 - **Consequences:** Historical generations retain distinct versions without repeatedly copying unchanged project bytes, and modifying one generation manifest cannot mutate another. A complete destination-root object store plus any one manifest is restorable. User/external corruption is detected by explicit verification or restore reads; physical-drive disconnect, low-space and power-loss acceptance remain outstanding.
+
+# 2026-12-14 — Targeted reconciliation and independent Premiere evidence
+
+- **Status:** Accepted for 0.6.1 Development
+- Quick discovery remains metadata-first and can hash stable unknown files whose sizes match confirmed missing catalogue identities under maintenance-priority volume admission. This avoids an unrelated full-library reread without weakening relocation commit safeguards.
+- One stable top-level primary `.prproj` may bootstrap a normal project record through the existing portable-manifest transaction. Ambiguous project folders require review, and Premiere files remain read-only.
+- Positive identity-matched import evidence is independent of timeline completeness. Timeline uncertainty is reported separately and never turns a verified import into “unused”.
+- Folder-date formats are device-local presentation and never become authoritative paths or sort keys.

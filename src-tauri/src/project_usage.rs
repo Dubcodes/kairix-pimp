@@ -51,7 +51,8 @@ pub fn classify_project_usage(
     let mut evidence = BTreeMap::<(String, String), AccumulatedEvidence>::new();
     for project in &catalogue.projects {
         if let Some(saved) = indexes.get(&project.id) {
-            let current_supported = saved.current_snapshot
+            let current_snapshot = saved.current_snapshot;
+            let timeline_supported = current_snapshot
                 && saved.index.current_evidence_complete
                 && saved.index.status == "supported";
             for reference in &saved.index.media_references {
@@ -62,18 +63,26 @@ pub fn classify_project_usage(
                     .entry((project.id.clone(), media_id.clone()))
                     .or_default();
                 match reference.evidence.as_str() {
-                    "used-in-saved-timeline" if current_supported => {
+                    "used-in-saved-timeline" if timeline_supported => {
                         accumulated.current_rank = accumulated.current_rank.max(3);
                     }
-                    "imported-into-saved-project" if current_supported => {
+                    // A structurally parsed, identity-matched import is positive
+                    // membership evidence even when unsupported graph relations
+                    // prevent a complete timeline classification.
+                    "imported-into-saved-project" | "used-in-saved-timeline"
+                        if current_snapshot
+                            && (reference.saved_import
+                                || reference.evidence == "imported-into-saved-project") =>
+                    {
                         accumulated.current_rank = accumulated.current_rank.max(2);
+                        accumulated.uncertain |= !timeline_supported;
                     }
                     "used-in-saved-timeline"
                     | "imported-into-saved-project"
                     | "historical-reference-supported"
                     | "previously-referenced-in-saved-project" => {
                         accumulated.historical = true;
-                        if !current_supported {
+                        if !timeline_supported {
                             accumulated.uncertain = true;
                         }
                     }
@@ -252,5 +261,24 @@ mod tests {
             ..Default::default()
         };
         assert!(classify_project_usage(&catalogue, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn current_import_membership_survives_incomplete_timeline_evidence() {
+        let catalogue = Catalogue {
+            media: vec![media("imported", &[])],
+            projects: vec![project("project-a")],
+            ..Default::default()
+        };
+        let usage = classify_project_usage(
+            &catalogue,
+            &HashMap::from([(
+                "project-a".into(),
+                saved(&[("imported", "imported-into-saved-project")], false, true),
+            )]),
+        );
+        assert!(usage.iter().any(|entry| entry.media_id == "imported"
+            && entry.category.as_deref() == Some("imported")
+            && entry.uncertain));
     }
 }

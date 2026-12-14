@@ -177,6 +177,7 @@ vi.mock('./bridge', () => ({
     refreshMediaAvailability: mocks.refreshMediaAvailability,
     discoverReturnedProjects: mocks.discoverReturnedProjects,
     listProjectUsageEvidence: mocks.listProjectUsageEvidence,
+    getSavedProjectIndex: vi.fn(async () => null),
     initializeIngestJobs: mocks.initializeIngestJobs,
     listIngestJobs: vi.fn(async () => []),
     clearCompletedIngestJobs: mocks.clearCompletedIngestJobs,
@@ -2211,15 +2212,51 @@ describe('native application integration', () => {
     render(<App />);
     await user.click(
       await screen.findByRole('button', {
-        name: /Quick inventory \(no content reads\)/,
+        name: 'Inventory and reconcile moved files',
       }),
     );
     expect(mocks.rescan).toHaveBeenCalledWith(false);
     expect(
       await screen.findByText(
-        'Scan complete: 2 registered, 0 relocated, 0 evidence updates, 1 pending (0 stabilizing, 1 require full verification, 0 changed during scan), 0 errors.',
+        'Scan complete: 2 registered, 0 relocated, 0 evidence updates, 1 pending (0 stabilizing, 1 require targeted content verification, 0 changed during scan), 0 errors · 0 B hashed.',
       ),
     ).toBeVisible();
+  });
+
+  it('queues a manual scan behind discovery and refreshes a relocation-only result', async () => {
+    const first = deferred<import('./bridge').RescanResult>();
+    const result = {
+      scanned: 281,
+      registered: 0,
+      relocated: 0,
+      changed: 0,
+      pending: 37,
+      pendingDetails: {
+        stabilizing: 0,
+        needsFullVerification: 37,
+        changedDuringScan: 0,
+      },
+      errors: 0,
+      full: false,
+      completedAt: '2026-12-14T00:00:00Z',
+    };
+    mocks.rescan
+      .mockImplementationOnce(() => first.promise)
+      .mockResolvedValue({ ...result, relocated: 244, bytesHashed: 2440 });
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => expect(mocks.rescan).toHaveBeenCalledTimes(1));
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Inventory and reconcile moved files',
+      }),
+    );
+    expect(await screen.findByText(/manual request is queued/)).toBeVisible();
+    const before = mocks.loadCatalogue.mock.calls.length;
+    await act(async () => first.resolve(result));
+    expect(await screen.findByText(/244 relocated/)).toBeVisible();
+    expect(mocks.rescan).toHaveBeenCalledTimes(2);
+    expect(mocks.loadCatalogue.mock.calls.length).toBeGreaterThan(before);
   });
 
   it('ignores a stale catalogue refresh that completes after a newer one', async () => {
@@ -3177,7 +3214,7 @@ describe('native application integration', () => {
       await screen.findByText(/version equality alone does not prove/i),
     ).toBeVisible();
     expect(
-      screen.getByRole('button', { name: 'Download update' }),
+      screen.getByRole('button', { name: 'Download same-version installer' }),
     ).toBeEnabled();
   });
 

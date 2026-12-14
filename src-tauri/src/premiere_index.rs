@@ -25,6 +25,10 @@ pub struct PremiereMediaReference {
     pub evidence: String,
     pub media_id: Option<String>,
     #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub saved_import: bool,
+    #[serde(default)]
     pub sequence_ids: Vec<String>,
     #[serde(default)]
     pub timeline_placements: u64,
@@ -49,6 +53,8 @@ pub struct PremiereProjectIndex {
     pub source_relative_path: String,
     pub source_fingerprint: String,
     pub source_modified_millis: u64,
+    #[serde(default)]
+    pub source_snapshot: Option<String>,
     pub indexed_at: String,
     pub status: String,
     #[serde(default)]
@@ -83,7 +89,10 @@ struct Graph {
     records: Vec<Record>,
 }
 
-fn bounded_project_bytes(path: &Path) -> Result<(Vec<u8>, u64), String> {
+fn bounded_project_bytes(
+    path: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<(Vec<u8>, u64), String> {
     let before =
         fs::metadata(path).map_err(|e| format!("Cannot inspect saved Premiere project: {e}"))?;
     if before.len() > MAX_COMPRESSED_BYTES {
@@ -98,8 +107,23 @@ fn bounded_project_bytes(path: &Path) -> Result<(Vec<u8>, u64), String> {
         .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
         .map(|v| v.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or_default();
-    let bytes =
-        fs::read(path).map_err(|e| format!("Cannot read stable Premiere project snapshot: {e}"))?;
+    let mut input =
+        fs::File::open(path).map_err(|e| format!("Cannot open saved Premiere project: {e}"))?;
+    let mut bytes = Vec::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    while !cancelled() {
+        let count = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        if bytes.len() as u64 + count as u64 > MAX_COMPRESSED_BYTES {
+            return Err("Saved Premiere project exceeds the compressed safety limit".into());
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    if cancelled() {
+        return Err("Saved Premiere indexing cancelled".into());
+    }
     let after =
         fs::metadata(path).map_err(|e| format!("Cannot recheck saved Premiere project: {e}"))?;
     if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
@@ -111,8 +135,10 @@ fn bounded_project_bytes(path: &Path) -> Result<(Vec<u8>, u64), String> {
     let mut input = fs::File::open(path)
         .map_err(|e| format!("Cannot reopen Premiere project for stability check: {e}"))?;
     let mut actual = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
     loop {
+        if cancelled() {
+            return Err("Saved Premiere indexing cancelled".into());
+        }
         let count = input
             .read(&mut buffer)
             .map_err(|e| format!("Cannot verify stable Premiere project read: {e}"))?;
@@ -127,6 +153,23 @@ fn bounded_project_bytes(path: &Path) -> Result<(Vec<u8>, u64), String> {
         );
     }
     Ok((bytes, modified))
+}
+
+pub fn source_snapshot(file: &fs::File) -> Result<String, String> {
+    let evidence = crate::file_continuity::evidence_for_handle(file)?;
+    let modified = file
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .map_err(|error| error.to_string())?;
+    let timestamp = modified
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "{}:{}:{}",
+        evidence.identity,
+        evidence.length,
+        timestamp.as_nanos()
+    ))
 }
 
 fn decoded_xml(bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -543,8 +586,10 @@ fn build_index(
                     .map(|v| v.keys().cloned().collect())
                     .unwrap_or_default(),
                 timeline_placements: used.map(|v| v.values().sum()).unwrap_or_default(),
+                saved_import: imported.contains(&path),
                 path,
                 media_id: None,
+                location: String::new(),
             }
         })
         .collect();
@@ -664,11 +709,34 @@ pub fn index_project(
     relative_path: &str,
     indexed_at: String,
 ) -> Result<PremiereProjectIndex, String> {
-    let (compressed, modified) = bounded_project_bytes(path)?;
+    index_project_cancellable(path, relative_path, indexed_at, || false)
+}
+
+pub fn index_project_cancellable(
+    path: &Path,
+    relative_path: &str,
+    indexed_at: String,
+    cancelled: impl Fn() -> bool,
+) -> Result<PremiereProjectIndex, String> {
+    if cancelled() {
+        return Err("Saved Premiere indexing cancelled".into());
+    }
+    let protected = crate::file_continuity::open_protected_read(path)?;
+    let snapshot = source_snapshot(&protected)?;
+    let (compressed, modified) = bounded_project_bytes(path, &cancelled)?;
     let fingerprint = format!("{:x}", Sha256::digest(&compressed));
     let graph = parse_graph(&decoded_xml(&compressed)?)?;
+    if cancelled() {
+        return Err("Saved Premiere indexing cancelled".into());
+    }
     let version = graph.version.clone();
     let (media_references, sequences, bins, mut issues) = build_index(graph);
+    if cancelled() {
+        return Err("Saved Premiere indexing cancelled".into());
+    }
+    if source_snapshot(&fs::File::open(path).map_err(|error| error.to_string())?)? != snapshot {
+        return Err("Premiere project changed while indexing".into());
+    }
     if media_references.is_empty() {
         issues.push("No structurally recognized media-path evidence was found".into());
     }
@@ -684,6 +752,7 @@ pub fn index_project(
         source_relative_path: relative_path.into(),
         source_fingerprint: fingerprint,
         source_modified_millis: modified,
+        source_snapshot: Some(snapshot),
         indexed_at,
         status: if current_evidence_complete {
             "supported"
@@ -822,6 +891,8 @@ mod tests {
                 path: r"C:\Master\removed.mp4".into(),
                 evidence: "used-in-saved-timeline".into(),
                 media_id: Some("media-removed".into()),
+                location: "master-bin".into(),
+                saved_import: false,
                 sequence_ids: vec!["sequence-a".into()],
                 timeline_placements: 2,
             }],

@@ -103,6 +103,7 @@ import {
 } from './media-grouping';
 import { sortLibraryMedia, type LibraryMediaSort } from './library-sort';
 import { nextDiscoveryDelay } from './discovery-schedule';
+import { formatFolderDatePath } from './folder-date-display';
 import {
   hasActiveProgressJob,
   measuredIngestThroughput,
@@ -315,6 +316,8 @@ export function App() {
   const [selectedPremiereSequenceId, setSelectedPremiereSequenceId] =
     useState<string>();
   const [projectMediaQuery, setProjectMediaQuery] = useState('');
+  const [projectEvidenceQuery, setProjectEvidenceQuery] = useState('');
+  const [projectAssetQuery, setProjectAssetQuery] = useState('');
   const [projectAvailableOpen, setProjectAvailableOpen] = useState(false);
   const [projectAvailableQuery, setProjectAvailableQuery] = useState('');
   const [projectAvailableTags, setProjectAvailableTags] = useState<string[]>(
@@ -570,6 +573,9 @@ export function App() {
       }),
   );
   const scanActive = useRef(false);
+  const queuedScanRequest = useRef<
+    { full: boolean; announce: boolean } | undefined
+  >(undefined);
   const automaticUpdateCheckStarted = useRef(false);
 
   const configured = Boolean(settings.initializedCataloguePath);
@@ -636,7 +642,7 @@ export function App() {
       .sharedHoverPreviewUsage()
       .then(setSharedPreviewUsage)
       .catch(() => undefined);
-  }, [native, settingsSection, view]);
+  }, [native, settingsSection, view, discoveryStatus.lastCompletedAt]);
   useEffect(() => {
     if (view !== 'Settings' || settingsSection !== 'Diagnostics') return;
     const timer = window.setInterval(() => setDiagnosticNow(Date.now()), 1_000);
@@ -675,23 +681,55 @@ export function App() {
   }, []);
   const runDiscovery = useCallback(
     async (full = false, announce = false) => {
-      if (scanActive.current) return;
-      scanActive.current = true;
-      try {
-        const result = await desktopBridge.rescan(full);
-        if (result.registered > 0 || result.changed > 0) {
-          await refresh();
-          void desktopBridge
-            .enrichMedia(announce)
-            .then(refresh)
-            .catch(() => undefined);
-        }
+      if (scanActive.current) {
         if (announce) {
+          queuedScanRequest.current = {
+            full: full || Boolean(queuedScanRequest.current?.full),
+            announce,
+          };
           setMessage(
-            `${full ? 'Full verification' : 'Scan'} complete: ${result.registered} registered, ${result.relocated ?? 0} relocated, ${result.changed} evidence updates, ${result.pending} pending (${result.pendingDetails.stabilizing} stabilizing, ${result.pendingDetails.needsFullVerification} require full verification, ${result.pendingDetails.changedDuringScan} changed during scan), ${result.errors} errors.`,
+            'A Library scan is already active. Your manual request is queued and will run next.',
           );
         }
-        return result;
+        return;
+      }
+      scanActive.current = true;
+      try {
+        let request: { full: boolean; announce: boolean } | undefined = {
+          full,
+          announce,
+        };
+        let latest:
+          Awaited<ReturnType<typeof desktopBridge.rescan>> | undefined;
+        while (request) {
+          try {
+            latest = await desktopBridge.rescan(request.full);
+          } catch (reason) {
+            if (request.announce) setError(errorText(reason));
+            request = queuedScanRequest.current;
+            queuedScanRequest.current = undefined;
+            continue;
+          }
+          if (
+            latest.registered > 0 ||
+            (latest.relocated ?? 0) > 0 ||
+            latest.changed > 0
+          ) {
+            await refresh();
+            void desktopBridge
+              .enrichMedia(request.announce)
+              .then(refresh)
+              .catch(() => undefined);
+          }
+          if (request.announce) {
+            setMessage(
+              `${request.full ? 'Full verification' : 'Scan'} complete: ${latest.registered} registered, ${latest.relocated ?? 0} relocated, ${latest.changed} evidence updates, ${latest.pending} pending (${latest.pendingDetails.stabilizing} stabilizing, ${latest.pendingDetails.needsFullVerification} require targeted content verification, ${latest.pendingDetails.changedDuringScan} changed during scan), ${latest.errors} errors · ${size(latest.bytesHashed ?? 0)} hashed.`,
+            );
+          }
+          request = queuedScanRequest.current;
+          queuedScanRequest.current = undefined;
+        }
+        return latest;
       } catch (reason) {
         if (announce) setError(errorText(reason));
         return undefined;
@@ -1254,10 +1292,14 @@ export function App() {
       try {
         const result = await desktopBridge.discoverReturnedProjects();
         if (disposed) return;
-        if (result.reassociated > 0 || result.metadataRestored > 0) {
+        if (
+          result.reassociated > 0 ||
+          (result.projectsRegistered ?? 0) > 0 ||
+          result.metadataRestored > 0
+        ) {
           await refresh();
           setMessage(
-            `${result.reassociated} returned project folder${result.reassociated === 1 ? '' : 's'} reconnected; ${result.metadataRestored} unchanged media record${result.metadataRestored === 1 ? '' : 's'} recovered portable metadata.`,
+            `${result.projectsRegistered ?? 0} new Premiere project${result.projectsRegistered === 1 ? '' : 's'} registered; ${result.reassociated} returned project folder${result.reassociated === 1 ? '' : 's'} reconnected; ${result.metadataRestored} unchanged media record${result.metadataRestored === 1 ? '' : 's'} recovered portable metadata.`,
           );
         } else if (result.conflicts > 0) {
           const detail = result.issues[0];
@@ -1287,16 +1329,43 @@ export function App() {
   useEffect(() => {
     if (!native || !configured) return;
     let current = true;
-    void desktopBridge
-      .listProjectUsageEvidence()
-      .then((evidence) => {
-        if (current) setProjectUsageEvidence(evidence);
-      })
-      .catch(() => undefined);
+    let checking = false;
+    const refreshUsage = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const evidence = await desktopBridge.listProjectUsageEvidence();
+        if (!current) return;
+        setProjectUsageEvidence(evidence);
+        if (selectedProjectId) {
+          const generation = projectInventoryGeneration.current;
+          const index =
+            await desktopBridge.getSavedProjectIndex(selectedProjectId);
+          if (
+            current &&
+            index &&
+            generation === projectInventoryGeneration.current
+          ) {
+            setProjectInventory((previous) =>
+              previous?.projectId === selectedProjectId
+                ? { ...previous, premiereIndex: index }
+                : previous,
+            );
+          }
+        }
+      } catch {
+        // Unstable saves retain their prior historical evidence and retry.
+      } finally {
+        checking = false;
+      }
+    };
+    void refreshUsage();
+    const timer = window.setInterval(() => void refreshUsage(), 60_000);
     return () => {
       current = false;
+      window.clearInterval(timer);
     };
-  }, [catalogue.updatedAt, configured, native]);
+  }, [catalogue.updatedAt, configured, native, selectedProjectId]);
   useEffect(() => {
     if (!native || !configured || settings.backgroundProcessingPaused) return;
     let disposed = false;
@@ -1447,6 +1516,22 @@ export function App() {
       ),
     [catalogue.media, projectMedia, selectedProjectId],
   );
+  const importedProjectMedia = useMemo(() => {
+    const importedIds = new Set(
+      projectUsageEvidence
+        .filter(
+          (entry) =>
+            entry.projectId === selectedProjectId &&
+            (entry.category === 'imported' || entry.category === 'timeline'),
+        )
+        .map((entry) => entry.mediaId),
+    );
+    return displayedMedia.filter(
+      (item) =>
+        importedIds.has(item.id) ||
+        (item.attachedAudioId != null && importedIds.has(item.attachedAudioId)),
+    );
+  }, [displayedMedia, projectUsageEvidence, selectedProjectId]);
   const unlinkedProjectMedia = useMemo(
     () =>
       projectMedia.filter(
@@ -2962,6 +3047,8 @@ export function App() {
     setProjectNotes(project.notes);
     setProjectTags(project.tags);
     setProjectMediaQuery('');
+    setProjectAssetQuery('');
+    setProjectEvidenceQuery('');
     setProjectAvailableOpen(false);
     setProjectAvailableQuery('');
     setProjectAvailableTags([]);
@@ -3606,14 +3693,14 @@ export function App() {
                   {operation.kind === 'playback-proxy' ? (
                     <>
                       {duration(operation.completedItems)}
-                      {operation.totalItems === undefined
+                      {operation.totalItems == null
                         ? ' processed'
                         : ` / ${duration(operation.totalItems)} processed`}
                     </>
                   ) : (
                     <>
                       {operation.completedItems}
-                      {operation.totalItems === undefined
+                      {operation.totalItems == null
                         ? ' discovered'
                         : ` / ${operation.totalItems} files`}
                     </>
@@ -4240,7 +4327,7 @@ export function App() {
                           <dd>{discoveryStatus.pendingDetails.stabilizing}</dd>
                         </div>
                         <div>
-                          <dt>Requires full verification</dt>
+                          <dt>Awaiting explicit verification or review</dt>
                           <dd>
                             {
                               discoveryStatus.pendingDetails
@@ -4255,21 +4342,19 @@ export function App() {
                           </dd>
                         </div>
                         <div>
+                          <dt>Bytes hashed</dt>
+                          <dd>{size(discoveryStatus.bytesHashed ?? 0)}</dd>
+                        </div>
+                        <div>
                           <dt>Scan errors</dt>
                           <dd>{discoveryStatus.errors}</dd>
                         </div>
                       </dl>
                       <div className="scan-actions">
-                        <button
-                          disabled={busy || discoveryStatus.running}
-                          onClick={doRescan}
-                        >
-                          Quick inventory (no content reads)
+                        <button disabled={busy} onClick={doRescan}>
+                          Inventory and reconcile moved files
                         </button>
-                        <button
-                          disabled={busy || discoveryStatus.running}
-                          onClick={doFullRescan}
-                        >
+                        <button disabled={busy} onClick={doFullRescan}>
                           Full library rescan / verify
                         </button>
                       </div>
@@ -4814,6 +4899,28 @@ export function App() {
                       <option value="compact">Compact</option>
                     </select>
                   </label>
+                  <label>
+                    Folder date display
+                    <select
+                      value={settings.folderDateDisplay ?? 'original'}
+                      onChange={(event) =>
+                        void persistPreference({
+                          folderDateDisplay: event.target
+                            .value as DeviceSettings['folderDateDisplay'],
+                        })
+                      }
+                    >
+                      <option value="original">Original folder name</option>
+                      <option value="readable">Readable (short month)</option>
+                      <option value="long">Long month</option>
+                      <option value="numeric">Numeric (DD/MM/YYYY)</option>
+                      <option value="iso">ISO (YYYY-MM-DD)</option>
+                    </select>
+                    <small>
+                      Changes labels only. Physical folders, relative paths,
+                      grouping and ordering remain unchanged.
+                    </small>
+                  </label>
                   <fieldset className="settings-subsection toolbar-settings">
                     <legend>Library selection toolbar</legend>
                     <label>
@@ -5113,7 +5220,12 @@ export function App() {
                             : ''}
                         </span>
                         {availableUpdate.notes && (
-                          <p>{availableUpdate.notes}</p>
+                          <details>
+                            <summary>Signed update release notes</summary>
+                            <p className="release-notes">
+                              {availableUpdate.notes}
+                            </p>
+                          </details>
                         )}
                       </>
                     )}
@@ -5144,7 +5256,14 @@ export function App() {
                               ? 'Same SemVer as installed. Compare the installed build identity above with BUILD-INFO.txt; version equality alone does not prove identical executable contents.'
                               : 'Older than the installed version.'}
                         </span>
-                        {publicRelease.notes && <p>{publicRelease.notes}</p>}
+                        {publicRelease.notes && (
+                          <details>
+                            <summary>Public release notes</summary>
+                            <p className="release-notes">
+                              {publicRelease.notes}
+                            </p>
+                          </details>
+                        )}
                         <span>
                           NSIS installer ·{' '}
                           {size(publicRelease.installerSizeBytes)}
@@ -5205,12 +5324,20 @@ export function App() {
                           );
                       }}
                     >
-                      Download update
+                      {publicRelease?.versionComparison === 'same'
+                        ? 'Download same-version installer'
+                        : 'Download update'}
                     </button>
                     <button onClick={() => void openSupport('test-builds')}>
                       View available test builds
                     </button>
                   </div>
+                  {!availableUpdate && updaterConfiguration?.configured && (
+                    <small>
+                      Check for a newer approved signed update to enable
+                      installation.
+                    </small>
+                  )}
                   {updaterConfiguration?.configured ? (
                     <small>
                       Only the selected approved channel manifest and artifacts
@@ -5595,16 +5722,13 @@ export function App() {
                 />
                 Include unavailable
               </label>
-              <button
-                disabled={busy || discoveryStatus.running}
-                onClick={doRescan}
-              >
+              <button disabled={busy} onClick={doRescan}>
                 <RefreshCw size={15} />
                 {discoveryStatus.running
                   ? discoveryStatus.totalFiles > 0
                     ? `Scanning ${discoveryStatus.filesProcessed}/${discoveryStatus.totalFiles}`
                     : `Scanning · ${discoveryStatus.filesProcessed} processed`
-                  : 'Quick inventory (no content reads)'}
+                  : 'Inventory and reconcile moved files'}
               </button>
             </section>
             {viewerRecording && (
@@ -6075,7 +6199,10 @@ export function App() {
                     >
                       <Folder size={16} />
                       <span>
-                        {name}
+                        {formatFolderDatePath(
+                          name,
+                          settings.folderDateDisplay ?? 'original',
+                        )}
                         <small>
                           {count} recording{count === 1 ? '' : 's'}
                         </small>
@@ -6115,7 +6242,14 @@ export function App() {
               >
                 <div className="section-head">
                   <div>
-                    <h2>Media library</h2>
+                    <h2>
+                      {folder === 'All media'
+                        ? 'Media library'
+                        : formatFolderDatePath(
+                            folder,
+                            settings.folderDateDisplay ?? 'original',
+                          )}
+                    </h2>
                     <span>{filtered.length} persisted items</span>
                   </div>
                   <label>
@@ -7043,6 +7177,18 @@ export function App() {
                     Approval updates catalogue paths only. PIMP will not move,
                     copy, rename or delete media.
                   </p>
+                  <p>
+                    Searched destination:{' '}
+                    <code>
+                      {relocationReview.searchedDestination ??
+                        'Selected Master Bin destination'}
+                    </code>
+                  </p>
+                  <small>
+                    Choose the moved file itself or the narrowest destination
+                    folder containing all selected recordings. Broader scopes
+                    increase ambiguity and content reads.
+                  </small>
                   <div className="relocation-results">
                     {relocationReview.matches.map((match) => (
                       <article key={match.mediaId} data-status={match.status}>
@@ -7598,12 +7744,18 @@ export function App() {
                   </strong>
                 </div>
                 <div>
-                  <span>Linked recordings</span>
+                  <span>Effective recording membership</span>
                   <strong>
                     {logicalProjectRecordingCount(
                       selectedProject.id,
                       catalogue.media,
-                    )}
+                    ) +
+                      importedProjectMedia.filter(
+                        (item) =>
+                          !logicalProjectIds(item, catalogue.media).includes(
+                            selectedProject.id,
+                          ),
+                      ).length}
                   </strong>
                 </div>
                 <div>
@@ -7759,14 +7911,35 @@ export function App() {
                     </span>
                   </div>
                 </div>
+                {Boolean(projectInventory?.items.length) && (
+                  <label>
+                    Search project-local files
+                    <input
+                      value={projectAssetQuery}
+                      onChange={(event) =>
+                        setProjectAssetQuery(event.target.value)
+                      }
+                    />
+                  </label>
+                )}
                 {projectInventory && projectInventory.items.length > 0 ? (
                   Object.keys(projectCategoryLabels).map((category) => {
                     const items = projectInventory.items.filter(
-                      (item) => item.category === category,
+                      (item) =>
+                        item.category === category &&
+                        item.relativePath
+                          .toLowerCase()
+                          .includes(projectAssetQuery.trim().toLowerCase()),
                     );
                     if (!items.length) return null;
                     return (
-                      <details key={category} open>
+                      <details
+                        key={category}
+                        open={
+                          items.length <= 10 ||
+                          Boolean(projectAssetQuery.trim())
+                        }
+                      >
                         <summary>
                           {projectCategoryLabels[category] ?? category}{' '}
                           <span>{items.length}</span>
@@ -7829,7 +8002,7 @@ export function App() {
                     not imported.
                   </p>
                   {premiereSummary && (
-                    <div className="project-stats premiere-summary">
+                    <div className="project-summary-grid premiere-summary">
                       <div>
                         <span>Imported</span>
                         <strong>{premiereSummary.imported}</strong>
@@ -7839,7 +8012,7 @@ export function App() {
                         <strong>{premiereSummary.used ?? 'Unknown'}</strong>
                       </div>
                       <div>
-                        <span>Unused imports</span>
+                        <span>Imports without observed placements</span>
                         <strong>{premiereSummary.unused ?? 'Unknown'}</strong>
                       </div>
                       <div>
@@ -7975,34 +8148,65 @@ export function App() {
                           })()}
                       </div>
                       <div>
-                        <h4>Imported-media evidence</h4>
-                        {projectInventory.premiereIndex.mediaReferences.map(
-                          (reference) => (
-                            <div
-                              className="project-index-row"
-                              key={reference.path}
-                            >
-                              <code>{reference.path}</code>
-                              <span>
-                                {reference.evidence === 'used-in-saved-timeline'
-                                  ? `Used · ${reference.timelinePlacements} placement${reference.timelinePlacements === 1 ? '' : 's'}`
-                                  : reference.evidence ===
-                                      'imported-into-saved-project'
-                                    ? 'Imported · unused'
+                        <details open>
+                          <summary>
+                            Imported and timeline evidence (
+                            {
+                              projectInventory.premiereIndex.mediaReferences
+                                .length
+                            }
+                            )
+                          </summary>
+                          <label className="search">
+                            <Search aria-hidden="true" size={14} />
+                            <input
+                              value={projectEvidenceQuery}
+                              onChange={(event) =>
+                                setProjectEvidenceQuery(event.target.value)
+                              }
+                              placeholder="Search project evidence…"
+                            />
+                          </label>
+                          {projectInventory.premiereIndex.mediaReferences
+                            .filter((reference) =>
+                              reference.path
+                                .toLocaleLowerCase()
+                                .includes(
+                                  projectEvidenceQuery
+                                    .trim()
+                                    .toLocaleLowerCase(),
+                                ),
+                            )
+                            .map((reference) => (
+                              <div
+                                className="project-index-row"
+                                key={reference.path}
+                              >
+                                <code>{reference.path}</code>
+                                <span>
+                                  {reference.evidence ===
+                                  'used-in-saved-timeline'
+                                    ? `Used · ${reference.timelinePlacements} placement${reference.timelinePlacements === 1 ? '' : 's'}`
                                     : reference.evidence ===
-                                        'historical-reference-supported'
-                                      ? 'Historical · supported by prior observation'
-                                      : 'Unclassified project reference'}
-                                {' · '}
-                                {reference.mediaId
-                                  ? 'Matched to Master Bin ID'
-                                  : 'Unresolved'}
-                              </span>
-                            </div>
-                          ),
-                        )}
-                        {!projectInventory.premiereIndex.mediaReferences
-                          .length && <span className="muted">Unknown</span>}
+                                        'imported-into-saved-project'
+                                      ? 'Imported · timeline use unknown'
+                                      : reference.evidence ===
+                                          'historical-reference-supported'
+                                        ? 'Historical · supported by prior observation'
+                                        : 'Unclassified project reference'}
+                                  {' · '}
+                                  {reference.mediaId
+                                    ? 'Matched to Master Bin ID'
+                                    : 'Unresolved'}
+                                  {reference.location
+                                    ? ` · ${reference.location.replace('-', ' ')}`
+                                    : ''}
+                                </span>
+                              </div>
+                            ))}
+                          {!projectInventory.premiereIndex.mediaReferences
+                            .length && <span className="muted">Unknown</span>}
+                        </details>
                       </div>
                     </div>
                   )}
@@ -8019,6 +8223,32 @@ export function App() {
                     </span>
                   </div>
                 </div>
+                {importedProjectMedia.length > 0 && (
+                  <details>
+                    <summary>
+                      Current saved Premiere membership (
+                      {importedProjectMedia.length})
+                    </summary>
+                    <ul>
+                      {importedProjectMedia
+                        .filter((item) =>
+                          logicalMediaMatches(
+                            item,
+                            projectMediaQuery,
+                            catalogue,
+                          ),
+                        )
+                        .map((item) => (
+                          <li key={item.id}>
+                            {item.originalFilename}
+                            {logicalProjectIds(item, catalogue.media).includes(
+                              selectedProject.id,
+                            ) && ' · Also manually assigned'}
+                          </li>
+                        ))}
+                    </ul>
+                  </details>
+                )}
                 <label className="search">
                   <Search aria-hidden="true" size={17} />
                   <input
