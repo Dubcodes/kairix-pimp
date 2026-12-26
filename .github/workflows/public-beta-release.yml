@@ -113,7 +113,8 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:PIMP_UPDATER_PUBLIC_KEY)) {
             'UPDATER_STATUS=Automatic updates disabled; no public key was embedded.' | Out-File $env:GITHUB_ENV -Append
           } else {
-            cargo test --manifest-path src-tauri/Cargo.toml updater_is_a_higher_development_release_and_fails_closed_without_a_public_key
+            $configPath = Join-Path $env:RUNNER_TEMP 'pimp-public-key-check.json'
+            cargo run --quiet --locked --manifest-path src-tauri/Cargo.toml --example verify_update -- --write-packaging-config $configPath
             if ($LASTEXITCODE -ne 0) { throw 'The configured updater public key is invalid.' }
             'UPDATER_STATUS=Automatic updates configured with the validated repository public key.' | Out-File $env:GITHUB_ENV -Append
           }
@@ -130,14 +131,12 @@ jobs:
         shell: pwsh
         run: |
           $version = '${{ steps.identity.outputs.version }}'
-          $stage = New-Item -ItemType Directory -Force release-assets
-          $nsis = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe -File | Select-Object -First 1
-          $msi = Get-ChildItem src-tauri/target/release/bundle/msi/*.msi -File | Select-Object -First 1
-          if (-not $nsis -or -not $msi -or $nsis.Length -eq 0 -or $msi.Length -eq 0) { throw 'Both nonempty bundles are required.' }
+          $bundles = ./tools/verify-windows-installers.ps1 -Version $version
+          $stage = New-Item -ItemType Directory -Path release-assets
           $recommended = Join-Path $stage "Kairix-PIMP-Light-$version-Windows-x64-Setup-Unsigned.exe"
           $alternative = Join-Path $stage "Kairix-PIMP-Light-$version-Windows-x64-Unsigned.msi"
-          Copy-Item $nsis.FullName $recommended
-          Copy-Item $msi.FullName $alternative
+          Copy-Item -LiteralPath $bundles.Nsis.FullName -Destination $recommended
+          Copy-Item -LiteralPath $bundles.Msi.FullName -Destination $alternative
           Get-ChildItem $stage -File | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"

@@ -1,4 +1,14 @@
-# Kairix PIMP Light 0.6 — Development preview
+# Kairix PIMP Light 0.6.2 — Development
+
+## Changes since 0.6.1
+
+- PIMP can recognize a recording after it has moved several times within the Master Bin. The original saved Premiere path must be missing, and every recorded move must agree on the recording's identity and SHA-256. Conflicting or incomplete histories stay unresolved.
+- An unavailable Master Bin clears current path matches from the saved-project view. Historical references stay separate. PIMP leaves Premiere files and source media unchanged.
+- Windows packaging checks both dependency lockfiles, the configured updater public key and the product version inside each installer. Signed update checksums, downloads and manifests now use the same GitHub filename.
+
+Use the manual installer until the signed update channel and a real installed upgrade have passed acceptance. Keep independent backups. Source removal remains disabled in ordinary builds.
+
+## Earlier 0.6 features
 
 0.6 adds manually initiated incremental Working Project backups. Complete schema-2 generation manifests reference immutable verified SHA-256 objects, so unchanged and renamed content can be reused without another project copy while changed and removed historical versions remain restorable. Portable project metadata, thumbnail/hover assets and compatible future extensions are included. Jobs expose durable progress, safe cancellation, interruption retry and generation history. Schema-1 full-copy backups remain supported.
 
@@ -14,11 +24,11 @@ External registration now includes only recordings proven present in the verifie
 
 Final 0.5 corrections separate missing-identity recovery from mutable metadata restoration, so unrelated catalogue activity no longer blocks a verified identity while newer edits and removals remain protected. Restore to Master Bin can also use the authorized returned-project folder directly. Native restore execution is single-flight with per-operation cancellation, immediate pre-promotion scope checks and accurate durable terminal states; registered restores avoid a redundant full-generation content pass while retaining independent per-recording verification.
 
-This is still Development source, not a published 0.5 release. It does not authorize cleanup, prove Premiere archive independence, schedule backups or settle Syncthing/retention policy. Installed removable-drive, interruption, low-space and two-device acceptance remains required.
+Installed removable-drive, interruption, low-space and two-device acceptance remain open.
 
-## Public 0.4 baseline
+## Earlier Windows features
 
-Kairix PIMP Light 0.4 is the current public Windows Development release. The project-finalization milestone continues from its immutable `v0.4.0` source baseline. PIMP remains copy-only in ordinary builds: original source removal is unavailable.
+Ordinary builds keep ingest copy-only.
 
 ## What is working
 
@@ -38,7 +48,7 @@ Kairix PIMP Light 0.4 is the current public Windows Development release. The pro
 - Cancellable root/catalogue-scoped media availability checks outside shared locks, with settings/catalogue invalidation, confirmed-missing versus inaccessible-storage handling, pause/cancellation support and Background Operations progress.
 - Device-local intentional temporary-storage markers for recordings and folders without removing catalogue records, metadata, verification history or shared derivatives.
 - Bounded automatic discovery of compatible returned-project manifests, including changed Working Projects roots/folder names, with conflict-safe stable-ID reassociation.
-- Per-project Library usage filters with order-independent timeline/import/unverified precedence across paired physical files, while stale, incomplete and historical saved-project evidence remains non-current.
+- Library filters distinguish current imports, timeline use and manual assignments across paired files. A current import can establish membership even when timeline coverage is partial.
 
 ## Safety and recovery changes
 
@@ -50,13 +60,13 @@ These cleanup corrections do not enable production deletion. The ordinary applic
 
 - Production SD-card/source deletion remains disabled pending physical removable-media acceptance and a separate activation review.
 - Full automatic project finalization is not implemented.
-- Returned-project discovery reconnects identity and the device-local path. The 0.5 source can explicitly recover portable identity and restore verified registered recordings, but installed-device acceptance and portable analysis-result packaging remain incomplete.
+- Returned-project discovery reconnects project identities and local paths. Recovery and restoration still need installed-device acceptance.
 - AI analysis and Storyteller functionality are not implemented.
 - The Premiere companion proof has automated interchange coverage but has not completed broad installed Premiere acceptance.
 - Real two-device Syncthing, production-camera/card, large-library installed performance and complete production-codec acceptance remain open.
 - Installers are not Authenticode signed and may trigger Windows SmartScreen.
 - Signed automatic updating is unavailable unless the protected updater public key and signing secrets are genuinely provisioned and an installed A-to-B update is accepted. Manual release discovery remains available.
-- Saved Premiere indexes refresh when Project inventory is explicitly opened. Continuous automatic `.prproj` reindexing remains incomplete; stale cached indexes are excluded from current-usage claims using source-path and modification evidence.
+- While PIMP is open, periodic checks refresh saved Premiere indexes in bounded batches. Stale snapshots cannot establish current usage. Large projects and unstable saves still require installed testing.
 - The previously reported small black-window freeze has not been reproduced; the availability lock boundary and diagnostics improved, but no root-cause fix is claimed.
 
 Install only from the [official GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Compare the installer against `SHA256SUMS.txt` and confirm `BUILD-INFO.txt` names the expected source commit before running it.

@@ -55,6 +55,8 @@ Tags and project assignments use add/remove events. Values are trimmed and group
 
 `media.relocated` changes only a stable media record's Master Bin relative path. The event retains the previous path, new path and expected SHA-256 as portable provenance. Replay rejects an unknown identity, hash disagreement or destination already owned by another identity; concurrent path edits are retained as conflicts and projected deterministically. Tags, notes, favourites, project assignments, thumbnail references and the media ID remain unchanged. Video/WAV pairing is derived again from projected paths. A device may replay a valid relocation before its Syncthing file arrives and report the media as locally unavailable without undoing the shared metadata change.
 
+The native catalogue derives `relocated_from` during replay and omits it from serialization. It maps normalized prior paths to stable IDs for unambiguous chains only. The saved index retains the original project reference. A match says nothing about local file availability or Premiere relinking.
+
 Malformed lines, truncated streams, non-monotonic sequences, owner/filename mismatches and unsupported newer schemas are reported with source locations. Valid records from the same log remain usable. Original logs are never rewritten. Compatible v1 TypeScript and Rust envelopes are read through adapters; the final legacy snapshot is converted to deterministic bootstrap events, with the source snapshot and backup retained.
 
 ## Project manifest

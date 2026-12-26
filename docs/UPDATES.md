@@ -1,6 +1,10 @@
 # Windows releases and signed updates
 
-Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases). Public `v0.6.0` is immutable; `0.6.1` remains Development source until separately reviewed and published.
+Kairix PIMP separates internal CI builds from approved public releases. Pull requests may create short-lived unsigned MSI and NSIS artifacts for verification, but anything offered to users must be promoted as a permanent [GitHub Release](https://github.com/Dubcodes/kairix-pimp/releases).
+
+The [v0.6.1 signed update retry](https://github.com/Dubcodes/kairix-pimp/actions/runs/49191914599) stopped before channel promotion. GitHub lists `Kairix.PIMP_0.6.1_x64-setup.nsis.zip` while the original checksum names `Kairix PIMP_0.6.1_x64-setup.nsis.zip`. The revised workflow stages the dotted name before upload and uses it in the manifest. Only the v0.6.1 checksum may use the original spelling. Retries require exactly one complete set and verify the published bytes, signature and signed version. A successful local fixture run does not publish a channel.
+
+Dispatch checks out the selected tag, including its locked dependencies. The original v0.6.1 lockfile failed the December 26 dependency audit. Keep the release gate intact and use a newly reviewed higher version containing the dependency fixes.
 
 ## Signing-key continuity and recovery
 
@@ -17,7 +21,9 @@ Repository metadata uses three-component SemVer. The UI hides a zero patch (`1.2
 - Numeric shape never promotes a build by itself. A release carries an explicit `Development` or `Stable` classification.
 - Legacy prerelease versions such as `0.1.1-5` remain parseable for upgrade comparison.
 
-`npm run release:validate -- <version> <classification>` verifies package, desktop, Cargo and Tauri metadata plus the classification rules.
+`npm run release:validate -- <version> <classification>` verifies package, desktop, Cargo, Tauri and both lockfiles plus the classification rules.
+
+For 0.6.2, the public build uses the same native key parser as signed packaging whenever an updater public key is configured. Both Windows workflows use `tools/verify-windows-installers.ps1` to select exact versioned filenames and inspect the product and version inside the application, NSIS executable and MSI database before staging. These checks do not run the installers.
 
 ## Public promotion
 

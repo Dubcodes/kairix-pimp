@@ -10937,20 +10937,23 @@ fn associate_premiere_media(
     settings: &DeviceSettings,
     catalogue: &Catalogue,
 ) {
-    let Ok(master) = Path::new(&settings.master_bin_path).canonicalize() else {
-        return;
-    };
-    let known = catalogue
-        .media
-        .iter()
-        .map(|media| (media.relative_path.to_ascii_lowercase(), media.id.clone()))
-        .collect::<HashMap<_, _>>();
-    let mut relocation_events = None;
+    let master = Path::new(&settings.master_bin_path).canonicalize().ok();
+    let mut known = HashMap::new();
+    for media in &catalogue.media {
+        known
+            .entry(media.relative_path.replace('\\', "/").to_lowercase())
+            .and_modify(|id| *id = None)
+            .or_insert(Some(&media.id));
+    }
     for reference in &mut index.media_references {
         if reference.evidence == "historical-reference-supported" {
             continue;
         }
         reference.media_id = None;
+        reference.location = "unclassified".into();
+        let Some(master) = master.as_deref() else {
+            continue;
+        };
         let path = PathBuf::from(&reference.path);
         if !reference.path.is_empty()
             && reference
@@ -10958,7 +10961,6 @@ fn associate_premiere_media(
                 .chars()
                 .all(|character| character.is_ascii_digit())
         {
-            reference.location = "unclassified".into();
             continue;
         }
         let candidate = if path.is_absolute() {
@@ -10968,11 +10970,11 @@ fn associate_premiere_media(
         };
         if let Ok(canonical) = candidate.canonicalize() {
             reference.media_id =
-                premiere_master_relative(&canonical, &master, &settings.master_bin_path)
-                    .and_then(|relative| known.get(&relative).cloned());
+                premiere_master_relative(&canonical, master, &settings.master_bin_path)
+                    .and_then(|relative| known.get(&relative).copied().flatten().cloned());
             reference.location = if reference.media_id.is_some() {
                 "master-bin"
-            } else if fs_safe::within(&master, &canonical) {
+            } else if fs_safe::within(master, &canonical) {
                 "unclassified"
             } else if fs_safe::within(project_directory, &canonical) {
                 "project-local"
@@ -10983,28 +10985,15 @@ fn associate_premiere_media(
         } else {
             reference.location = "missing".into();
             let Some(relative) =
-                premiere_master_relative(&candidate, &master, &settings.master_bin_path)
+                premiere_master_relative(&candidate, master, &settings.master_bin_path)
             else {
                 continue;
             };
-            if catalogue_path_confirmed_missing(&master, &relative) != Ok(true) {
+            let Some(id) = catalogue.relocated_from.get(&relative) else {
                 continue;
-            }
-            let events = relocation_events.get_or_insert_with(|| {
-                catalogue_dir(settings)
-                    .ok()
-                    .and_then(|root| catalogue::read_events(&root).ok())
-                    .map(|stream| stream.events)
-                    .unwrap_or_default()
-            });
-            let mut matches = catalogue.media.iter().filter(|media| events.iter().any(|event| {
-                matches!(&event.event, CatalogueEvent::MediaRelocated {
-                    media_id, previous_relative_path, relative_path, sha256,
-                } if media_id == &media.id && previous_relative_path.eq_ignore_ascii_case(&relative)
-                    && relative_path.eq_ignore_ascii_case(&media.relative_path) && sha256 == &media.sha256)
-            }));
-            if let (Some(media), None) = (matches.next(), matches.next()) {
-                reference.media_id = Some(media.id.clone());
+            };
+            if catalogue_path_confirmed_missing(master, &relative) == Ok(true) {
+                reference.media_id = Some(id.clone());
                 reference.location = "master-bin".into();
             }
         }
@@ -11019,7 +11008,7 @@ fn premiere_master_relative(path: &Path, master: &Path, configured: &str) -> Opt
         } else {
             path.strip_prefix("//?/").unwrap_or(&path).to_owned()
         };
-        path.to_ascii_lowercase()
+        path.to_lowercase()
     }
     let path = normalized(&path.to_string_lossy());
     [
@@ -17430,6 +17419,80 @@ mod tests {
     }
 
     #[test]
+    fn saved_project_relocation_matches_missing_paths_only_and_clears_stale_ids() {
+        let master = temporary("saved-project-relocation");
+        let settings = DeviceSettings {
+            master_bin_path: master.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let current = master.join("current.mp4");
+        fs::write(&current, b"synthetic recording").unwrap();
+        let hash = sha256(&current).unwrap();
+        let media = new_media(
+            &current,
+            "old.mp4".into(),
+            None,
+            hash.clone(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        let id = media.id.clone();
+        let moved = |from: &str, to: &str| CatalogueEvent::MediaRelocated {
+            media_id: id.clone(),
+            previous_relative_path: from.into(),
+            relative_path: to.into(),
+            sha256: hash.clone(),
+        };
+        append_events(
+            &settings,
+            vec![
+                CatalogueEvent::MediaRegistered { media },
+                moved("old.mp4", "intermediate.mp4"),
+                moved("intermediate.mp4", "current.mp4"),
+            ],
+        )
+        .unwrap();
+        let catalogue = load_catalogue_file(&settings).unwrap();
+        let mut index = PremiereProjectIndex {
+            media_references: [
+                "OLD.MP4",
+                "intermediate.mp4",
+                "current.mp4",
+                "elsewhere/old.mp4",
+            ]
+            .map(|name| premiere_index::PremiereMediaReference {
+                path: master.join(name).to_string_lossy().into_owned(),
+                evidence: "imported-into-saved-project".into(),
+                ..Default::default()
+            })
+            .to_vec(),
+            ..Default::default()
+        };
+        associate_premiere_media(&mut index, &master, &settings, &catalogue);
+        for reference in &index.media_references[..3] {
+            assert_eq!(reference.media_id.as_ref(), Some(&id));
+            assert_eq!(reference.location, "master-bin");
+        }
+        assert!(index.media_references[3].media_id.is_none());
+        fs::write(master.join("OLD.MP4"), b"unrelated").unwrap();
+        associate_premiere_media(&mut index, &master, &settings, &catalogue);
+        assert!(index.media_references[0].media_id.is_none());
+        assert_eq!(index.media_references[0].location, "unclassified");
+        index.media_references[1].evidence = "historical-reference-supported".into();
+        let offline = DeviceSettings {
+            master_bin_path: master.join("offline").to_string_lossy().into_owned(),
+            ..settings
+        };
+        associate_premiere_media(&mut index, &master, &offline, &catalogue);
+        assert_eq!(index.media_references[1].media_id.as_ref(), Some(&id));
+        assert!(index.media_references[2].media_id.is_none());
+        assert_eq!(sha256(&current).unwrap(), hash);
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
     fn relocation_review_matches_twenty_eight_flattened_dji_recording_pairs() {
         let master = temporary("relocation-28-pairs");
         let destination = master.join("20261120");
@@ -20672,7 +20735,9 @@ mod tests {
 
     #[test]
     fn updater_is_a_development_release_and_fails_closed_without_a_public_key() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.6.1");
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["version"], env!("CARGO_PKG_VERSION"));
         let configuration =
             updater_configuration_for_key(option_env!("PIMP_UPDATER_PUBLIC_KEY"), "development");
         assert_eq!(configuration.channel, "Development");

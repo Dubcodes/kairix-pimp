@@ -20,12 +20,24 @@ export const NATIVE_COMMANDS = Object.freeze([
   {
     label: 'native tests',
     program: 'cargo',
-    args: ['test', '--manifest-path', 'src-tauri/Cargo.toml'],
+    args: ['test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml'],
+  },
+  {
+    label: 'updater packaging tests',
+    program: 'cargo',
+    args: [
+      'test',
+      '--locked',
+      '--manifest-path',
+      'src-tauri/Cargo.toml',
+      '--example',
+      'verify_update',
+    ],
   },
   {
     label: 'native check',
     program: 'cargo',
-    args: ['check', '--manifest-path', 'src-tauri/Cargo.toml'],
+    args: ['check', '--locked', '--manifest-path', 'src-tauri/Cargo.toml'],
   },
 ]);
 

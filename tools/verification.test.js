@@ -91,6 +91,49 @@ describe('mandatory release verification', () => {
     }
   });
 
+  it('validates the public installer key with the verifier before building', () => {
+    const workflow = readFileSync(
+      '.github/workflows/public-beta-release.yml',
+      'utf8',
+    );
+    const preflight = workflow.slice(
+      workflow.indexOf('Validate optional automatic-update bootstrap key'),
+      workflow.indexOf('Build public unsigned MSI and NSIS installers'),
+    );
+    expect(preflight).toContain(
+      '--example verify_update -- --write-packaging-config $configPath',
+    );
+    expect(preflight).toContain("throw 'The configured updater public key");
+    expect(preflight).not.toContain('cargo test');
+    expect(verificationPlan('--native')).toContainEqual(
+      expect.objectContaining({
+        program: 'cargo',
+        args: expect.arrayContaining([
+          'test',
+          '--locked',
+          '--example',
+          'verify_update',
+        ]),
+      }),
+    );
+  });
+
+  it('checks installer identities before staging or uploading Windows builds', () => {
+    for (const [name, handoff] of [
+      ['public-beta-release', 'Copy-Item -LiteralPath $bundles.Nsis.FullName'],
+      ['windows-beta', 'Upload unsigned Windows installers'],
+    ]) {
+      const workflow = readFileSync(`.github/workflows/${name}.yml`, 'utf8');
+      const check = workflow.indexOf(
+        'verify-windows-installers.ps1 -Version $version',
+      );
+      expect(check).toBeGreaterThan(
+        workflow.indexOf('build --bundles msi,nsis'),
+      );
+      expect(workflow.indexOf(handoff)).toBeGreaterThan(check);
+    }
+  });
+
   it('preflights the same public-key config that signed NSIS packaging consumes', () => {
     const workflow = readFileSync(
       '.github/workflows/signed-beta-update.yml',

@@ -13,6 +13,8 @@ The 0.6.1 regression additionally exercises targeted quick-scan candidate admiss
 
 Premiere discovery coverage uses disposable top-level project folders with one stable primary `.prproj`, excluded autosave/recovery/preview/generated paths and an explicit multiple-primary conflict. Usage tests keep current identity-matched imports positive when timeline evidence is partial. Folder-date tests include leap/calendar validation, suffixes, nested separators and proof that underlying selection/sort keys are unchanged.
 
+Run `cargo test --locked --manifest-path src-tauri/Cargo.toml relocation` for saved references across moves, canonical aliases, duplicate delivery, gaps, unsafe paths, hash changes, cycles, concurrent edits, path reuse, reappearance and an unavailable Master Bin. For installed acceptance move a disposable recording twice, reconcile each move, reopen the unchanged saved index and check the original and intermediate references against the same ID. Confirm the project file remains unchanged and missing dependencies remain visible.
+
 ## Current repository commands
 
 From `J:\projects\kairix-pimp`:
@@ -27,6 +29,10 @@ npm audit --audit-level=high
 ```
 
 `npm test` runs portable core, Node adapter, release-policy, updater and jsdom React tests. `npm run build` type-checks project references and creates the production web bundle. CI repeats these checks on Ubuntu with Node 24 and FFmpeg. A separate `windows-latest` job runs native `cargo test` and `cargo check`. Pull requests build keyless unsigned MSI/NSIS artifacts only for internal verification. The protected **Publish approved public Windows release** workflow validates current `main`, version/classification agreement, the full matrix, package identities and checksums before creating an immutable Development or Stable GitHub Release. The protected **Publish signed automatic update** workflow reads back and verifies versioned signed assets before promoting `development-channel` or `stable-channel` last.
+
+Run `pwsh -NoProfile -File tools/test-signed-assets.ps1` from the repository root. The Windows CI fixture runs the workflow’s asset selection, manifest creation and read-back against local files. It stubs GitHub and the signature verifier. Coverage includes first publication, immutable retry, the v0.6.1 checksum spelling, wrong-version rejection, missing or extra assets, changed content and a substituted signature. It cannot establish signed delivery or installed upgrade success.
+
+Run `npm run release:validate -- 0.6.2 development` to compare manifests and lockfiles. Native verification now runs the locked Rust suite, the `verify_update` example tests and `cargo check --locked`. For Windows packaging, run `npm run tauri -- build --bundles msi,nsis` and `./tools/verify-windows-installers.ps1 -Version 0.6.2` in PowerShell. To check stale-build rejection, copy the release executable and both bundles under an isolated `.test-tmp` directory preserving their relative structure. Substitute an older installer under the new filename in that fixture only and pass the fixture root as `-ReleaseDirectory`. Repeat separately for NSIS and MSI. Each mismatch must stop staging.
 
 Release workflows invoke `node tools/verify-release.mjs --all` instead of placing several native commands in one PowerShell block. The runner checks every exit status and stops at the first failure. Before media integration tests it requires executable FFmpeg and FFprobe plus the `libx264`, `libx265`, `h264` and `hevc` capabilities used by the generated fixtures. Platform installers retry transient package-repository failures at most three times and then fail closed. `tools/verification.test.js` injects an intentional failure and proves that later packaging/publication commands are not attempted.
 
