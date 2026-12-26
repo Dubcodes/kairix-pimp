@@ -148,6 +148,9 @@ pub struct Catalogue {
     pub conflicts: Vec<MetadataConflict>,
     #[serde(default)]
     pub issues: Vec<CatalogueIssue>,
+    // Derived from this replay only. Never trust a serialized path history.
+    #[serde(skip)]
+    pub(crate) relocated_from: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -780,6 +783,7 @@ pub fn rebuild(mut read: EventRead) -> Catalogue {
     let mut folders = HashMap::<String, FolderRecord>::new();
     let mut additions = HashMap::<String, HashMap<String, Addition>>::new();
     let mut scalar_versions = HashMap::<String, (EventEnvelope, Value)>::new();
+    let mut uncertain_moves = HashSet::new();
 
     for envelope in events {
         if !seen.insert(envelope.event_id.clone()) {
@@ -1099,7 +1103,7 @@ pub fn rebuild(mut read: EventRead) -> Catalogue {
             }
             CatalogueEvent::MediaRelocated {
                 media_id,
-                previous_relative_path: _,
+                previous_relative_path,
                 relative_path,
                 sha256,
             } => {
@@ -1178,6 +1182,24 @@ pub fn rebuild(mut read: EventRead) -> Catalogue {
                     };
                 if should_apply {
                     if let Some(item) = media.get_mut(&media_id) {
+                        // A projected path winner alone is insufficient evidence for
+                        // matching an old saved reference. Require every hop to join.
+                        let from = normalized_media_identity_path(&item.relative_path);
+                        if from != normalized_media_identity_path(previous_relative_path)
+                            || sha256.len() != 64
+                            || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            || [&item.relative_path, previous_relative_path, relative_path]
+                                .iter()
+                                .any(|path| crate::fs_safe::validate_relative(path).is_err())
+                        {
+                            uncertain_moves.insert(media_id.clone());
+                        }
+                        if let Some(owner) = catalogue.relocated_from.insert(from, media_id.clone())
+                        {
+                            // A cycle or two identities sharing a former path.
+                            uncertain_moves.insert(owner);
+                            uncertain_moves.insert(media_id.clone());
+                        }
                         item.relative_path = relative_path.clone();
                     }
                 }
@@ -1331,6 +1353,43 @@ pub fn rebuild(mut read: EventRead) -> Catalogue {
             .then_with(|| a.id.cmp(&b.id))
     });
     catalogue.issues.extend(read.issues);
+    if !catalogue.issues.is_empty() {
+        catalogue.relocated_from.clear();
+    } else if !catalogue.relocated_from.is_empty() {
+        for conflict in &catalogue.conflicts {
+            match conflict.field.as_str() {
+                "identity-hash" => {
+                    if let Some(owner) = catalogue.relocated_from.get(&conflict.entity_id) {
+                        uncertain_moves.insert(owner.clone());
+                    }
+                }
+                "registration"
+                | "legacy-snapshot"
+                | "missing-media"
+                | "relativePath"
+                | "relocation-hash"
+                | "relocation-destination" => {
+                    uncertain_moves.insert(conflict.entity_id.clone());
+                }
+                _ => {}
+            }
+        }
+        let mut current_owners = HashMap::new();
+        for item in &catalogue.media {
+            let path = normalized_media_identity_path(&item.relative_path);
+            if let Some(owner) = catalogue.relocated_from.get(&path) {
+                uncertain_moves.insert(owner.clone());
+                uncertain_moves.insert(item.id.clone());
+            }
+            if let Some(owner) = current_owners.insert(path, &item.id) {
+                uncertain_moves.insert(owner.clone());
+                uncertain_moves.insert(item.id.clone());
+            }
+        }
+        catalogue
+            .relocated_from
+            .retain(|_, id| !uncertain_moves.contains(id));
+    }
     catalogue.updated_at = Utc::now().to_rfc3339();
     pair_audio(&mut catalogue);
     catalogue
@@ -1802,6 +1861,101 @@ mod tests {
             "conflicts": catalogue.conflicts,
             "issues": catalogue.issues,
         })
+    }
+
+    #[test]
+    fn relocation_history_follows_causal_aliases_without_serializing_old_paths() {
+        let mut media = item("original", "A/clip.mp4", "mp4");
+        media.sha256 = "ab".repeat(32);
+        let registration = envelope(
+            "a",
+            1,
+            CatalogueEvent::MediaRegistered {
+                media: media.clone(),
+            },
+        );
+        media.id = "alias".into();
+        let alias = envelope("b", 1, CatalogueEvent::MediaRegistered { media });
+        let first = envelope(
+            "b",
+            2,
+            CatalogueEvent::MediaRelocated {
+                media_id: "alias".into(),
+                previous_relative_path: "a/CLIP.mp4".into(),
+                relative_path: "b/renamed.mp4".into(),
+                sha256: "AB".repeat(32),
+            },
+        );
+        let mut second = envelope(
+            "a",
+            2,
+            CatalogueEvent::MediaRelocated {
+                media_id: "original".into(),
+                previous_relative_path: "b/renamed.mp4".into(),
+                relative_path: "final.mp4".into(),
+                sha256: "ab".repeat(32),
+            },
+        );
+        second.observed.insert("b".into(), 2);
+        let catalogue = rebuild(EventRead {
+            events: vec![second, first.clone(), registration, alias, first],
+            ..Default::default()
+        });
+        assert_eq!(catalogue.media[0].relative_path, "final.mp4");
+        assert_eq!(catalogue.relocated_from["a/clip.mp4"], "original");
+        assert_eq!(catalogue.relocated_from["b/renamed.mp4"], "original");
+        assert!(serde_json::to_value(catalogue)
+            .unwrap()
+            .get("relocatedFrom")
+            .is_none());
+    }
+
+    #[test]
+    fn relocation_history_rejects_broken_ambiguous_or_incomplete_chains() {
+        let mut media = item("clip", "a.mp4", "mp4");
+        media.sha256 = "ab".repeat(32);
+        let registration = envelope("a", 1, CatalogueEvent::MediaRegistered { media });
+        let moved = |device, sequence, from: &str, to: &str, hash: &str| {
+            envelope(
+                device,
+                sequence,
+                CatalogueEvent::MediaRelocated {
+                    media_id: "clip".into(),
+                    previous_relative_path: from.into(),
+                    relative_path: to.into(),
+                    sha256: hash.repeat(32),
+                },
+            )
+        };
+        let first = moved("a", 2, "a.mp4", "b.mp4", "ab");
+        for last in [
+            moved("a", 3, "wrong.mp4", "c.mp4", "ab"),
+            moved("a", 3, "b.mp4", "c.mp4", "de"),
+            moved("a", 3, "b.mp4", "../escape.mp4", "ab"),
+            moved("a", 3, "b.mp4", "A.mp4", "ab"),
+            moved("a", 4, "b.mp4", "c.mp4", "ab"),
+            moved("b", 1, "a.mp4", "other.mp4", "ab"),
+            envelope(
+                "a",
+                3,
+                CatalogueEvent::MediaRegistered {
+                    media: item("reuse", "a.mp4", "mp4"),
+                },
+            ),
+            envelope(
+                "a",
+                3,
+                CatalogueEvent::MediaRegistered {
+                    media: item("reuse", "b.mp4", "mp4"),
+                },
+            ),
+        ] {
+            let catalogue = rebuild(EventRead {
+                events: vec![registration.clone(), first.clone(), last.clone()],
+                ..Default::default()
+            });
+            assert!(catalogue.relocated_from.is_empty(), "{last:?}");
+        }
     }
 
     #[test]

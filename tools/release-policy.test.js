@@ -1,16 +1,53 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   compareVersions,
   displayVersion,
   parseVersion,
   validateClassification,
+  validateRepositoryVersions,
 } from './release-policy.mjs';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 
 describe('release policy', () => {
+  it('checks the release version against npm and Cargo lockfiles', () => {
+    const root = fileURLToPath(new URL('../', import.meta.url));
+    const version = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ).version;
+    const channel = version.endsWith('.0.0') ? 'stable' : 'development';
+    expect(() =>
+      validateRepositoryVersions(root, version, channel),
+    ).not.toThrow();
+    expect(() => validateRepositoryVersions(root)).toThrow('Usage:');
+    for (const file of ['package-lock.json', 'Cargo.lock']) {
+      const read = vi
+        .spyOn(fs, 'readFileSync')
+        .mockImplementation((path, encoding) => {
+          const content = readFileSync(path, encoding);
+          if (!String(path).endsWith(file)) return content;
+          if (file === 'Cargo.lock') {
+            return content.replace(
+              /(name = "kairix-pimp"\r?\nversion = )"[^"]+"/,
+              '$1"0.0.0"',
+            );
+          }
+          const lock = JSON.parse(content);
+          lock.packages['apps/desktop'].version = '0.0.0';
+          return JSON.stringify(lock);
+        });
+      try {
+        expect(() =>
+          validateRepositoryVersions(root, version, channel),
+        ).toThrow(file);
+      } finally {
+        read.mockRestore();
+      }
+    }
+  });
+
   it('orders numeric components rather than decimals or strings', () => {
     expect(compareVersions('1.22.0', '1.3.0')).toBeGreaterThan(0);
     expect(compareVersions('2.0.0', '1.99.0')).toBeGreaterThan(0);

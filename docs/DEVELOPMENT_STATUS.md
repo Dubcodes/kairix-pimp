@@ -4,13 +4,15 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Installed-workflow corrections for source version `0.6.1` Development, retaining the completed 0.5/0.6 archive, incremental-backup, processing-foundation and ingest work.
+Source `0.6.2` Development extends saved-reference matching, fixes signed asset naming and updates the development dependency lockfile. Use [GitHub Releases](https://github.com/Dubcodes/kairix-pimp/releases) for the published builds.
+
+The 0.6.2 application and both unsigned installers built locally. Product and version checks passed for the application, NSIS Setup and MSI. Each installer check rejected a renamed 0.4.0 package. The published 0.6.1 updater passed SHA-256, signature and signed-version checks with the repository public key. The same payload failed the 0.6.2 version check as required. These local checks do not establish channel publication or a successful installed upgrade.
 
 The 0.6.1 checkpoint adds metadata-first background relocation reconciliation for uniquely plausible missing identities, while optional full integrity verification remains separate. Targeted reads use the volume governor, retain protected-handle and commit-time scope/continuity safeguards, and report actual bytes hashed. Manual scans queue behind an active scan instead of disappearing, and relocation-only results refresh the frontend catalogue. Manual review now shows the exact searched destination and narrow-scope guidance.
 
 Working Projects discovery recognizes one stable top-level primary `.prproj` in a new project folder. Autosave, recovery, preview and generated paths are excluded. Multiple primary files require review. While the app is open, an independent 60-second poll indexes eligible saved projects in bounded passes and refreshes Library usage and the open Projects workspace. Unchanged snapshots are reused.
 
-Current identity-matched Premiere import evidence establishes project membership independently of timeline coverage. Manual assignments, current imports, timeline use and historical evidence remain distinct. Missing saved paths can resolve via a direct verified catalogue relocation to the current path. References distinguish Master Bin, project-local, external shared, missing and unclassified locations. Numeric pseudo-paths remain unclassified.
+Current identity-matched Premiere import evidence establishes project membership independently of timeline coverage. Manual assignments, current imports, timeline use and historical evidence remain distinct. Missing saved paths can resolve across successive verified catalogue relocations to the current path. References distinguish Master Bin, project-local, external shared, missing and unclassified locations. Numeric pseudo-paths remain unclassified.
 
 Folder date display is a device-local presentation choice (original, readable, long, numeric or ISO). It validates `YYYYMMDD` prefixes and preserves suffixes/nesting without changing physical folders, portable paths, ingest grouping or sorting.
 
@@ -54,7 +56,7 @@ Completed checkpoints in this milestone:
 
 - Finalization produces review evidence; it does not prove a self-contained archive or authorize cleanup. Missing, stale or incomplete Premiere evidence remains uncertain.
 - Automatic project indexing is bounded and metadata-polled. Installed acceptance must still cover unstable Premiere save replacement, very large projects and multiple-primary review on a production-like disposable project tree.
-- Saved-project rebind currently covers direct relocation events. Validate multi-hop relocation, unsupported Premiere graphs and time-base fields separately. No real Premiere host session was exercised in this checkpoint.
+- Synthetic tests cover matching after multiple moves. Installed Premiere acceptance, unsupported project graphs and time-base fields remain open. PIMP never edits the saved path.
 - Registered external generations normally require an existing exact catalogue identity. Authorized returned projects may recover a missing identity during explicit restoration, including an exact already-present Master Bin destination after immediate content/state revalidation; identity-only fields are used whenever newer authority exists.
 - External-storage registration is device-local evidence only. Scheduling, retention, automatic failover and synchronization policy remain unresolved. Shared objects are intentionally never pruned in 0.6.
 - Master Bin restoration retains external originals and never enables cleanup. Physical-drive disconnect, low-space, installed cancellation and multi-device acceptance remain outstanding.
@@ -64,7 +66,7 @@ Completed checkpoints in this milestone:
 - Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.
 - The future inference milestone must persist executable processing configuration, not only its hash; reconcile interrupted job commits against durable compatible results; distinguish current analysis from historical evidence for changed content; recover portable analysis results into the local result store when archived projects return; and implement actual resource-governed worker scheduling with cooperative cancellation. These requirements are intentionally deferred from the ingest-correction checkpoint.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
-- Signed updater configuration, real installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
+- Public v0.6.1 installer publication succeeded. Signed channel promotion failed on asset naming. Local fixture checks cover the correction. Check the protected workflow for channel status. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
 
 ## Remaining owner decisions

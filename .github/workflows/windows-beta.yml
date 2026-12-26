@@ -79,17 +79,8 @@ jobs:
           $buildSha = '${{ github.sha }}'
           $shortSha = $sourceSha.Substring(0, 12)
           $bundleRoot = (Resolve-Path src-tauri/target/release/bundle).Path
-          $installers = @(
-            Get-ChildItem src-tauri/target/release/bundle/msi/*.msi
-            Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe
-          )
-          if ($installers.Count -lt 2) {
-            throw "Expected both MSI and NSIS installers, found $($installers.Count)"
-          }
-          $empty = @($installers | Where-Object { $_.Length -eq 0 })
-          if ($empty.Count -gt 0) {
-            throw "Installer output is empty: $($empty.FullName -join ', ')"
-          }
+          $bundles = ./tools/verify-windows-installers.ps1 -Version $version
+          $installers = @($bundles.Nsis, $bundles.Msi)
           "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           "SHORT_SHA=$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append
           @(
@@ -114,8 +105,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           path: |
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/msi/Kairix PIMP_${{ env.APP_VERSION }}_x64_en-US.msi
+            src-tauri/target/release/bundle/nsis/Kairix PIMP_${{ env.APP_VERSION }}_x64-setup.exe
             src-tauri/target/release/bundle/BUILD-INFO.txt
             src-tauri/target/release/bundle/SHA256SUMS.txt
 

@@ -149,10 +149,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PIMP_UPDATER_PUBLIC_KEY: ${{ vars.PIMP_UPDATER_PUBLIC_KEY }}
         run: |
-          $artifact = Get-ChildItem src-tauri/target/release/bundle/nsis/*.nsis.zip -File | Select-Object -First 1
-          if (-not $artifact -or $artifact.Length -eq 0) { throw 'Signed updater payload is missing or empty.' }
+          $built = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.nsis.zip -File)
+          $buildName = 'Kairix PIMP_${{ steps.identity.outputs.version }}_x64-setup.nsis.zip'
+          if ($built.Count -ne 1 -or $built[0].Name -cne $buildName -or $built[0].Length -eq 0) {
+            throw 'Expected exactly one nonempty signed NSIS payload for this version.'
+          }
+          # GitHub stored the v0.6.1 upload with a dot in place of the product
+          # space. Stage that exact name before checksumming and publishing.
+          $assetName = $buildName.Replace(' ', '.')
+          $staging = New-Item -ItemType Directory -Path src-tauri/target/release/bundle/signed-assets
+          $artifact = Copy-Item -LiteralPath $built[0].FullName -Destination (Join-Path $staging $assetName) -PassThru
           $signaturePath = "$($artifact.FullName).sig"
-          if (-not (Test-Path -LiteralPath $signaturePath)) { throw 'Updater signature is missing.' }
+          Copy-Item -LiteralPath "$($built[0].FullName).sig" -Destination $signaturePath
           cargo run --quiet --manifest-path src-tauri/Cargo.toml --example verify_update -- $artifact.FullName $signaturePath $env:PIMP_UPDATER_PUBLIC_KEY '${{ steps.identity.outputs.version }}'
           if ($LASTEXITCODE -ne 0) { throw 'New updater assets fail signature verification before publication.' }
           $checksumPath = 'src-tauri/target/release/bundle/UPDATER-SHA256SUMS.txt'
@@ -162,14 +170,17 @@ jobs:
           $releaseJson = gh release view $env:RELEASE_TAG --json assets
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect existing signed updater assets.' }
           $release = $releaseJson | ConvertFrom-Json
-          $existing = @($release.assets | Where-Object { $protectedNames -contains $_.name })
-          if ($existing.Count -ne 0 -and $existing.Count -ne $protectedNames.Count) {
-            throw 'The release contains an incomplete signed updater asset set; refusing an ambiguous retry.'
-          }
+          $existing = @($release.assets | Where-Object { $_.name -match '\.nsis\.zip(\.sig)?$' -or $_.name -eq 'UPDATER-SHA256SUMS.txt' })
           if ($existing.Count -eq 0) {
             gh release upload $env:RELEASE_TAG $artifact.FullName $signaturePath $checksumPath
             if ($LASTEXITCODE -ne 0) { throw 'Publishing versioned signed updater assets failed.' }
           } else {
+            if ($existing.Count -ne $protectedNames.Count) { throw 'Incomplete or ambiguous signed updater asset set.' }
+            foreach ($name in $protectedNames) {
+              if (@($existing | Where-Object { $_.name -ceq $name -and $_.size -gt 0 }).Count -ne 1) {
+                throw "Missing, empty or ambiguous signed updater asset: $name."
+              }
+            }
             $resolved = New-Item -ItemType Directory -Force existing-signed-assets
             foreach ($name in $protectedNames) {
               gh release download $env:RELEASE_TAG --pattern $name --dir $resolved
@@ -179,8 +190,10 @@ jobs:
             $existingSignature = "$existingArtifact.sig"
             $existingChecksum = Join-Path $resolved 'UPDATER-SHA256SUMS.txt'
             $existingHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $existingArtifact).Hash.ToLowerInvariant()
-            $checksumText = Get-Content -LiteralPath $existingChecksum -Raw
-            if (-not $checksumText.Contains("$existingHash  $($artifact.Name)")) {
+            $checksumText = (Get-Content -LiteralPath $existingChecksum -Raw).TrimEnd()
+            # The immutable v0.6.1 checksum recorded the original Tauri filename.
+            $legacyChecksum = $env:RELEASE_TAG -ceq 'v0.6.1' -and $checksumText -ceq "$existingHash  $buildName"
+            if ($checksumText -cne "$existingHash  $assetName" -and -not $legacyChecksum) {
               throw 'Existing updater checksum evidence does not match its immutable payload.'
             }
             cargo run --quiet --manifest-path src-tauri/Cargo.toml --example verify_update -- $existingArtifact $existingSignature $env:PIMP_UPDATER_PUBLIC_KEY '${{ steps.identity.outputs.version }}'
@@ -189,13 +202,14 @@ jobs:
             Copy-Item -LiteralPath $existingSignature -Destination $signaturePath -Force
             Copy-Item -LiteralPath $existingChecksum -Destination $checksumPath -Force
           }
+          "PIMP_SIGNED_ARTIFACT=$($artifact.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Verify signature and construct manifest
         shell: pwsh
         env:
           PIMP_UPDATER_PUBLIC_KEY: ${{ vars.PIMP_UPDATER_PUBLIC_KEY }}
         run: |
-          $artifact = Get-ChildItem src-tauri/target/release/bundle/nsis/*.nsis.zip -File | Select-Object -First 1
+          $artifact = Get-Item -LiteralPath $env:PIMP_SIGNED_ARTIFACT
           if (-not $artifact -or $artifact.Length -eq 0) { throw 'Signed updater payload is missing or empty.' }
           $signaturePath = "$($artifact.FullName).sig"
           if (-not (Test-Path -LiteralPath $signaturePath)) { throw 'Updater signature is missing.' }
@@ -225,14 +239,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PIMP_UPDATER_PUBLIC_KEY: ${{ vars.PIMP_UPDATER_PUBLIC_KEY }}
         run: |
-          $localArtifact = Get-ChildItem src-tauri/target/release/bundle/nsis/*.nsis.zip -File | Select-Object -First 1
+          $localArtifact = Get-Item -LiteralPath $env:PIMP_SIGNED_ARTIFACT
           $published = New-Item -ItemType Directory -Force published-verification
-          gh release download $env:RELEASE_TAG --pattern $localArtifact.Name --pattern "$($localArtifact.Name).sig" --dir $published
-          if ($LASTEXITCODE -ne 0) { throw 'Could not read back the published updater payload and signature.' }
+          gh release download $env:RELEASE_TAG --pattern $localArtifact.Name --pattern "$($localArtifact.Name).sig" --pattern UPDATER-SHA256SUMS.txt --dir $published
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read back the published updater assets.' }
           $remoteArtifact = Join-Path $published $localArtifact.Name
           $remoteSignature = "$remoteArtifact.sig"
-          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $remoteArtifact).Hash -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $localArtifact.FullName).Hash) {
-            throw 'Published updater payload bytes differ from the verified local payload.'
+          foreach ($local in @($localArtifact.FullName, "$($localArtifact.FullName).sig", 'src-tauri/target/release/bundle/UPDATER-SHA256SUMS.txt')) {
+            $remote = Join-Path $published (Split-Path -Leaf $local)
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $remote).Hash -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $local).Hash) {
+              throw 'Published updater assets differ from the verified local files.'
+            }
           }
           cargo run --quiet --manifest-path src-tauri/Cargo.toml --example verify_update -- $remoteArtifact $remoteSignature $env:PIMP_UPDATER_PUBLIC_KEY '${{ steps.identity.outputs.version }}'
           if ($LASTEXITCODE -ne 0) { throw 'Published updater signature verification failed.' }

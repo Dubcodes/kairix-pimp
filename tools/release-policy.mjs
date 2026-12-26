@@ -65,6 +65,11 @@ export function validateClassification(version, classification) {
 }
 
 export function validateRepositoryVersions(root, expected, classification) {
+  if (!expected || !classification) {
+    throw new Error(
+      'Usage: npm run release:validate -- <version> <development|stable>',
+    );
+  }
   const packageVersion = JSON.parse(
     fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
   ).version;
@@ -79,9 +84,31 @@ export function validateRepositoryVersions(root, expected, classification) {
     'utf8',
   );
   const cargoVersion = /^version = "([^"]+)"/m.exec(cargo)?.[1];
-  const versions = [packageVersion, desktopVersion, tauriVersion, cargoVersion];
-  if (versions.some((version) => version !== expected)) {
-    throw new Error(`Version metadata disagrees: ${versions.join(', ')}`);
+  const lock = JSON.parse(
+    fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'),
+  );
+  const cargoLock = fs.readFileSync(
+    path.join(root, 'src-tauri/Cargo.lock'),
+    'utf8',
+  );
+  const lockedCargoVersion =
+    /^name = "kairix-pimp"\r?\nversion = "([^"]+)"/m.exec(cargoLock)?.[1];
+  const versions = {
+    'package.json': packageVersion,
+    'apps/desktop/package.json': desktopVersion,
+    'tauri.conf.json': tauriVersion,
+    'Cargo.toml': cargoVersion,
+    'Cargo.lock': lockedCargoVersion,
+    'package-lock.json': lock.version,
+    'package-lock.json (root)': lock.packages?.['']?.version,
+    'package-lock.json (desktop)': lock.packages?.['apps/desktop']?.version,
+  };
+  for (const [file, version] of Object.entries(versions)) {
+    if (version !== expected) {
+      throw new Error(
+        `${file} has version ${version ?? 'missing'}, expected ${expected}.`,
+      );
+    }
   }
   validateClassification(expected, classification);
 }

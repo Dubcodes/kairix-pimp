@@ -1,6 +1,6 @@
 [package]
 name = "kairix-pimp"
-version = "0.6.1"
+version = "0.6.2"
 description = "Production Ingest & Media Processor"
 authors = ["Kairix"]
 edition = "2021"

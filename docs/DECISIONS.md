@@ -712,3 +712,9 @@ Known early decisions predate this log; their original dates were not recorded. 
 - One stable top-level primary `.prproj` may bootstrap a normal project record through the existing portable-manifest transaction. Ambiguous project folders require review, and Premiere files remain read-only.
 - Positive identity-matched import evidence is independent of timeline completeness. Timeline uncertainty is reported separately and never turns a verified import into “unused”.
 - Folder-date formats are device-local presentation and never become authoritative paths or sort keys.
+
+## 2026-12-26 — Saved paths and release asset names
+
+- Resolve former Master Bin paths from the same causal replay as the current catalogue. This keeps alias handling and conflict checks consistent across projects without creating a second synchronized history.
+- Stage the signed Windows ZIP under its GitHub filename before computing the checksum. Preserve the immutable v0.6.1 checksum spelling only for that tag and require independent verification before channel promotion.
+- Validate the optional bootstrap key directly with the native packaging verifier. A filtered test command can exit successfully with zero matches. Check both dependency lockfiles and inspect embedded Windows product versions before staging to prevent accidental publication of an older installer.

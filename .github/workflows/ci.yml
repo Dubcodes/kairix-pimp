@@ -38,6 +38,10 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
+      - name: Exercise signed asset publication with local fixtures
+        shell: pwsh
+        run: ./tools/test-signed-assets.ps1
+
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 

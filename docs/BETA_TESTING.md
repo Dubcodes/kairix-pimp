@@ -1,16 +1,14 @@
 # Windows beta installation and acceptance
 
-## Current public Development release 0.4
+## Public 0.6.1 and 0.6.2 acceptance
 
-The installed public baseline is `v0.4.0`, displayed as `0.4 — Development`. Pull-request artifacts remain unsigned internal verification output; testers should use the permanent `v0.4.0` GitHub Development Release for ordinary acceptance. For upgrade acceptance, verify the NSIS Setup against `SHA256SUMS.txt` and `BUILD-INFO.txt`, then confirm device ID, configured roots, catalogue, shared thumbnails, recoverable jobs and device-local settings remain present.
+Use a numbered [GitHub Development release](https://github.com/Dubcodes/kairix-pimp/releases) for ordinary beta testing. Local packages and pull-request artifacts are for internal checks only. For upgrade acceptance, verify the NSIS Setup against `SHA256SUMS.txt` and `BUILD-INFO.txt`, then confirm the device ID, configured roots, catalogue, shared thumbnails, recoverable jobs and device-local settings remain present.
 
-The same run publishes a separately named **Premiere Companion developer source** artifact. It is unpackaged source for UXP Developer Tool, not a `.ccx`. Follow `PREMIERE_INTEGRATION.md` and use only a disposable Premiere project with synthetic MP4/WAV media.
+The Windows development workflow produces a separately named **Premiere Companion developer source** artifact. It is unpackaged source for UXP Developer Tool, not a `.ccx`. Follow `PREMIERE_INTEGRATION.md` and use only a disposable Premiere project with synthetic MP4/WAV media.
 
 Use the per-user NSIS installer for normal beta acceptance. If an older system-wide MSI installation exists, follow [WINDOWS_INSTALLATION.md](WINDOWS_INSTALLATION.md); verify the new install before explicitly removing the old application entry or shortcut.
 
-Kairix PIMP 0.1.1-5 is an unsigned public prerelease candidate for Windows. It is suitable for
-disposable generated media only until the real two-device Syncthing acceptance
-pass is complete. Do not make it the only copy of production footage.
+Use disposable generated media until the two-device Syncthing acceptance pass is complete. Keep independent backups of production footage.
 
 ## Install
 
