@@ -184,7 +184,7 @@ struct NestedProjectIdentity {
     id: Option<String>,
 }
 
-fn read_identity(path: &Path) -> Result<(String, String), String> {
+pub(crate) fn read_identity(path: &Path) -> Result<(String, String), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("Cannot inspect returned project manifest: {error}"))?;
     if !metadata.file_type().is_file() || metadata.len() > MAX_MANIFEST_BYTES {

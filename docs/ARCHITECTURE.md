@@ -204,3 +204,7 @@ Portable schema 2 records the catalogue event vector, identity-bound collected-f
 ## Pending verification and main project selection
 
 The existing scanner accepts Quick, Pending or Full mode. Pending uses the same stability gate, cancellation, canonical containment, protected reads, complete relocation checks and append lock as explicit verification. It skips current local Deep evidence before content admission. New registration includes its local observation in the same event. Manual inventory, background indexing and saved-index freshness consult the same main-file rule.
+
+## Project review
+
+Projects sends only the stable ID to `review_project_finalization`. The native blocking worker shares the collection matcher with completion. It replays existing events without initializing or migrating a catalogue, reads the selected saved index and returns before any project intent, event or portable write. Only completion requests a persisted index refresh. Project inventory loads the historical report independently of current findings and surfaces invalid report data separately. Review, completion and explicit project recovery share a single worker gate so a new operation cannot reset another operation's cancellation.

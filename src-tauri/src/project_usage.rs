@@ -48,8 +48,16 @@ pub fn classify_project_usage(
     catalogue: &Catalogue,
     indexes: &HashMap<String, ProjectUsageIndex>,
 ) -> Vec<ProjectUsageEvidence> {
+    classify_for_projects(catalogue, indexes, &catalogue.projects)
+}
+
+pub fn classify_for_projects(
+    catalogue: &Catalogue,
+    indexes: &HashMap<String, ProjectUsageIndex>,
+    projects: &[crate::catalogue::ProjectRecord],
+) -> Vec<ProjectUsageEvidence> {
     let mut evidence = BTreeMap::<(String, String), AccumulatedEvidence>::new();
-    for project in &catalogue.projects {
+    for project in projects {
         if let Some(saved) = indexes.get(&project.id) {
             let current_snapshot = saved.current_snapshot;
             let timeline_supported = current_snapshot

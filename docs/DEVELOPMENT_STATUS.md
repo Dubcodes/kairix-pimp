@@ -4,7 +4,9 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Source `0.6.3` Development adds pending-only verification, per-device main Premiere file selection and a more compact Library. Native tests exercise the selection rule with 39 pending entries among 1,313 synthetic entries. Actual pending counts depend on local snapshots, synchronization and unresolved identities. Installed acceptance remains open. Use [GitHub Releases](https://github.com/Dubcodes/kairix-pimp/releases) for the published builds.
+Source `0.6.4` Development adds a read-only project review, searchable collection gaps and historical reports from project-local portable metadata. It checks assigned files, current supported imports and attached audio. Stale Premiere indexes and historical paths cannot supply current dependency findings. Physical archive and real Premiere acceptance remain open.
+
+Published `0.6.3` Development adds pending-only verification, per-device main Premiere file selection and a more compact Library. Native tests exercise the selection rule with 39 pending entries among 1,313 synthetic entries. Actual pending counts depend on local snapshots, synchronization and unresolved identities. Installed acceptance remains open. Use [GitHub Releases](https://github.com/Dubcodes/kairix-pimp/releases) for the published builds.
 
 The 0.6.2 application and both unsigned installers built locally. Product and version checks passed for the application, NSIS Setup and MSI. Each installer check rejected a renamed 0.4.0 package. The published 0.6.1 updater passed SHA-256, signature and signed-version checks with the repository public key. The same payload failed the 0.6.2 version check as required. These local checks do not establish channel publication or a successful installed upgrade.
 
@@ -66,7 +68,7 @@ Completed checkpoints in this milestone:
 - Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.
 - The future inference milestone must persist executable processing configuration, not only its hash; reconcile interrupted job commits against durable compatible results; distinguish current analysis from historical evidence for changed content; recover portable analysis results into the local result store when archived projects return; and implement actual resource-governed worker scheduling with cooperative cancellation. These requirements are intentionally deferred from the ingest-correction checkpoint.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
-- Public v0.6.1 installer publication succeeded. Signed channel promotion failed on asset naming. Local fixture checks cover the correction. Check the protected workflow for channel status. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
+- The public 0.6.3 installers and signed Development channel were verified after publication. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
 
 ## Remaining owner decisions
@@ -78,7 +80,7 @@ Completed checkpoints in this milestone:
 
 ## Development sequence
 
-1. Project finalization and portable archive metadata.
+1. Project finalization and portable archive metadata (review and report retrieval implemented, archive independence and installed acceptance outstanding).
 2. Temporary storage management and verified restoration (code-complete; installed acceptance outstanding).
 3. Incremental backups (implemented; installed physical-drive acceptance outstanding).
 4. Optional verified duplicate cleanup (not implemented or authorized).

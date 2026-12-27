@@ -183,6 +183,7 @@ struct NativeState {
     project_discovery_active: Mutex<bool>,
     project_discovery_cancelled: Arc<AtomicBool>,
     project_discovery_status: Mutex<Option<BackgroundOperation>>,
+    project_finalization_work: Mutex<()>,
     project_finalization_commit: Mutex<()>,
     project_finalization_cancelled: Arc<AtomicBool>,
     archive_restore_store: Mutex<()>,
@@ -423,6 +424,10 @@ struct ProjectAsset {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct ProjectInventory {
+    #[serde(default)]
+    saved_finalization: Option<ProjectFinalizationReport>,
+    #[serde(default)]
+    saved_finalization_error: Option<String>,
     project_id: String,
     root_path: String,
     item_count: usize,
@@ -11058,7 +11063,7 @@ fn inventory_project_directory(
     preferred: Option<&str>,
     directory: &Path,
 ) -> Result<ProjectInventory, String> {
-    inventory_project_directory_with_limits(project_id, preferred, directory, 100_000, 64)
+    inventory_project_directory_with_limits(project_id, preferred, directory, 100_000, 64, || false)
 }
 
 fn inventory_project_directory_with_limits(
@@ -11067,9 +11072,13 @@ fn inventory_project_directory_with_limits(
     directory: &Path,
     max_entries: usize,
     max_depth: usize,
+    cancelled: impl Fn() -> bool,
 ) -> Result<ProjectInventory, String> {
     let mut items = Vec::new();
     for entry in WalkDir::new(directory).follow_links(false).into_iter() {
+        if cancelled() {
+            return Err("Project review cancelled during inventory".into());
+        }
         let entry = entry.map_err(|error| format!("Project inventory failed: {error}"))?;
         if entry.depth() > max_depth {
             return Err(format!(
@@ -11115,6 +11124,8 @@ fn inventory_project_directory_with_limits(
             .ok_or_else(|| "Project inventory size exceeds the supported range".to_string())
     })?;
     Ok(ProjectInventory {
+        saved_finalization: None,
+        saved_finalization_error: None,
         project_id: project_id.into(),
         root_path: directory.to_string_lossy().into_owned(),
         item_count: items.len(),
@@ -11281,11 +11292,12 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
         let task_app = app.clone();
         let preferred = settings.main_premiere_files.get(&project_id).cloned();
         let (mut inventory, parsed_index) = tauri::async_runtime::spawn_blocking(move || {
-            let inventory = inventory_project_directory(
+            let mut inventory = inventory_project_directory(
                 &task_project_id,
                 preferred.as_deref(),
                 &task_directory,
             )?;
+            load_saved_finalization(&task_directory, &mut inventory);
             update_project_inventory_operation(
                 &task_app.state::<NativeState>(),
                 &task_operation_id,
@@ -11428,7 +11440,10 @@ fn project_dependency_report(
         ));
     }
     for reference in &index.media_references {
-        if reference.evidence == "previously-referenced-in-saved-project" {
+        if matches!(
+            reference.evidence.as_str(),
+            "previously-referenced-in-saved-project" | "historical-reference-supported"
+        ) {
             continue;
         }
         let raw = PathBuf::from(&reference.path);
@@ -11480,13 +11495,21 @@ fn project_dependency_report(
 
 fn load_portable_project_metadata(directory: &Path) -> Result<PortableProjectMetadata, String> {
     let path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
-    let metadata = fs::metadata(&path)
+    let metadata = fs::symlink_metadata(&path)
         .map_err(|error| format!("Cannot inspect portable project metadata: {error}"))?;
     if !metadata.is_file() || metadata.len() > project_finalization::MAX_PORTABLE_METADATA_BYTES {
         return Err("Portable project metadata is not a bounded regular file".into());
     }
-    let bytes = fs::read(&path)
+    let path =
+        fs_safe::resolve_existing(directory, project_finalization::PORTABLE_METADATA_FILENAME)?;
+    let mut bytes = Vec::new();
+    open_protected_read(&path)?
+        .take(project_finalization::MAX_PORTABLE_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("Cannot read portable project metadata: {error}"))?;
+    if bytes.len() as u64 > project_finalization::MAX_PORTABLE_METADATA_BYTES {
+        return Err("Portable project metadata grew beyond its size limit".into());
+    }
     let value: PortableProjectMetadata = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Portable project metadata is invalid: {error}"))?;
     if value.schema_version == 0
@@ -11512,10 +11535,54 @@ fn load_optional_portable_project_metadata(
     }
 }
 
+fn check_project_folder_identity(directory: &Path, project_id: &str) -> Result<(), String> {
+    let manifest = directory.join(".pimp-project.json");
+    match fs::symlink_metadata(&manifest) {
+        Ok(_) => {
+            if project_discovery::read_identity(&manifest)?.0 != project_id {
+                return Err("The project manifest belongs to another project. Review the folder association.".into());
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Cannot inspect project manifest: {error}")),
+    }
+}
+
+fn selected_project_metadata(
+    directory: &Path,
+    project_id: &str,
+) -> Result<Option<PortableProjectMetadata>, String> {
+    check_project_folder_identity(directory, project_id)?;
+    let metadata = load_optional_portable_project_metadata(directory)?;
+    if let Some(value) = metadata.as_ref() {
+        if value.project.id != project_id || value.finalization.project_id != project_id {
+            return Err("Portable metadata or its saved report belongs to another project. The file was left unchanged.".into());
+        }
+    }
+    Ok(metadata)
+}
+
+fn load_saved_finalization(directory: &Path, inventory: &mut ProjectInventory) {
+    match selected_project_metadata(directory, &inventory.project_id) {
+        Ok(metadata) => inventory.saved_finalization = metadata.map(|value| value.finalization),
+        Err(error) => inventory.saved_finalization_error = Some(error),
+    }
+}
+
 fn portable_metadata_fingerprint(directory: &Path) -> Result<Option<String>, String> {
     let path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
     match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() => sha256(&path).map(Some),
+        Ok(metadata)
+            if metadata.is_file()
+                && metadata.len() <= project_finalization::MAX_PORTABLE_METADATA_BYTES =>
+        {
+            sha256(&fs_safe::resolve_existing(
+                directory,
+                project_finalization::PORTABLE_METADATA_FILENAME,
+            )?)
+            .map(Some)
+        }
         Ok(_) => Err("Portable project metadata is not a regular file".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("Cannot inspect portable project metadata: {error}")),
@@ -11610,37 +11677,72 @@ fn preserve_project_derivatives(
 }
 
 fn finalization_report_for_project(
-    app: &AppHandle,
+    state: &NativeState,
+    mut index: Option<PremiereProjectIndex>,
+    previous: Option<&PortableProjectMetadata>,
     settings: &DeviceSettings,
     catalogue: &Catalogue,
     project: &ProjectRecord,
     directory: &Path,
 ) -> Result<ProjectFinalizationReport, String> {
-    let previous = load_optional_portable_project_metadata(directory)?;
-    let previous_recordings = previous
-        .as_ref()
-        .map(|metadata| {
-            metadata
-                .finalization
-                .collected_recordings
-                .iter()
-                .map(|recording| (recording.project_relative_path.clone(), recording.clone()))
-                .collect::<HashMap<_, _>>()
+    let cancelled = || state.project_finalization_cancelled.load(Ordering::Acquire);
+    let known = catalogue
+        .media
+        .iter()
+        .map(|item| {
+            (
+                item.id.as_str(),
+                (item.sha256.as_str(), item.technical.size_bytes),
+            )
         })
-        .unwrap_or_default();
-    let inventory = inventory_project_directory(
+        .collect::<HashMap<_, _>>();
+    let sizes = known
+        .values()
+        .map(|(_, size)| *size)
+        .collect::<HashSet<_>>();
+    let mut previous_recordings = HashMap::new();
+    if let Some(metadata) = previous {
+        let archived = metadata
+            .media
+            .iter()
+            .map(|item| {
+                (
+                    item.id.as_str(),
+                    (item.sha256.as_str(), item.technical.size_bytes),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        for recording in &metadata.finalization.collected_recordings {
+            let expected = (recording.sha256.as_str(), recording.size_bytes);
+            if known.get(recording.media_id.as_str()) == Some(&expected)
+                && archived.get(recording.media_id.as_str()) == Some(&expected)
+            {
+                previous_recordings.insert(recording.project_relative_path.as_str(), recording);
+            }
+        }
+    }
+    let inventory = inventory_project_directory_with_limits(
         &project.id,
         settings
             .main_premiere_files
             .get(&project.id)
             .map(String::as_str),
         directory,
+        100_000,
+        64,
+        cancelled,
     )?;
+    let mut bytes_hashed = 0u64;
+    let mut reused_matches = 0;
     let candidates = inventory
         .items
         .iter()
-        .filter(|asset| is_project_collection_candidate(asset))
+        .filter(|asset| sizes.contains(&asset.size_bytes) && is_project_collection_candidate(asset))
+        .take(project_finalization::MAX_COLLECTION_CANDIDATES + 1)
         .map(|asset| {
+            if cancelled() {
+                return Err("Project review cancelled before hashing".to_string());
+            }
             let path = fs_safe::resolve_existing(directory, &asset.relative_path)?;
             let snapshot = fs_safe::snapshot(&path)?;
             Ok(CollectionCandidate {
@@ -11654,18 +11756,20 @@ fn finalization_report_for_project(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let state = app.state::<NativeState>();
-    state
-        .project_finalization_cancelled
-        .store(false, Ordering::Release);
     let (collected_recordings, mut issues) =
         project_finalization::match_collected_recordings(&candidates, catalogue, |candidate| {
-            if let Some(previous) = previous_recordings.get(&candidate.relative_path) {
-                if previous.size_bytes == candidate.size_bytes
+            if cancelled() {
+                return Err("Project review cancelled".into());
+            }
+            if let Some(previous) = previous_recordings.get(candidate.relative_path.as_str()) {
+                if candidate.modified_millis.is_some()
+                    && !candidate.file_identity.is_empty()
+                    && previous.size_bytes == candidate.size_bytes
                     && previous.project_file_modified_millis == candidate.modified_millis
                     && previous.project_file_identity == candidate.file_identity
                     && !previous.sha256.is_empty()
                 {
+                    reused_matches += 1;
                     return Ok(previous.sha256.clone());
                 }
             }
@@ -11683,32 +11787,60 @@ fn finalization_report_for_project(
                 ),
                 || state.project_finalization_cancelled.load(Ordering::Acquire),
             )?;
-            let hash = sha256_cancellable(&candidate.path, || {
-                state.project_finalization_cancelled.load(Ordering::Acquire)
-            })
-            .map_err(|error| {
-                permit.record_error(error.clone());
-                error
-            })?;
-            permit.add_bytes_for(&volume_id, before.length, 0);
-            if fs_safe::snapshot(&candidate.path).ok().as_ref() != Some(&before) {
+            let (hash, evidence, _handle) =
+                hash_with_protected_evidence_cancellable(&candidate.path, cancelled).map_err(
+                    |error| {
+                        permit.record_error(error.clone());
+                        error
+                    },
+                )?;
+            permit.add_bytes_for(&volume_id, evidence.length, 0);
+            bytes_hashed = bytes_hashed.saturating_add(evidence.length);
+            if evidence.identity != candidate.file_identity
+                || evidence.length != candidate.size_bytes
+                || evidence.modified_millis != candidate.modified_millis.map(u128::from)
+                || fs_safe::snapshot(&candidate.path).ok().as_ref() != Some(&before)
+            {
                 return Err("File changed while content identity was calculated".into());
             }
             Ok(hash)
         });
-    let index = premiere_index_path(app, &project.id)
-        .ok()
-        .and_then(|path| read_json::<PremiereProjectIndex>(&path).ok());
+    ensure_finalization_commit_allowed(&state.project_finalization_cancelled, true)?;
+    let current = index
+        .as_ref()
+        .is_some_and(|saved| premiere_index_snapshot_is_current(settings, &project.id, saved));
     let premiere_evidence_state = match index.as_ref() {
         None => "missing",
-        Some(index) if index.status != "supported" => "unsupported",
-        Some(index) if !premiere_index_snapshot_is_current(settings, &project.id, index) => "stale",
-        Some(index) if !index.current_evidence_complete => "incomplete",
+        Some(_) if !current => "stale",
+        Some(saved) if saved.status != "supported" => "unsupported",
+        Some(saved) if !saved.current_evidence_complete => "incomplete",
         Some(_) => "current",
     }
     .to_string();
-    let (unresolved_dependencies, missing_files, dependency_issues) =
-        project_dependency_report(directory, index.as_ref());
+    // A superseded main file must never supply current dependency warnings.
+    let mut indexes = HashMap::new();
+    if let Some(mut saved) = index.take().filter(|_| current) {
+        associate_premiere_media(&mut saved, directory, settings, catalogue);
+        indexes.insert(
+            project.id.clone(),
+            ProjectUsageIndex {
+                index: saved,
+                current_snapshot: true,
+            },
+        );
+    }
+    let usage =
+        project_usage::classify_for_projects(catalogue, &indexes, std::slice::from_ref(project));
+    let uncollected = project_finalization::uncollected_recordings(
+        &project.id,
+        catalogue,
+        &usage,
+        &collected_recordings,
+    );
+    let (unresolved_dependencies, missing_files, dependency_issues) = project_dependency_report(
+        directory,
+        indexes.get(&project.id).map(|saved| &saved.index),
+    );
     issues.extend(dependency_issues);
     if premiere_evidence_state != "current" {
         issues.push(format!(
@@ -11717,14 +11849,22 @@ fn finalization_report_for_project(
     }
     issues.sort();
     issues.dedup();
+    let shared_with_unfinished_projects = project_finalization::shared_with_unfinished_projects(
+        &project.id,
+        &collected_recordings,
+        &uncollected,
+        catalogue,
+    );
     Ok(ProjectFinalizationReport {
+        coverage: Some(project_finalization::CollectionCoverage {
+            main_premiere_project: inventory.main_premiere_project,
+            uncollected,
+            bytes_hashed,
+            reused_matches,
+        }),
         project_id: project.id.clone(),
         generated_at: Utc::now().to_rfc3339(),
-        shared_with_unfinished_projects: project_finalization::shared_with_unfinished_projects(
-            &project.id,
-            &collected_recordings,
-            catalogue,
-        ),
+        shared_with_unfinished_projects,
         collected_recordings,
         unresolved_dependencies,
         missing_files,
@@ -11734,6 +11874,28 @@ fn finalization_report_for_project(
         // separate future state and is never inferred here.
         archive_complete: false,
     })
+}
+
+fn recheck_collected_files(
+    directory: &Path,
+    report: &ProjectFinalizationReport,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    for recording in &report.collected_recordings {
+        ensure_finalization_commit_allowed(cancelled, true)?;
+        let path = fs_safe::resolve_existing(directory, &recording.project_relative_path)?;
+        let current = evidence_for_handle(&open_protected_read(&path)?)?;
+        if current.identity != recording.project_file_identity
+            || current.length != recording.size_bytes
+            || current.modified_millis != recording.project_file_modified_millis.map(u128::from)
+        {
+            return Err(format!(
+                "{} changed during review. Refresh the project and retry.",
+                recording.project_relative_path
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_finalization_commit_allowed(
@@ -11753,8 +11915,67 @@ async fn set_project_completion(
     project_id: String,
     completed: bool,
 ) -> Result<ProjectCompletionOutcome, String> {
+    let action = if completed {
+        ProjectAction::Complete
+    } else {
+        ProjectAction::Reopen
+    };
+    run_project_action(app, project_id, action).await
+}
+
+#[tauri::command]
+async fn review_project_finalization(
+    app: AppHandle,
+    project_id: String,
+) -> Result<ProjectFinalizationReport, String> {
+    run_project_action(app, project_id, ProjectAction::Review)
+        .await
+        .map(|outcome| outcome.report)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectAction {
+    Review,
+    Complete,
+    Reopen,
+}
+
+fn begin_project_review(state: &NativeState) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    let guard = state.project_finalization_work.try_lock().map_err(|_| {
+        "Project review, completion or archive recovery is already running".to_string()
+    })?;
+    let _commit = state.project_finalization_commit.lock().unwrap();
+    state
+        .project_finalization_cancelled
+        .store(false, Ordering::Release);
+    Ok(guard)
+}
+
+async fn run_project_action(
+    app: AppHandle,
+    project_id: String,
+    action: ProjectAction,
+) -> Result<ProjectCompletionOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || run_project_action_sync(app, project_id, action))
+        .await
+        .map_err(|error| format!("Project review worker failed: {error}"))?
+}
+
+fn run_project_action_sync(
+    app: AppHandle,
+    project_id: String,
+    action: ProjectAction,
+) -> Result<ProjectCompletionOutcome, String> {
+    let state = app.state::<NativeState>();
+    let _work = begin_project_review(&state)?;
+    let _operation = begin_critical_operation(&state.operations, "project finalization")?;
+    let completed = action == ProjectAction::Complete;
+    let scan_required = action != ProjectAction::Reopen;
     let initial_settings = load_settings_file(&app)?;
-    let initial_catalogue = load_catalogue_file(&initial_settings)?;
+    configure_volume_governor(&state, &initial_settings);
+    let catalogue_root = catalogue_dir(&initial_settings)?;
+    let initial_signature = catalogue::event_signature(&catalogue_root)?;
+    let initial_catalogue = catalogue::load_existing(&catalogue_root)?;
     let initial_project = initial_catalogue
         .projects
         .iter()
@@ -11762,43 +11983,43 @@ async fn set_project_completion(
         .cloned()
         .ok_or("Unknown project")?;
     let initial_directory = resolve_known_project_directory(&initial_settings, &project_id)?;
-    let initial_portable = load_optional_portable_project_metadata(&initial_directory)?;
+    check_project_folder_identity(&initial_directory, &project_id)?;
     let initial_portable_fingerprint = portable_metadata_fingerprint(&initial_directory)?;
-    let catalogue_root = catalogue_dir(&initial_settings)?;
-    let initial_signature = catalogue::event_signature(&catalogue_root)?;
-
-    let mut report = if completed {
-        let worker_app = app.clone();
-        let worker_settings = initial_settings.clone();
-        let worker_catalogue = initial_catalogue.clone();
-        let worker_project = initial_project.clone();
-        let worker_directory = initial_directory.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let mut selected_catalogue = worker_catalogue.clone();
-            selected_catalogue
-                .projects
-                .retain(|project| project.id == worker_project.id);
-            let _ = refresh_changed_premiere_indexes(
-                &worker_app,
-                &worker_settings,
-                &selected_catalogue,
-                1,
-            )?;
-            finalization_report_for_project(
-                &worker_app,
-                &worker_settings,
-                &worker_catalogue,
-                &worker_project,
-                &worker_directory,
-            )
-        })
-        .await
-        .map_err(|error| format!("Project finalization worker failed: {error}"))??
+    let initial_portable = selected_project_metadata(&initial_directory, &project_id)?;
+    let initial_choices = if scan_required {
+        premiere_choices(&initial_directory)?
+    } else {
+        vec![]
+    };
+    let mut report = if scan_required {
+        // Only explicit completion may refresh the persisted local index. A review
+        // uses the snapshot loaded by Projects and never writes project data.
+        if action == ProjectAction::Complete {
+            let mut selected = initial_catalogue.clone();
+            selected.projects.retain(|project| project.id == project_id);
+            refresh_changed_premiere_indexes(&app, &initial_settings, &selected, 1)?;
+        }
+        let index_path = premiere_index_path(&app, &project_id)?;
+        let index = if index_path.is_file() {
+            Some(read_json::<PremiereProjectIndex>(&index_path)?)
+        } else {
+            None
+        };
+        finalization_report_for_project(
+            &state,
+            index,
+            initial_portable.as_ref(),
+            &initial_settings,
+            &initial_catalogue,
+            &initial_project,
+            &initial_directory,
+        )?
     } else {
         initial_portable
             .as_ref()
             .map(|metadata| metadata.finalization.clone())
             .unwrap_or(ProjectFinalizationReport {
+                coverage: None,
                 project_id: project_id.clone(),
                 generated_at: Utc::now().to_rfc3339(),
                 collected_recordings: vec![],
@@ -11813,12 +12034,23 @@ async fn set_project_completion(
             })
     };
 
-    let state = app.state::<NativeState>();
-    ensure_finalization_commit_allowed(&state.project_finalization_cancelled, completed)?;
+    ensure_finalization_commit_allowed(&state.project_finalization_cancelled, scan_required)?;
+    if scan_required {
+        recheck_collected_files(
+            &initial_directory,
+            &report,
+            &state.project_finalization_cancelled,
+        )?;
+    }
     let _manifest_guard = state.project_manifest_write.lock().unwrap();
     let settings = load_settings_file(&app)?;
     let directory = resolve_known_project_directory(&settings, &project_id)?;
+    check_project_folder_identity(&directory, &project_id)?;
     if directory != initial_directory
+        || !relocation_settings_unchanged(&initial_settings, &settings)
+        || settings.main_premiere_files.get(&project_id)
+            != initial_settings.main_premiere_files.get(&project_id)
+        || (scan_required && premiere_choices(&directory)? != initial_choices)
         || catalogue::event_signature(&catalogue_dir(&settings)?)? != initial_signature
         || portable_metadata_fingerprint(&directory)? != initial_portable_fingerprint
     {
@@ -11826,6 +12058,14 @@ async fn set_project_completion(
             "Project or catalogue state changed during finalization; no completion state was saved"
                 .into(),
         );
+    }
+    if action == ProjectAction::Review {
+        ensure_finalization_commit_allowed(&state.project_finalization_cancelled, true)?;
+        return Ok(ProjectCompletionOutcome {
+            project: initial_project,
+            report,
+            portable_metadata_path: String::new(),
+        });
     }
     let catalogue = {
         let _catalogue_guard = state.catalogue_write.lock().unwrap();
@@ -11853,6 +12093,11 @@ async fn set_project_completion(
         let _completion_guard = state.project_finalization_commit.lock().unwrap();
         ensure_finalization_commit_allowed(&state.project_finalization_cancelled, completed)?;
         let _catalogue_guard = state.catalogue_write.lock().unwrap();
+        if catalogue::event_signature(&catalogue_root)? != initial_signature {
+            return Err(
+                "Catalogue changed before completion. Refresh the project and retry.".into(),
+            );
+        }
         append_events(
             &settings,
             vec![CatalogueEvent::ProjectUpserted {
@@ -11975,7 +12220,21 @@ async fn set_project_completion(
         &derivative_archives,
     );
     let metadata_path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
-    if let Err(error) = write_json(&metadata_path, &metadata) {
+    let persist = || -> Result<(), String> {
+        if portable_metadata_fingerprint(&directory)? != initial_portable_fingerprint {
+            return Err("Portable metadata changed before the write".into());
+        }
+        check_project_folder_identity(&directory, &project_id)?;
+        if serde_json::to_vec_pretty(&metadata)
+            .map_err(|error| error.to_string())?
+            .len() as u64
+            > project_finalization::MAX_PORTABLE_METADATA_BYTES
+        {
+            return Err("Portable metadata exceeds the supported size".into());
+        }
+        write_json(&metadata_path, &metadata)
+    };
+    if let Err(error) = persist() {
         let rollback = {
             let _catalogue_guard = state.catalogue_write.lock().unwrap();
             append_events(
@@ -12117,20 +12376,18 @@ fn recover_project_archive_sync(
     app: &AppHandle,
     project_id: &str,
 ) -> Result<ProjectArchiveRecoveryOutcome, String> {
+    let state = app.state::<NativeState>();
+    let _work = begin_project_review(&state)?;
     let settings = load_settings_file(app)?;
     let directory = resolve_known_project_directory(&settings, project_id)?;
     let metadata = load_portable_project_metadata(&directory)?;
-    if metadata.project.id != project_id {
+    if metadata.project.id != project_id || metadata.finalization.project_id != project_id {
         return Err("Portable metadata belongs to a different project".into());
     }
     let catalogue = load_catalogue_file(&settings)?;
     let initial_metadata_fingerprint = portable_metadata_fingerprint(&directory)?;
     let (recoverable, mut issues) = project_finalization::recoverable_media(&metadata, &catalogue);
-    let state = app.state::<NativeState>();
     configure_volume_governor(&state, &settings);
-    state
-        .project_finalization_cancelled
-        .store(false, Ordering::Release);
     let mut verified_ids = Vec::new();
     for portable in recoverable {
         if state.project_finalization_cancelled.load(Ordering::Acquire) {
@@ -17310,6 +17567,7 @@ pub fn run() {
             retry_project_synchronization,
             inventory_project,
             set_project_completion,
+            review_project_finalization,
             cancel_project_finalization,
             recover_project_archive,
             initialize_backup_jobs,
@@ -17384,6 +17642,150 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_review_only_reads_matching_sources_and_rechecks_before_completion() {
+        let root = temporary("project-review");
+        let project_dir = root.join("project");
+        fs::create_dir(&project_dir).unwrap();
+        let source = project_dir.join("copy.mp4");
+        fs::write(&source, b"video").unwrap();
+        fs::write(project_dir.join("other.wav"), b"different size").unwrap();
+        let hash = sha256(&source).unwrap();
+        let mut media = new_media(
+            &source,
+            "Day 1/clip.mp4".into(),
+            None,
+            hash,
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        media.project_ids = vec!["a".into()];
+        let project:ProjectRecord=serde_json::from_value(serde_json::json!({"id":"a","name":"Field shoot","workingDirectory":".","createdAt":"now"})).unwrap();
+        let catalogue = Catalogue {
+            media: vec![media],
+            projects: vec![project.clone()],
+            ..Default::default()
+        };
+        let state = NativeState::default();
+        let settings = DeviceSettings::default();
+        let stale = PremiereProjectIndex {
+            source_relative_path: "old.prproj".into(),
+            status: "supported".into(),
+            current_evidence_complete: true,
+            media_references: vec![premiere_index::PremiereMediaReference {
+                path: "stale.mov".into(),
+                evidence: "imported-into-saved-project".into(),
+                media_id: None,
+                location: String::new(),
+                saved_import: true,
+                sequence_ids: vec![],
+                timeline_placements: 0,
+            }],
+            ..Default::default()
+        };
+        let report = finalization_report_for_project(
+            &state,
+            Some(stale),
+            None,
+            &settings,
+            &catalogue,
+            &project,
+            &project_dir,
+        )
+        .unwrap();
+        assert_eq!(report.premiere_evidence_state, "stale");
+        assert!(report.missing_files.is_empty());
+        assert_eq!(report.collected_recordings.len(), 1);
+        assert_eq!(report.coverage.as_ref().unwrap().bytes_hashed, 5);
+        assert!(report.coverage.as_ref().unwrap().uncollected.is_empty());
+        assert!(!report.archive_complete);
+        assert_eq!(fs::read_dir(&project_dir).unwrap().count(), 2);
+        assert_eq!(fs::read(&source).unwrap(), b"video");
+        assert!(project.completed_at.is_none());
+        recheck_collected_files(&project_dir, &report, &state.project_finalization_cancelled)
+            .unwrap();
+        let mut portable = project_finalization::build_portable_metadata(
+            &project,
+            &catalogue,
+            report.clone(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            &HashMap::new(),
+        );
+        let portable_file = project_dir.join(project_finalization::PORTABLE_METADATA_FILENAME);
+        write_json(&portable_file, &portable).unwrap();
+        let mut inventory = inventory_project_directory("a", None, &project_dir).unwrap();
+        load_saved_finalization(&project_dir, &mut inventory);
+        assert_eq!(inventory.saved_finalization, Some(report.clone()));
+        let again = finalization_report_for_project(
+            &state,
+            None,
+            Some(&portable),
+            &settings,
+            &catalogue,
+            &project,
+            &project_dir,
+        )
+        .unwrap();
+        let coverage = again.coverage.unwrap();
+        assert_eq!((coverage.bytes_hashed, coverage.reused_matches), (0, 1));
+        fs::write(&source, b"edited data").unwrap();
+        assert!(recheck_collected_files(
+            &project_dir,
+            &report,
+            &state.project_finalization_cancelled
+        )
+        .is_err());
+        let after = finalization_report_for_project(
+            &state,
+            None,
+            Some(&portable),
+            &settings,
+            &catalogue,
+            &project,
+            &project_dir,
+        )
+        .unwrap();
+        assert!(after.collected_recordings.is_empty());
+        assert_eq!(after.coverage.unwrap().uncollected.len(), 1);
+        portable.finalization.project_id = "wrong".into();
+        write_json(&portable_file, &portable).unwrap();
+        let before = fs::read(&portable_file).unwrap();
+        assert!(selected_project_metadata(&project_dir, "a").is_err());
+        assert!(selected_project_metadata(&project_dir, "wrong").is_err());
+        assert_eq!(fs::read(&portable_file).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_review_cancel_is_exclusive_and_cannot_create_a_missing_catalogue() {
+        let root = temporary("project-review-cancel");
+        assert!(catalogue::load_existing(&root).is_err());
+        assert!(!root.join("events").exists());
+        let state = NativeState::default();
+        let guard = begin_project_review(&state).unwrap();
+        state
+            .project_finalization_cancelled
+            .store(true, Ordering::Release);
+        assert!(begin_project_review(&state).is_err());
+        assert!(state.project_finalization_cancelled.load(Ordering::Acquire));
+        assert!(
+            inventory_project_directory_with_limits("p", None, &root, 100, 10, || true).is_err()
+        );
+        drop(guard);
+        let _second = begin_project_review(&state).unwrap();
+        assert!(!state.project_finalization_cancelled.load(Ordering::Acquire));
+        fs::write(
+            root.join(".pimp-project.json"),
+            br#"{"schemaVersion":1,"id":"other"}"#,
+        )
+        .unwrap();
+        assert!(selected_project_metadata(&root, "p").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn cancelled_finalization_never_allows_completion_commit() {
@@ -17558,6 +17960,11 @@ mod tests {
             ..Default::default()
         };
 
+        let mut index = index;
+        let mut historical = index.media_references[1].clone();
+        historical.path = "old-missing.mov".into();
+        historical.evidence = "historical-reference-supported".into();
+        index.media_references.push(historical);
         let (unresolved, missing, issues) = project_dependency_report(&root, Some(&index));
         assert!(unresolved.iter().any(|value| value == "present.mov"));
         assert!(unresolved
@@ -23065,8 +23472,9 @@ mod tests {
             fs::write(directory.join(format!("asset-{index}.mp4")), b"media").unwrap();
         }
 
-        let error = inventory_project_directory_with_limits("project-a", None, &directory, 3, 64)
-            .unwrap_err();
+        let error =
+            inventory_project_directory_with_limits("project-a", None, &directory, 3, 64, || false)
+                .unwrap_err();
         assert!(error.contains("stopped after 3 files"));
         assert_eq!(fs::read(directory.join("asset-0.mp4")).unwrap(), b"media");
         fs::remove_dir_all(root).unwrap();

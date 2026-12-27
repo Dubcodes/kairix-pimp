@@ -120,6 +120,7 @@ const mocks = vi.hoisted(() => ({
   installApprovedBetaUpdate: vi.fn(),
   retryProjectSynchronization: vi.fn(),
   inventoryProject: vi.fn(),
+  reviewProjectFinalization: vi.fn(),
   setProjectCompletion: vi.fn(),
   cancelProjectFinalization: vi.fn(),
   recoverProjectArchive: vi.fn(),
@@ -256,6 +257,7 @@ vi.mock('./bridge', () => ({
     createProject: vi.fn(),
     retryProjectSynchronization: mocks.retryProjectSynchronization,
     inventoryProject: mocks.inventoryProject,
+    reviewProjectFinalization: mocks.reviewProjectFinalization,
     setProjectCompletion: mocks.setProjectCompletion,
     cancelProjectFinalization: mocks.cancelProjectFinalization,
     recoverProjectArchive: mocks.recoverProjectArchive,
@@ -869,6 +871,8 @@ describe('native application integration', () => {
     mocks.retryProjectSynchronization.mockReset();
     mocks.retryProjectSynchronization.mockResolvedValue([]);
     mocks.inventoryProject.mockReset();
+    mocks.reviewProjectFinalization.mockReset();
+    mocks.cancelProjectFinalization.mockReset().mockResolvedValue(undefined);
     mocks.setProjectCompletion.mockReset();
     mocks.updateProject.mockReset();
     mocks.updateProject.mockImplementation(async () => mocks.catalogue);
@@ -1155,6 +1159,206 @@ describe('native application integration', () => {
     expect(
       await screen.findByText('Project manifest synchronization completed.'),
     ).toBeVisible();
+  });
+
+  const reviewFixture = {
+    projectId: 'project-a',
+    generatedAt: '2026-12-27T01:00:00Z',
+    premiereEvidenceState: 'incomplete',
+    issues: ['Time base unknown'],
+    missingFiles: ['offline.mov'],
+    unresolvedDependencies: ['source.mp4'],
+    collectedRecordings: [
+      {
+        mediaId: 'm1',
+        masterRelativePath: 'Day 1/video.mp4',
+        projectRelativePath: 'Media/copy.mp4',
+        sizeBytes: 350,
+      },
+    ],
+    sharedWithUnfinishedProjects: [
+      { mediaId: 'm1', unfinishedProjectIds: ['project-b'] },
+    ],
+    coverage: {
+      mainPremiereProject: 'Main.prproj',
+      uncollected: [{ mediaId: 'm2', masterRelativePath: 'Day 1/audio.wav' }],
+      bytesHashed: 350,
+      reusedMatches: 1,
+    },
+    archiveComplete: false,
+  };
+  const openReviewFixture = async (saved: object = {}) => {
+    const project = {
+      id: 'project-a',
+      name: 'Field shoot',
+      workingDirectory: '.',
+      mediaIds: [],
+      notes: '',
+      tags: [],
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    mocks.catalogue = {
+      media: [
+        {
+          id: 'm2',
+          originalFilename: 'audio.wav',
+          relativePath: 'Day 1/audio.wav',
+          sha256: 'test',
+          fileType: 'wav',
+          ingestDate: '2026-01-01T00:00:00Z',
+          captureDateProvenance: 'unknown',
+          tags: [],
+          notes: '',
+          projectIds: [],
+          available: true,
+          technical: { sizeBytes: 120 },
+          needsReview: false,
+        },
+      ],
+      projects: [project, { ...project, id: 'project-b', name: 'Follow-up' }],
+      updatedAt: project.createdAt,
+    };
+    mocks.inventoryProject.mockResolvedValue({
+      projectId: 'project-a',
+      rootPath: 'Studio',
+      items: [],
+      itemCount: 0,
+      sizeBytes: 0,
+      scannedAt: project.createdAt,
+      ...saved,
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Projects' }));
+    await user.click(
+      screen.getByRole('button', { name: /Field shoot.*0 assigned/ }),
+    );
+    const review = await screen.findByRole('button', {
+      name: 'Review before archiving',
+    });
+    await waitFor(() => expect(review).toBeEnabled());
+    return { user, review };
+  };
+  it('reviews project coverage by keyboard without completing the project', async () => {
+    mocks.reviewProjectFinalization.mockResolvedValue(reviewFixture);
+    const { user, review } = await openReviewFixture();
+    review.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.reviewProjectFinalization).toHaveBeenCalledWith('project-a');
+    const report = within(
+      await screen.findByRole('region', {
+        name: 'Project finalization report',
+      }),
+    );
+    expect(report.getByText('Read-only project review')).toBeVisible();
+    expect(report.getByText(/350 B hashed/)).toBeVisible();
+    expect(report.getByText(/Premiere evidence .*incomplete/)).toBeVisible();
+    for (const [heading, filename] of [
+      [/Linked files without/, /Day 1\/audio.wav/],
+      [/Other active project assignments/, /video.mp4 .*Follow-up/],
+      [/Missing file paths/, /offline.mov/],
+      [/Matched project and Master Bin paths/, /Media\/copy.mp4/],
+    ]) {
+      await user.click(report.getByText(heading));
+      expect(await report.findByText(filename)).toBeVisible();
+    }
+    expect(mocks.setProjectCompletion).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole('button', { name: 'Mark as completed' }),
+    ).toBeEnabled();
+  });
+  it('returns focus to the review action when the temporary report is closed', async () => {
+    mocks.reviewProjectFinalization.mockResolvedValue(reviewFixture);
+    const { user, review } = await openReviewFixture();
+    await user.click(review);
+    const close = await screen.findByRole('button', { name: 'Close review' });
+    close.focus();
+    await user.keyboard('{Enter}');
+    expect(review).toHaveFocus();
+    expect(screen.queryByText('Read-only project review')).toBeNull();
+  });
+  it('filters unmatched files and opens the original recording by stable ID', async () => {
+    const gaps = Array.from({ length: 11 }, (_, i) => ({
+      mediaId: 'other' + i,
+      masterRelativePath: `Day 2/shot-${i}.mp4`,
+    }));
+    mocks.reviewProjectFinalization.mockResolvedValue({
+      ...reviewFixture,
+      coverage: {
+        ...reviewFixture.coverage,
+        uncollected: [...gaps, ...reviewFixture.coverage.uncollected],
+      },
+    });
+    const { user, review } = await openReviewFixture();
+    await user.click(review);
+    await user.click(await screen.findByText(/Linked files without a matched/));
+    const search = await screen.findByRole('searchbox', {
+      name: /Search Linked files/,
+    });
+    await user.type(search, 'audio');
+    expect(screen.queryByText('Day 2/shot-2.mp4')).toBeNull();
+    const locate = screen.getByRole('button', {
+      name: 'Show Day 1/audio.wav in Library',
+    });
+    locate.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      await screen.findByRole('checkbox', { name: 'Select audio.wav' }),
+    ).toBeChecked();
+  });
+  it('can inspect a saved legacy report without running another review', async () => {
+    const { user } = await openReviewFixture({
+      savedFinalization: { ...reviewFixture, coverage: undefined },
+    });
+    await user.click(await screen.findByText(/View saved finalization report/));
+    expect(screen.getByText(/Historical snapshot/)).toBeVisible();
+    expect(screen.getByText(/predates collection coverage/)).toBeVisible();
+    expect(mocks.reviewProjectFinalization).not.toHaveBeenCalled();
+    expect(mocks.setProjectCompletion).not.toHaveBeenCalled();
+  });
+  it('shows invalid saved evidence and cancels review without a status change', async () => {
+    let rejectReview!: (error: Error) => void;
+    mocks.reviewProjectFinalization.mockReturnValue(
+      new Promise((_, reject) => {
+        rejectReview = reject;
+      }),
+    );
+    const { user, review } = await openReviewFixture({
+      savedFinalizationError: 'Unrecognized schema',
+    });
+    expect(
+      screen.getByText(/Saved report unavailable.*Unrecognized schema/),
+    ).toBeVisible();
+    await user.click(review);
+    expect(
+      screen.getByRole('button', { name: 'Mark as completed' }),
+    ).toBeDisabled();
+    const cancel = screen.getByRole('button', { name: 'Cancel review' });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.cancelProjectFinalization).toHaveBeenCalledOnce();
+    await act(async () => rejectReview(new Error('Review cancelled safely')));
+    expect(await screen.findByText('Review cancelled safely')).toBeVisible();
+    expect(review).toBeEnabled();
+    expect(mocks.setProjectCompletion).not.toHaveBeenCalled();
+  });
+  it('discards review results after leaving the project', async () => {
+    let finish!: (value: typeof reviewFixture) => void;
+    mocks.reviewProjectFinalization.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { user, review } = await openReviewFixture();
+    await user.click(review);
+    await user.click(screen.getByRole('button', { name: /Back to Projects/ }));
+    await user.click(
+      screen.getByRole('button', { name: /Field shoot.*0 assigned/ }),
+    );
+    await act(async () => finish(reviewFixture));
+    expect(
+      screen.queryByText('Read-only project review'),
+    ).not.toBeInTheDocument();
   });
 
   it('marks projects from the keyboard-accessible context menu and shows safety evidence', async () => {
