@@ -90,3 +90,7 @@ Device settings add a default-empty `mainPremiereFiles` map keyed by stable proj
 ## Collection coverage
 
 A schema-2 finalization report may include `coverage`. It records the main project filename at review time, unmatched stable media IDs with Master Bin relative paths, newly hashed bytes and reused matches. Absence indicates unknown coverage on older reports. The filename is historical evidence and never sets another device's main-file preference. Missing or unresolved evidence cannot establish archive independence. Review alone writes no snapshot.
+
+## Live archive findings
+
+`coverage.archiveCheck` is a response-only field with lists of matched relative references, external references and absolute references inside the project. The UI can show device paths in this live report. Completion never creates this field, and portable deserialization ignores it. Neither archive timestamps nor completion flags change during a check.

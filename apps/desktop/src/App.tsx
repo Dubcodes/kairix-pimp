@@ -314,9 +314,12 @@ export function App() {
   const [projectInventoryLoading, setProjectInventoryLoading] = useState(false);
   const [projectInventoryError, setProjectInventoryError] = useState('');
   const reviewButton = useRef<HTMLButtonElement>(null);
+  const archiveCheckButton = useRef<HTMLButtonElement>(null);
   const [projectReview, setProjectReview] =
     useState<ProjectFinalizationReport>();
-  const [reviewingProject, setReviewingProject] = useState(false);
+  const [reviewingProject, setReviewingProject] = useState<
+    'review' | 'archive'
+  >();
   const [projectCompletionBusy, setProjectCompletionBusy] = useState<string>();
   const [projectCompletionOutcome, setProjectCompletionOutcome] =
     useState<ProjectCompletionOutcome>();
@@ -3052,19 +3055,26 @@ export function App() {
       setBusy(false);
     }
   };
-  const reviewProject = async (projectId: string) => {
+  const reviewProject = async (projectId: string, archive = false) => {
     const generation = projectInventoryGeneration.current;
     setProjectCompletionBusy(projectId);
-    setReviewingProject(true);
+    setReviewingProject(archive ? 'archive' : 'review');
     setProjectReview(undefined);
     setError('');
     setMessage('');
     try {
-      const review = await desktopBridge.reviewProjectFinalization(projectId);
+      const review = await desktopBridge.reviewProjectFinalization(
+        projectId,
+        archive,
+      );
       if (generation !== projectInventoryGeneration.current) return;
       if (review.projectId !== projectId)
         throw new Error(
           'The review belongs to another project. Refresh inventory.',
+        );
+      if (archive && !review.coverage?.archiveCheck)
+        throw new Error(
+          'Archive results are unavailable. Refresh inventory and retry.',
         );
       setProjectReview(review);
     } catch (reason) {
@@ -3072,7 +3082,7 @@ export function App() {
         setError(errorText(reason));
     } finally {
       setProjectCompletionBusy(undefined);
-      setReviewingProject(false);
+      setReviewingProject(undefined);
     }
   };
   const changeProjectCompletion = async (
@@ -8036,6 +8046,16 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  disabled={projectInventoryLoading || !!projectCompletionBusy}
+                  ref={archiveCheckButton}
+                  aria-describedby="archive-check-description"
+                  onClick={() => void reviewProject(selectedProject.id, true)}
+                >
+                  <Search size={15} aria-hidden="true" /> Check archive
+                  dependencies
+                </button>
+                <button
+                  type="button"
                   disabled={!!projectCompletionBusy || projectInventoryLoading}
                   onClick={() =>
                     void changeProjectCompletion(
@@ -8064,7 +8084,11 @@ export function App() {
                         .catch((reason) => setError(errorText(reason)));
                     }}
                   >
-                    {reviewingProject ? 'Cancel review' : 'Cancel finalization'}
+                    {reviewingProject === 'archive'
+                      ? 'Cancel archive check'
+                      : reviewingProject
+                        ? 'Cancel review'
+                        : 'Cancel finalization'}
                   </button>
                 )}
                 {selectedProjectSyncIssue && (
@@ -8088,18 +8112,21 @@ export function App() {
                   Library remains available.
                 </div>
               )}
-              <p
-                id="project-review-description"
-                className="project-review-description"
-              >
-                Review checks project copies against the catalogue and reads
-                saved Premiere evidence. It leaves project status and files
-                unchanged.
+              <p className="project-review-description">
+                <span id="project-review-description">
+                  Review can reuse saved matches.
+                </span>{' '}
+                <span id="archive-check-description">
+                  The archive check rereads eligible project copies and tests
+                  saved paths. Both checks leave files and status unchanged.
+                </span>
               </p>
               {reviewingProject &&
                 projectCompletionBusy === selectedProject.id && (
                   <p role="status">
-                    Checking project files and saved dependencies…
+                    {reviewingProject === 'archive'
+                      ? 'Checking saved paths and hashing project copies…'
+                      : 'Checking project files and saved dependencies…'}
                   </p>
                 )}
               {projectInventory?.savedFinalizationError && (
@@ -8116,7 +8143,10 @@ export function App() {
                   source="review"
                   onClose={() => {
                     setProjectReview(undefined);
-                    reviewButton.current?.focus();
+                    (projectReview.coverage?.archiveCheck
+                      ? archiveCheckButton
+                      : reviewButton
+                    ).current?.focus();
                   }}
                 />
               ) : projectCompletionOutcome?.project.id ===

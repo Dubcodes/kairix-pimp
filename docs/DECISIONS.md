@@ -726,3 +726,7 @@ Recompute pending work from metadata to handle changes since the last count. Ret
 ## 2026-12-27 — Review before project completion
 
 Keep a read-only review separate from the user's completion decision. Check the current saved-project index and report uncertainty if its source changed. Use the same collection rules for both operations and rerun checks before completion. Retain the last saved report as historical evidence. A review in memory grants no authority to modify an archive, media or project status.
+
+## 2026-12-27 — Check where saved dependencies resolve
+
+A matching local copy can coexist with a saved link to the Master Bin. Offer a separate read-only check that bypasses prior content matches, distinguishes absolute paths and reports unmatched files even when a same-named copy exists elsewhere. Leave archive verification unset until an independent restore and host-level validation can establish usability.

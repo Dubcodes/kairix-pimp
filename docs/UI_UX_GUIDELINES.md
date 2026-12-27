@@ -62,3 +62,7 @@ Keep Rescan and Verify pending together. Show the project usage category after a
 ## Reviewing project files
 
 Separate **Review before archiving** from **Mark as completed**. Label historical reports, missing coverage and uncertain Premiere evidence explicitly. Expand file lists on demand and provide a search field above ten entries. Resolve Library navigation by stable ID, preserve grouped audio navigation and restore keyboard focus when closing the temporary review.
+
+## Checking archive dependencies
+
+Offer **Check archive dependencies** beside the regular review. Explain rereading before launch, keep cancellation keyboard accessible and return focus to the initiating action on close. Separate absolute local paths and outside references from matching relative paths. State the need for an offline playback test even if all recognized paths match.

@@ -1,4 +1,10 @@
-# Kairix PIMP Light 0.6.4 — Development
+# Kairix PIMP Light 0.6.5 — Development
+
+## Changes since 0.6.4
+
+- In **Projects**, choose **Check archive dependencies** to see which recognized paths rely on another folder or a fixed location. Expand the findings to see matching project copies for known Master Bin links.
+- This read-only check rereads the selected saved project and hashes eligible project copies again. **Review before archiving** still reuses previous matches when possible. Either check can be cancelled.
+- A file match cannot prove that Premiere will open a restored project offline. Test playback separately. Project status, original media and cleanup permissions stay unchanged.
 
 ## Changes since 0.6.3
 

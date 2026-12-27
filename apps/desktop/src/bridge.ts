@@ -124,6 +124,11 @@ export interface ReturnedProjectDiscoveryResult {
 }
 export interface ProjectFinalizationReport {
   coverage?: {
+    archiveCheck?: {
+      relativeMatches: string[];
+      outsideProject: string[];
+      absoluteLocal: string[];
+    };
     mainPremiereProject: string | null;
     uncollected: { mediaId: string; masterRelativePath: string }[];
     bytesHashed: number;
@@ -1051,9 +1056,10 @@ export const desktopBridge = {
     }),
   inventoryProject: (projectId: string) =>
     invoke<ProjectInventory>('inventory_project', { projectId }),
-  reviewProjectFinalization: (projectId: string) =>
+  reviewProjectFinalization: (projectId: string, checkArchive = false) =>
     invoke<ProjectFinalizationReport>('review_project_finalization', {
       projectId,
+      checkArchive,
     }),
   setProjectCompletion: (projectId: string, completed: boolean) =>
     invoke<ProjectCompletionOutcome>('set_project_completion', {

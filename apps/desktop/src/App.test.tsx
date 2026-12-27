@@ -1244,7 +1244,10 @@ describe('native application integration', () => {
     const { user, review } = await openReviewFixture();
     review.focus();
     await user.keyboard('{Enter}');
-    expect(mocks.reviewProjectFinalization).toHaveBeenCalledWith('project-a');
+    expect(mocks.reviewProjectFinalization).toHaveBeenCalledWith(
+      'project-a',
+      false,
+    );
     const report = within(
       await screen.findByRole('region', {
         name: 'Project finalization report',
@@ -1305,6 +1308,114 @@ describe('native application integration', () => {
     expect(
       await screen.findByRole('checkbox', { name: 'Select audio.wav' }),
     ).toBeChecked();
+  });
+  const checkedFixture = {
+    ...reviewFixture,
+    premiereEvidenceState: 'current',
+    issues: [],
+    missingFiles: [],
+    unresolvedDependencies: [],
+    coverage: {
+      ...reviewFixture.coverage,
+      uncollected: [],
+      reusedMatches: 0,
+      archiveCheck: {
+        outsideProject: [],
+        absoluteLocal: [],
+        relativeMatches: ['Media/copy.mp4'],
+      },
+    },
+  };
+  it('checks archive links by keyboard, shows external targets and restores focus', async () => {
+    mocks.reviewProjectFinalization.mockResolvedValue({
+      ...checkedFixture,
+      coverage: {
+        ...checkedFixture.coverage,
+        archiveCheck: {
+          ...checkedFixture.coverage.archiveCheck,
+          outsideProject: [
+            'Master Bin — clip.mp4 — matching copy in Media/copy.mp4',
+          ],
+          absoluteLocal: ['Z:/Shoot/Media/audio.wav'],
+        },
+      },
+    });
+    const { user } = await openReviewFixture();
+    const check = screen.getByRole('button', {
+      name: 'Check archive dependencies',
+    });
+    expect(check).toHaveAccessibleDescription(
+      /rereads eligible project copies/,
+    );
+    check.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.reviewProjectFinalization).toHaveBeenCalledWith(
+      'project-a',
+      true,
+    );
+    expect(await screen.findByText('Dependencies need review')).toBeVisible();
+    expect(screen.getByText(/Absolute paths may break/)).toBeVisible();
+    await user.click(screen.getByText(/Outside the project folder/));
+    expect(await screen.findByText(/matching copy in Media/)).toBeVisible();
+    await user.click(screen.getByText(/Absolute paths inside/));
+    expect(await screen.findByText('Z:/Shoot/Media/audio.wav')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Close review' }));
+    expect(check).toHaveFocus();
+    expect(mocks.setProjectCompletion).not.toHaveBeenCalled();
+  });
+  it('distinguishes relative file matches from independent archive acceptance', async () => {
+    mocks.reviewProjectFinalization.mockResolvedValue(checkedFixture);
+    const { user } = await openReviewFixture();
+    const check = screen.getByRole('button', {
+      name: 'Check archive dependencies',
+    });
+    await user.click(check);
+    expect(
+      await screen.findByText(
+        /All recognized paths have matching relative copies/,
+      ),
+    ).toBeVisible();
+    expect(screen.getByText(/never authorizes deletion/)).toBeVisible();
+    await user.click(screen.getByText(/Relative paths with verified copies/));
+    expect(await screen.findByText('Media/copy.mp4')).toBeVisible();
+    mocks.reviewProjectFinalization.mockResolvedValue({
+      ...checkedFixture,
+      premiereEvidenceState: 'incomplete',
+    });
+    await user.click(check);
+    expect(await screen.findByText('Dependencies need review')).toBeVisible();
+    mocks.reviewProjectFinalization.mockResolvedValue(reviewFixture);
+    await user.click(check);
+    expect(
+      await screen.findByText(/Archive results are unavailable/),
+    ).toBeVisible();
+    expect(screen.queryByText('Archive dependency check')).toBeNull();
+    expect(mocks.setProjectCompletion).not.toHaveBeenCalled();
+  });
+  it('can cancel an archive check without completing the project', async () => {
+    let reject!: (error: Error) => void;
+    mocks.reviewProjectFinalization.mockReturnValue(
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+    );
+    const { user, review } = await openReviewFixture();
+    await user.click(
+      screen.getByRole('button', { name: 'Check archive dependencies' }),
+    );
+    expect(review).toBeDisabled();
+    const cancel = await screen.findByRole('button', {
+      name: 'Cancel archive check',
+    });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.cancelProjectFinalization).toHaveBeenCalledOnce();
+    await act(async () => reject(new Error('Archive check cancelled safely')));
+    expect(
+      await screen.findByText('Archive check cancelled safely'),
+    ).toBeVisible();
+    expect(review).toBeEnabled();
+    expect(mocks.setProjectCompletion).not.toHaveBeenCalled();
   });
   it('can inspect a saved legacy report without running another review', async () => {
     const { user } = await openReviewFixture({

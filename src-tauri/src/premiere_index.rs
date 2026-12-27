@@ -10,6 +10,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+pub(crate) const TIME_RANGE_LIMITATION: &str = "Source and sequence time ranges are not reported because this parser version does not yet verify Premiere time-base fields";
 pub const PARSER_VERSION: &str = "pimp-prproj-2";
 const MAX_COMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
@@ -644,7 +645,7 @@ fn build_index(
                 .into(),
         );
     }
-    issues.push("Source and sequence time ranges are not reported because this parser version does not yet verify Premiere time-base fields".into());
+    issues.push(TIME_RANGE_LIMITATION.into());
     (media, sequences, bins.into_iter().collect(), issues)
 }
 
