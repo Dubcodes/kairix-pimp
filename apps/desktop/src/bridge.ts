@@ -122,13 +122,14 @@ export interface ReturnedProjectDiscoveryResult {
   issues: string[];
   cancelled: boolean;
 }
+export interface ArchiveCheck {
+  relativeMatches: string[];
+  outsideProject: string[];
+  absoluteLocal: string[];
+}
 export interface ProjectFinalizationReport {
   coverage?: {
-    archiveCheck?: {
-      relativeMatches: string[];
-      outsideProject: string[];
-      absoluteLocal: string[];
-    };
+    archiveCheck?: ArchiveCheck;
     mainPremiereProject: string | null;
     uncollected: { mediaId: string; masterRelativePath: string }[];
     bytesHashed: number;
@@ -352,6 +353,17 @@ export interface BackupJob {
   manifest: BackupManifest;
 }
 export interface RestoreTestResult {
+  backupId: string;
+  projectCount: number;
+  projects: {
+    projectFile: string;
+    findings: {
+      check: ArchiveCheck;
+      missing: string[];
+      unresolved: string[];
+      issues: string[];
+    };
+  }[];
   restorePath: string;
   filesVerified: number;
   bytesVerified: number;
@@ -1120,7 +1132,8 @@ export const desktopBridge = {
     invoke<ArchiveRestoreJob>('restore_verified_archive', { backupId }),
   restoreReturnedProject: (projectId: string) =>
     invoke<ArchiveRestoreJob>('restore_returned_project', { projectId }),
-  cancelArchiveRestore: () => invoke<void>('cancel_archive_restore'),
+  cancelArchiveRestore: (testJobId?: string) =>
+    invoke<void>('cancel_archive_restore', { testJobId }),
   testProjectBackupRestore: (jobId: string, restoreRoot: string) =>
     invoke<RestoreTestResult>('test_project_backup_restore', {
       jobId,

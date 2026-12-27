@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { ProjectFinalizationReport, ProjectRecord } from '../bridge';
 import { formatDecimalBytes } from '../format-units';
 
-function Findings({
+export function Findings({
   title,
   items,
   onLocate,

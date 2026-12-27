@@ -22,7 +22,7 @@ pub(crate) struct ArchiveCheck {
     pub absolute_local: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 pub(crate) struct Findings {
     pub check: ArchiveCheck,
     pub missing: Vec<String>,
@@ -66,7 +66,7 @@ pub(crate) fn local_path(root: &Path, relative: &str) -> Result<Option<PathBuf>,
 
 // Lexical classification only. No external path is opened or canonicalized.
 // A positive local result still requires checked canonical containment.
-fn normalized(path: &str) -> String {
+pub(crate) fn normalized(path: &str) -> String {
     let path = path.replace('\\', "/");
     #[cfg(windows)]
     let path = path.to_lowercase();
@@ -107,12 +107,61 @@ pub(crate) fn inspect(
     copies: &[CollectedRecording],
     cancelled: impl Fn() -> bool,
 ) -> Result<Findings, String> {
+    inspect_paths(
+        directory,
+        index,
+        Scope::Project {
+            master,
+            catalogue,
+            copies,
+        },
+        cancelled,
+    )
+}
+
+// A test restore has no authority to use the live catalogue, linked originals
+// or the local project's saved index. Its only evidence is the final reread.
+pub(crate) fn inspect_restored(
+    directory: &Path,
+    index: &mut PremiereProjectIndex,
+    files: &HashMap<String, String>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Findings, String> {
+    inspect_paths(directory, Some(index), Scope::Restored(files), cancelled)
+}
+
+enum Scope<'a> {
+    Project {
+        master: &'a str,
+        catalogue: &'a Catalogue,
+        copies: &'a [CollectedRecording],
+    },
+    Restored(&'a HashMap<String, String>),
+}
+
+fn inspect_paths(
+    directory: &Path,
+    index: Option<&mut PremiereProjectIndex>,
+    scope: Scope<'_>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Findings, String> {
     let mut result = Findings::default();
-    if !catalogue.issues.is_empty() || !catalogue.conflicts.is_empty() {
-        result.issues.push(
-            "Catalogue issues or conflicts need review before relying on file matches.".into(),
-        );
-    }
+    let (master, media, copies, restored) = match scope {
+        Scope::Project {
+            master,
+            catalogue,
+            copies,
+        } => {
+            if !catalogue.issues.is_empty() || !catalogue.conflicts.is_empty() {
+                result.issues.push(
+                    "Catalogue issues or conflicts need review before relying on file matches."
+                        .into(),
+                );
+            }
+            (master, catalogue.media.as_slice(), copies, None)
+        }
+        Scope::Restored(files) => ("", &[][..], &[][..], Some(files)),
+    };
     let Some(index) = index else {
         result.issues.push(
             "No current main project could be checked. Review the selected file and retry.".into(),
@@ -130,7 +179,7 @@ pub(crate) fn inspect(
     let root = normalized(&directory.to_string_lossy());
     let master_root = normalized(master);
     let mut known = HashMap::new();
-    for media in &catalogue.media {
+    for media in media {
         known
             .entry(normalized(&media.relative_path))
             .and_modify(|value| *value = None)
@@ -209,17 +258,26 @@ pub(crate) fn inspect(
             .strip_prefix(directory)
             .map_err(|_| "Dependency escaped the project folder")?;
         let key = normalized(&relative.to_string_lossy());
-        let Some(copy) = by_path.get(&key).copied().flatten() else {
+        let copy = by_path.get(&key).copied().flatten();
+        let identity = if let Some(files) = restored {
+            files.get(&key)
+        } else {
+            copy.map(|copy| &copy.project_file_identity)
+        };
+        let Some(identity) = identity else {
+            let evidence = if restored.is_some() {
+                "restored manifest"
+            } else {
+                "catalogue"
+            };
             result.unresolved.push(format!(
-                "{raw} (no unique verified catalogue match at this path)"
+                "{raw} (no unique verified {evidence} match at this path)"
             ));
             continue;
         };
         let file = open_protected_read(&resolved)?;
         require_single_link(&file)?;
-        if crate::file_continuity::evidence_for_handle(&file)?.identity
-            != copy.project_file_identity
-        {
+        if crate::file_continuity::evidence_for_handle(&file)?.identity != *identity {
             return Err("Dependency changed during verification. Run the check again.".into());
         }
         if !matches!(
@@ -229,7 +287,7 @@ pub(crate) fn inspect(
             result.unresolved.push(format!("{raw} (usage unknown)"));
             continue;
         }
-        reference.media_id = Some(copy.media_id.clone());
+        reference.media_id = copy.map(|copy| copy.media_id.clone());
         if !absolute {
             result.check.relative_matches.push(raw.clone());
         }

@@ -66,3 +66,7 @@ Separate **Review before archiving** from **Mark as completed**. Label historica
 ## Checking archive dependencies
 
 Offer **Check archive dependencies** beside the regular review. Explain rereading before launch, keep cancellation keyboard accessible and return focus to the initiating action on close. Separate absolute local paths and outside references from matching relative paths. State the need for an offline playback test even if all recognized paths match.
+
+## Restore test report
+
+Explain the empty-folder requirement and retention of partial files before starting a test. Keep progress and cancellation beside the backup job. The latest report identifies its restore directory and separates verified file counts from per-project dependency findings. Show missing, skipped and unreadable coverage explicitly. Use native disclosure controls for path lists and retain the offline playback reminder.

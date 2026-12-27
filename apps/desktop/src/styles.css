@@ -3249,6 +3249,49 @@ select:disabled {
 .backup-job progress {
   width: 100%;
 }
+.backup-history > #restore-test-help {
+  margin-bottom: 16px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.restore-test-report h4 {
+  font-size: 16px;
+  margin: 0 0 4px;
+}
+.restore-test-report p.restore-attention {
+  margin-top: 8px;
+  font-weight: 600;
+  color: var(--text);
+}
+.restore-project-result.has-issues {
+  border-left-color: var(--danger);
+}
+.restore-test-progress button {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--bg-control);
+  cursor: pointer;
+}
+.restore-test-progress p {
+  margin: 0;
+}
+.restore-test-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.restore-project-result {
+  padding: 10px 12px;
+  background: var(--bg-control);
+  border-left: 3px solid var(--accent-strong);
+}
+.restore-project-result p {
+  margin-bottom: 6px;
+}
 .backup-job .status {
   text-transform: capitalize;
 }

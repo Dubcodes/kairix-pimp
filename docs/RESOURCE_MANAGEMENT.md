@@ -71,3 +71,7 @@ Inventory is bounded to 100,000 files and depth 64. Reject unmatched sizes befor
 ## Explicit archive dependency check
 
 Apply the existing inventory and 4,096 candidate limits. A fresh bounded main-file read and eligible media reads use explicit scan admission and cancellation. Report newly hashed media bytes separately from the main project read. Check at most 10,000 saved references and report incomplete coverage at the limit. Do not follow external references or fall back to original media. Access to the catalogue and configured folder metadata is still required.
+
+## Restore tests
+
+Acquire a recovery read permit for backup storage and a write permit for the destination. Recheck stored files, stream copies in 1 MiB chunks, verify staging and reread promoted files. Reuse final file identity evidence for link checks. Inspect at most eight eligible top-level projects in filename order, one at a time, with the existing per-project reference and parser limits. Report phase and file counts. Cancellation applies to the active test and preserves files already written.

@@ -43,6 +43,7 @@ import {
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
 import { MediaThumbnail } from './components/MediaThumbnail';
+import { RestoreTestReport } from './components/RestoreTestReport';
 import { ProjectFinalizationSummary } from './components/ProjectFinalizationSummary';
 import { ProcessingWorkspace } from './components/ProcessingWorkspace';
 import {
@@ -55,6 +56,7 @@ import {
   type Catalogue,
   type AppInfo,
   type BackupJob,
+  type RestoreTestResult,
   type AnalysisResult,
   type ProcessingJob,
   type ArchiveRestoreJob,
@@ -521,6 +523,13 @@ export function App() {
   const [analysisResults, setAnalysisResults] = useState<AnalysisResult[]>([]);
   const [processingBusy, setProcessingBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [testingBackupId, setTestingBackupId] = useState<string>();
+  const [restoreTestResult, setRestoreTestResult] =
+    useState<RestoreTestResult>();
+  const [stoppingTest, setStoppingTest] = useState(false);
+  const testProgress = backgroundOperations.find(
+    (op) => op.kind === 'restore-test',
+  );
   const [archiveRestoreJobs, setArchiveRestoreJobs] = useState<
     ArchiveRestoreJob[]
   >([]);
@@ -3535,22 +3544,38 @@ export function App() {
     }
   };
   const testBackupRestore = async (jobId: string) => {
-    const restoreRoot = await desktopBridge.chooseFolder();
-    if (!restoreRoot) return;
     setBackupBusy(true);
-    setError('');
     try {
+      const restoreRoot = await desktopBridge.chooseFolder();
+      if (!restoreRoot) return;
+      setTestingBackupId(jobId);
+      setRestoreTestResult(undefined);
+      setMessage('');
+      setError('');
       const result = await desktopBridge.testProjectBackupRestore(
         jobId,
         restoreRoot,
       );
-      setMessage(
-        `Restore test passed: ${result.filesVerified} files and ${size(result.bytesVerified)} independently verified.`,
-      );
+      if (result.backupId !== jobId)
+        throw new Error(
+          'Restore result belongs to another backup. Repeat the test.',
+        );
+      setRestoreTestResult(result);
     } catch (reason) {
       setError(errorText(reason));
     } finally {
+      setTestingBackupId(undefined);
+      setStoppingTest(false);
       setBackupBusy(false);
+    }
+  };
+  const cancelTest = async (jobId: string) => {
+    setStoppingTest(true);
+    try {
+      await desktopBridge.cancelArchiveRestore(jobId);
+    } catch (reason) {
+      setError(errorText(reason));
+      setStoppingTest(false);
     }
   };
   const activeJobs = jobs.filter((job) =>
@@ -9130,6 +9155,12 @@ export function App() {
 
             <section className="backup-history">
               <h3>Backup jobs</h3>
+              <p id="restore-test-help">
+                Test a verified backup in a separate empty folder outside
+                Working Projects, the Master Bin and backup storage. PIMP checks
+                restored files and saved project links. Interrupted tests can
+                leave partial files.
+              </p>
               {backupJobs.length === 0 ? (
                 <p>No backup jobs have been created on this device.</p>
               ) : (
@@ -9184,7 +9215,8 @@ export function App() {
                             </button>
                             <button
                               type="button"
-                              disabled={backupBusy}
+                              disabled={backupBusy || archiveRestoreBusy}
+                              aria-describedby="restore-test-help"
                               onClick={() => void testBackupRestore(job.id)}
                             >
                               Test restore to empty folder
@@ -9224,6 +9256,29 @@ export function App() {
                           </button>
                         )}
                       </div>
+                      {testingBackupId === job.id && (
+                        <div className="restore-test-progress">
+                          <p role="status">
+                            {stoppingTest
+                              ? 'Stopping the restore test…'
+                              : (testProgress?.stage ??
+                                'Starting restore test…')}
+                            {!stoppingTest &&
+                              !!testProgress?.totalItems &&
+                              ` · ${testProgress.completedItems} / ${testProgress.totalItems}`}
+                          </p>
+                          <button
+                            type="button"
+                            disabled={stoppingTest}
+                            onClick={() => void cancelTest(job.id)}
+                          >
+                            Cancel restore test
+                          </button>
+                        </div>
+                      )}
+                      {restoreTestResult?.backupId === job.id && (
+                        <RestoreTestReport result={restoreTestResult} />
+                      )}
                     </article>
                   ))
               )}

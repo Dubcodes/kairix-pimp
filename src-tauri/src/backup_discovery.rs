@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use crate::{backup, fs_safe};
 
-const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_GENERATIONS: usize = 10_000;
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -208,7 +208,7 @@ pub fn discover(
     Ok(result)
 }
 
-fn validate_manifest(manifest: &backup::BackupManifest) -> Result<(), String> {
+pub(crate) fn validate_manifest(manifest: &backup::BackupManifest) -> Result<(), String> {
     if !matches!(manifest.schema_version, 1 | 2) {
         return Err(format!(
             "schema {} is not supported",
