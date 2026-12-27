@@ -54,3 +54,7 @@ Use the shortest applicable duration. `prefers-reduced-motion: reduce` collapses
 - Animation must not start native requests, regenerate thumbnails, conceal slow work or cause duplicate filesystem/process operations.
 - At the supported 1024×680 minimum, primary idle actions remain reachable. Unusually large text/scaling may scroll rather than clip content.
 - Context menus support the Context Menu key and Shift+F10 as well as pointer input.
+
+## Library controls
+
+Keep Rescan and Verify pending together. Show the project usage category after a project is selected. Distinguish visible recordings from their grouped file totals. Allow filenames two lines with a full title, use theme text colors and omit empty tag and project rows. For ambiguous folders, present a keyboard-accessible disclosure, searchable file selection and explicit registration action.

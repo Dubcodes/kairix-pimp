@@ -20,6 +20,7 @@ UI implemented and component-test covered: application shell, primary navigation
 - Implemented compact floating Library selection workflow: configurable device-local position/actions, all/some/none tag state, bounded selection undo/redo, grid focus/navigation, viewer/search shortcuts and an accessible shortcut reference
 - Implemented same-window Clip Viewer foundation: WebView2 playback controls and error states, responsive portrait/landscape layout, previous/next navigation, catalogue metadata editing, associated-file reveal and explicit device-local thumbnail-frame selection
 - Implemented conservative saved-project observation: bounded stable gzip-XML/XML parsing, canonical object-definition/reference graph, named sequence deduplication, established root/nested bin placement, imported/used/unclassified path evidence, timeline placement counts, exact canonical-path association and explicit partial/unsupported status; real-file acceptance and verified time ranges remain open
+- Version 0.6.3 adds pending-only content checks, device-local main Premiere file selection and grouped recording/file totals. Confirm on an installed build that repeat checks skip current files, choices survive restart and long names remain readable at high DPI.
 - Version 0.6.2 follows verified moves and renames across multiple folders when matching saved references. Installed acceptance requires a disposable project.
 - Implemented installed-app P0 corrections: responsive scroll-bounded ingest destination mapping and one validated batched thumbnail-source lookup with near-viewport lazy decoding
 - Implemented visible-thumbnail prioritization: missing near-viewport static images use one bounded fingerprint-keyed request, share the canonical media-ID source across Library and Projects, and complete before automatic hover-preview preparation for that card
@@ -71,6 +72,8 @@ Add a separately packaged worker protocol, queue, resource governor, cache, and 
 After reusable local evidence is reliable, run one explicitly authorized tagged-project experiment with the documented Google Gemini API using selected transcripts, labelled thumbnails, actual-timestamp scrub/scene frames and metadata rather than raw full-resolution video. Keep provider-independent records, OS-stored credentials, cost/request budgets and offline local operation. No Gemini call or credential is part of 0.4.
 
 The proposed offline staged pipeline, timestamped observation/result schema, model provenance boundary and phased resource-validation plan are recorded in `LOCAL_AI_ANALYSIS_DESIGN.md`; implementation and model selection remain future work.
+
+**Deferred idea for vlog review.** When timestamped evidence is available, evaluate the phrase search and take grouping in [Yap Machine](https://github.com/iamredmh/yap-machine) as inspiration for a shooting-order log. Link a plan, a later change and its outcome to playable source times. Include quiet clips through thumbnail strips and let users bookmark moments with notes. A useful trial would measure whether someone revisiting a shoot can recover a forgotten event and find the original footage. Editing, sequencing and rendering stay in the editor. This adds no dependency or change to current priorities.
 
 ## Milestone 5 — verified consolidation/archive
 

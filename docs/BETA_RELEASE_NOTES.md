@@ -1,4 +1,10 @@
-# Kairix PIMP Light 0.6.2 — Development
+# Kairix PIMP Light 0.6.3 — Development
+
+## Changes since 0.6.2
+
+- **Verify pending** checks stable files without current Deep evidence. It reads metadata throughout the Master Bin, reports bytes hashed and keeps unresolved cases visible. Newly discovered files retain their first Deep verification when registered.
+- **Choose main Premiere project** lets you register a folder with multiple eligible saved projects. Change the choice in **Projects**. PIMP stores the choice on this device and leaves Premiere files untouched.
+- The Library gives filenames two lines, separates recordings from their underlying file count, and groups scan actions beside the filters.
 
 ## Changes since 0.6.1
 

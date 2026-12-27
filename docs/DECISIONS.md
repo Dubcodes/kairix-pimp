@@ -718,3 +718,7 @@ Known early decisions predate this log; their original dates were not recorded. 
 - Resolve former Master Bin paths from the same causal replay as the current catalogue. This keeps alias handling and conflict checks consistent across projects without creating a second synchronized history.
 - Stage the signed Windows ZIP under its GitHub filename before computing the checksum. Preserve the immutable v0.6.1 checksum spelling only for that tag and require independent verification before channel promotion.
 - Validate the optional bootstrap key directly with the native packaging verifier. A filtered test command can exit successfully with zero matches. Check both dependency lockfiles and inspect embedded Windows product versions before staging to prevent accidental publication of an older installer.
+
+## 2026-12-26 — Pending verification and main saved file
+
+Recompute pending work from metadata to handle changes since the last count. Retain the original verification observation at registration so a repeated inventory can skip its content. Preserve explicit Full verification for deliberate rereads. Keep main-file selection local to each project and device, since available saved variants can differ between devices. Never infer a choice from filename order or project name.
