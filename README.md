@@ -2,7 +2,11 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Choose the newest numbered Development release for Windows. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-**0.6.6 Development source.** In **Archive → Backup jobs**, choose **Test restore to empty folder** on a verified backup. Use a separate empty directory outside the Master Bin, Working Projects, catalogue and backup store. PIMP verifies the restored files and checks saved paths in up to eight eligible top-level project files. The report lists missing and outside links separately from file integrity. Cancelling retains partial files. Retry in a fresh empty folder.
+**0.6.7 Development source.** In the Library, **Review pending** shows why files need attention and the estimated data to read. **Verify pending** rechecks the inventory and hashes only stable candidates without current local Deep evidence. Use **Show previously seen paths now absent** to inspect old discovery paths separately. An absent registered file still appears for review.
+
+**Recovery history.** In **Archive → Temporary storage**, filter marked files by availability and follow a saved registration to its backup job. Use **Compare with previous generation** to review added, changed and previous-only paths. These views use saved records. Connect the drive and use **Re-verify hashes** to check the actual manifest and files before recovery.
+
+**Restore tests.** In **Archive → Backup jobs**, choose **Test restore to empty folder** on a verified backup. Use a separate empty directory outside the Master Bin, Working Projects, catalogue and backup store. PIMP verifies the restored files and checks saved paths in up to eight eligible top-level project files. The report lists missing and outside links separately from file integrity. Cancelling retains partial files. Retry in a fresh empty folder.
 
 **Archive dependency check.** In **Projects**, choose **Check archive dependencies** to reread eligible project copies and check the paths in the selected saved project. A copy can match the catalogue while the project still points outside the folder. Review absolute paths before moving a project. Test a restored copy in Premiere with the originals offline before relying on it.
 

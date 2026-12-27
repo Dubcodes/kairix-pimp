@@ -515,6 +515,16 @@ export interface RescanResult {
   completedAt: string;
 }
 export interface PendingDiscoveryCounts {
+  reasons?: {
+    estimatedBytes: number;
+    noLocalEvidence: number;
+    registered: number;
+    stale: number;
+    mismatched: number;
+    discovered: number;
+    unresolved: number;
+    deferred: number;
+  };
   stabilizing: number;
   needsFullVerification: number;
   changedDuringScan: number;
@@ -545,6 +555,7 @@ export interface PendingVerificationItem {
     | 'verified'
     | 'snapshot-changed'
     | 'awaiting-verification'
+    | 'stabilizing'
     | 'discovered-awaiting-verification'
     | 'missing-or-relocated'
     | 'awaiting-syncthing'

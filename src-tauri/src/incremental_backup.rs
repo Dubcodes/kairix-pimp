@@ -761,8 +761,20 @@ mod tests {
         run(&mut second, Some(&first));
         assert_eq!(second.manifest.assets.len(), 1);
         assert_ne!(second.manifest.assets[0].sha256, old_hash);
+
+        fs::rename(&source, root.join("offline")).unwrap();
         backup::verify_backup(&first).unwrap();
         backup::verify_backup(&second).unwrap();
+        let old_manifest = Path::new(&first.generation_path).join(backup::BACKUP_MANIFEST_NAME);
+        fs::write(&old_manifest, serde_json::to_vec(&second.manifest).unwrap()).unwrap();
+        assert!(backup::verify_backup(&first)
+            .unwrap_err()
+            .contains("no longer matches"));
+        backup::verify_backup(&second).unwrap();
+        fs::remove_file(old_manifest).unwrap();
+        assert!(backup::verify_backup(&first)
+            .unwrap_err()
+            .contains("missing"));
         fs::remove_dir_all(root).unwrap();
     }
 

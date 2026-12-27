@@ -3231,11 +3231,83 @@ select:disabled {
   margin-bottom: 0;
   color: var(--text-muted);
 }
+
+.recovery-lookup,
+.generation-history {
+  font-size: 14px;
+  line-height: 1.5;
+}
+.backup-history h3 {
+  margin: 0 0 10px;
+}
+.recovery-lookup .scan-actions {
+  margin: 14px 0 10px;
+}
+.recovery-lookup button {
+  padding: 8px 12px;
+  min-height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--accent-strong);
+  background: var(--bg-control);
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.recovery-lookup ul,
+.generation-history ul {
+  max-height: 18rem;
+  overflow: auto;
+  padding: 0;
+  list-style: none;
+}
+.recovery-lookup li,
+.generation-history li {
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.recovery-lookup button {
+  justify-self: start;
+  text-align: left;
+  white-space: normal;
+}
+.recovery-lookup .scan-actions {
+  align-items: center;
+}
+.recovery-lookup input[type='search'] {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+.recovery-lookup small,
+.generation-history p {
+  color: var(--text-muted);
+}
+.generation-history summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-weight: 600;
+}
+.pending-summary {
+  font-weight: 600;
+  color: var(--text);
+}
+.backup-job:focus,
+.pending-verification:focus {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 3px;
+}
 .backup-job {
   display: grid;
   gap: 8px;
-  padding: 14px 0;
-  border-top: 1px solid var(--border);
+  padding: 14px;
+  cursor: default;
+  margin-top: 12px;
+}
+.backup-job:hover {
+  transform: none;
 }
 .backup-job > div:first-child {
   display: flex;

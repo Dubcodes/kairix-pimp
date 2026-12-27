@@ -494,6 +494,115 @@ describe('native application integration', () => {
     return backup;
   };
 
+  it('locates registered temporary storage from the keyboard and keeps unmatched files visible', async () => {
+    const backup = verifiedJob();
+    mocks.backupJobs = [backup];
+    mocks.settings.temporaryStorageMediaIds = ['gone', 'here', 'unknown'];
+    mocks.catalogue.media = ['gone', 'here'].map((id) => ({
+      id,
+      originalFilename: id + '.mp4',
+      relativePath: 'Day/' + id + '.mp4',
+      sha256: id,
+      captureDateProvenance: 'filesystem',
+      ingestDate: '2026-12-01',
+      fileType: 'mp4',
+      tags: [],
+      projectIds: [],
+      notes: '',
+      technical: { sizeBytes: 4 },
+      available: id === 'here',
+      needsReview: false,
+    }));
+    mocks.settings.externalStorageRegistrations = [
+      {
+        backupId: backup.id,
+        projectId: backup.projectId,
+        generationPath: backup.generationPath,
+        destinationVolumeId: backup.destinationVolumeId,
+        manifestSha256: 'digest',
+        verifiedAt: backup.updatedAt,
+        mediaIds: ['gone', 'unknown'],
+      },
+    ];
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    const panel = within(
+      await screen.findByRole('region', { name: 'Temporary storage' }),
+    );
+    expect(
+      panel.getByText(
+        /3 marked · 1 available locally · 1 unavailable · 1 unknown/,
+      ),
+    ).toBeVisible();
+    expect(panel.getAllByText('No matching registered backup')).toHaveLength(2);
+    const absent = panel.getByRole('checkbox', {
+      name: 'Unavailable or unknown only',
+    });
+    absent.focus();
+    await user.keyboard(' ');
+    expect(panel.queryByText('Day/here.mp4')).toBeNull();
+    await user.type(panel.getByRole('searchbox'), 'gone');
+    expect(panel.queryByText('unknown')).toBeNull();
+    panel.getByRole('button', { name: /View backup/ }).focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByText('Archive Project').closest('article'),
+    ).toHaveFocus();
+    expect(mocks.restoreVerifiedArchive).not.toHaveBeenCalled();
+    expect(mocks.testProjectBackupRestore).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'compares only the recorded parent on the same volume (match %s)',
+    async (sameVolume) => {
+      const parent = verifiedJob(),
+        child = verifiedJob();
+      child.id = 'backup-b';
+      if (!sameVolume) child.destinationVolumeId = 'different';
+      const assets = (names: string[]) =>
+        names.map((name) => ({
+          relativePath: name + '.wav',
+          sizeBytes: 4,
+          sha256: name,
+        }));
+      parent.manifest.assets = assets(['same', 'changed', 'before']);
+      parent.manifest.sourceFileCount = 3;
+      child.schemaVersion = 2;
+      child.manifest = {
+        ...parent.manifest,
+        schemaVersion: 2,
+        backupId: child.id,
+        parentBackupId: parent.id,
+        assets: assets(['same', 'changed', 'after']),
+      };
+      child.manifest.assets[1].sha256 = 'new';
+      mocks.backupJobs = [child, parent];
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(await screen.findByRole('button', { name: 'Archive' }));
+      const summary = await screen.findByText(
+        'Compare with previous generation',
+      );
+      summary.focus();
+      expect(summary).toHaveFocus();
+      await user.click(summary);
+      if (sameVolume) {
+        expect(
+          await screen.findByText(
+            /1 added · 1 changed · 1 previous only · 1 unchanged/,
+          ),
+        ).toBeVisible();
+        await user.click(screen.getByText('Only in previous generation (1)'));
+        expect(await screen.findByText('before.wav')).toBeVisible();
+      } else {
+        expect(await screen.findByText(/parent is unavailable/)).toBeVisible();
+        expect(screen.queryByText(/previous only/)).toBeNull();
+      }
+      expect(mocks.testProjectBackupRestore).not.toHaveBeenCalled();
+    },
+  );
+
   const openRestoreTest = async () => {
     mocks.backupJobs = [verifiedJob()];
     mocks.chooseFolder.mockResolvedValue('Test copy');
@@ -2628,6 +2737,73 @@ describe('native application integration', () => {
         expect.objectContaining({ sidebarCollapsed: true }),
       ),
     );
+  });
+
+  it('opens the pending estimate by keyboard without hashing or counting past paths', async () => {
+    mocks.listPendingVerification.mockResolvedValue([
+      {
+        id: 'path:old',
+        originalFilename: 'old.wav',
+        relativePath: 'past/old.wav',
+        available: false,
+        classification: 'unavailable',
+        reason: 'Absent',
+        evidenceStatus: 'snapshot only',
+        selectable: false,
+      },
+    ]);
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole('button', {
+      name: 'Inventory and reconcile moved files',
+    });
+    act(() =>
+      mocks.discoveryListener?.({
+        running: false,
+        full: false,
+        filesProcessed: 1313,
+        totalFiles: 1313,
+        registered: 0,
+        changed: 0,
+        pending: 39,
+        errors: 0,
+        pendingDetails: {
+          stabilizing: 0,
+          needsFullVerification: 39,
+          changedDuringScan: 0,
+          reasons: {
+            noLocalEvidence: 39,
+            registered: 0,
+            stale: 0,
+            mismatched: 0,
+            discovered: 0,
+            unresolved: 0,
+            deferred: 0,
+            estimatedBytes: 22500000000,
+          },
+        },
+      }),
+    );
+    const review = screen.getByRole('button', {
+      name: 'Review pending · 22.50 GB',
+    });
+    review.focus();
+    const calls = mocks.rescan.mock.calls.length;
+    await user.keyboard('{Enter}');
+    expect(
+      await screen.findByRole('group', { name: 'Pending Verification' }),
+    ).toHaveFocus();
+    expect(
+      screen.getByText(/39 registered without local evidence/),
+    ).toBeVisible();
+    const paths = await screen.findByRole('checkbox', {
+      name: /Show previously seen paths now absent/,
+    });
+    expect(screen.queryByText('old.wav')).toBeNull();
+    await user.click(paths);
+    expect(screen.getByText('old.wav')).toBeVisible();
+    expect(mocks.rescan).toHaveBeenCalledTimes(calls);
+    expect(mocks.verifyMediaIntegrity).not.toHaveBeenCalled();
   });
 
   it('verifies the pending set by keyboard without requesting a full scan', async () => {

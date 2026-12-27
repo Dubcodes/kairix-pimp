@@ -29,6 +29,18 @@ pub enum Decision {
     Verify,
 }
 
+impl CandidateObservation {
+    pub fn stable_for(&self, snapshot: &FileSnapshot) -> bool {
+        self.length == snapshot.length
+            && self.modified_millis == snapshot.modified_millis
+            && self.stable_observations >= REQUIRED_STABLE_OBSERVATIONS
+            && self
+                .last_observed_unix_seconds
+                .saturating_sub(self.first_stable_unix_seconds)
+                >= MINIMUM_STABLE_SECONDS
+    }
+}
+
 impl DiscoveryState {
     pub fn observe(
         &mut self,
@@ -58,11 +70,9 @@ impl DiscoveryState {
             };
             return Decision::Wait;
         }
-        candidate.stable_observations += 1;
+        candidate.stable_observations = candidate.stable_observations.saturating_add(1);
         candidate.last_observed_unix_seconds = now_unix_seconds;
-        if candidate.stable_observations >= REQUIRED_STABLE_OBSERVATIONS
-            && now_unix_seconds - candidate.first_stable_unix_seconds >= MINIMUM_STABLE_SECONDS
-        {
+        if candidate.stable_for(snapshot) {
             Decision::Verify
         } else {
             Decision::Wait

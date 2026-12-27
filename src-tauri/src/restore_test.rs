@@ -2,8 +2,7 @@
 //! inspect only those dependencies proven by the independent destination read.
 use crate::{
     archive_check::{self, Findings},
-    backup::{self, BackupJob, BackupManifest, BACKUP_MANIFEST_NAME},
-    backup_discovery,
+    backup::{self, confirm_manifest, validate_generation, BackupJob},
     file_continuity::{
         create_staging_file, evidence_for_handle, hash_with_protected_evidence_cancellable,
         open_protected_read, require_single_link,
@@ -13,7 +12,7 @@ use crate::{
 use chrono::Utc;
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -48,67 +47,13 @@ fn require_running(cancelled: &impl Fn() -> bool) -> Result<(), String> {
     Ok(())
 }
 
-fn confirm_manifest(job: &BackupJob, generation: &Path) -> Result<(), String> {
-    if backup::verify_backup_location(job)? != generation {
-        return Err("Backup generation changed during the restore test".into());
-    }
-    let path = archive_check::local_path(generation, BACKUP_MANIFEST_NAME)?
-        .ok_or("The backup manifest is missing")?;
-    let mut bytes = Vec::new();
-    open_protected_read(&path)?
-        .take(backup_discovery::MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > backup_discovery::MAX_MANIFEST_BYTES {
-        return Err("Backup manifest exceeds the supported size".into());
-    }
-    let manifest: BackupManifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read backup manifest: {e}"))?;
-    if manifest != job.manifest
-        || manifest.backup_id != job.id
-        || manifest.project_id != job.project_id
-        || manifest.schema_version != job.schema_version
-    {
-        return Err("The backup manifest no longer matches this verified generation".into());
-    }
-    Ok(())
-}
-
 fn preflight(job: &BackupJob, root: &Path, protected: &[&str]) -> Result<PathBuf, String> {
     if job.state != "verified" {
         return Err("Only a verified backup can be used for a restore test".into());
     }
     let generation = backup::verify_backup_location(job)?;
     confirm_manifest(job, &generation)?;
-    backup_discovery::validate_manifest(&job.manifest)?;
-    let mut names = HashSet::new();
-    for asset in &job.manifest.assets {
-        let path = fs_safe::validate_relative(&asset.relative_path)?;
-        let key = path.to_string_lossy().replace('\\', "/").to_lowercase();
-        if !names.insert(key) {
-            return Err("Duplicate restore paths in the manifest".into());
-        }
-        if let Some(object) = &asset.object_relative_path {
-            let expected = format!(
-                "{}/{}/{}",
-                crate::incremental_backup::OBJECT_ROOT,
-                &asset.sha256[..2],
-                asset.sha256
-            );
-            if job.schema_version != 2 || object != &expected {
-                return Err("Unexpected backup object path in the manifest".into());
-            }
-        }
-    }
-    for name in &names {
-        if Path::new(name)
-            .ancestors()
-            .skip(1)
-            .any(|parent| names.contains(parent.to_string_lossy().as_ref()))
-        {
-            return Err("A restore path conflicts with a parent file in the manifest".into());
-        }
-    }
+    validate_generation(job)?;
     if !root.is_dir()
         || fs::read_dir(root)
             .map_err(|e| e.to_string())?
@@ -373,6 +318,7 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::BACKUP_MANIFEST_NAME;
     use std::cell::Cell;
 
     fn fixture() -> (PathBuf, BackupJob, PathBuf) {

@@ -75,3 +75,7 @@ Apply the existing inventory and 4,096 candidate limits. A fresh bounded main-fi
 ## Restore tests
 
 Acquire a recovery read permit for backup storage and a write permit for the destination. Recheck stored files, stream copies in 1 MiB chunks, verify staging and reread promoted files. Reuse final file identity evidence for link checks. Inspect at most eight eligible top-level projects in filename order, one at a time, with the existing per-project reference and parser limits. Report phase and file counts. Cancellation applies to the active test and preserves files already written.
+
+## Recovery lookup and pending estimates
+
+Compute pending bytes during existing snapshot enumeration. Report estimates separately from measured volume reads. The next scan re-evaluates stability and eligibility. Archive history and temporary storage lookup use already loaded records. External registration takes a recovery read permit. Published generation checks read the bounded manifest twice around file verification.

@@ -734,3 +734,7 @@ A matching local copy can coexist with a saved link to the Master Bin. Offer a s
 ## 2026-12-27 — Check restored generations in isolation
 
 A restored project can still refer to original media even when every copied byte matches. Evaluate eligible top-level projects in the selected test folder against the independently reread manifest assets. Keep all saved projects separate and report the inspection limit. Avoid silently selecting a main project or rebinding the current working folder. Require a separate playback exercise before concluding the project can be used offline.
+
+## 2026-12-28 — Explain pending reads and recovery history
+
+A pending total cannot distinguish a missing device observation from failed verification. Accumulate reasons and estimated bytes during the existing inventory, and keep absent discovery observations accessible without counting them as active checks. Use device-local backup records to inspect recovery options offline. Compare only the declared parent, never chronological neighbors. Require bounded manifest validation for published backup checks and use the digest of the exact bytes parsed during verification.
