@@ -2,7 +2,9 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Choose the newest numbered Development release for Windows. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-**0.6.5 Development source.** In **Projects**, choose **Check archive dependencies** to reread eligible project copies and check the paths in the selected saved project. A copy can match the catalogue while the project still points outside the folder. Review absolute paths before moving a project. Test a restored copy in Premiere with the originals offline before relying on it.
+**0.6.6 Development source.** In **Archive → Backup jobs**, choose **Test restore to empty folder** on a verified backup. Use a separate empty directory outside the Master Bin, Working Projects, catalogue and backup store. PIMP verifies the restored files and checks saved paths in up to eight eligible top-level project files. The report lists missing and outside links separately from file integrity. Cancelling retains partial files. Retry in a fresh empty folder.
+
+**Archive dependency check.** In **Projects**, choose **Check archive dependencies** to reread eligible project copies and check the paths in the selected saved project. A copy can match the catalogue while the project still points outside the folder. Review absolute paths before moving a project. Test a restored copy in Premiere with the originals offline before relying on it.
 
 **Project review.** Open a project and choose **Review before archiving**. Check matching project files, linked recordings without matched copies, missing paths, unresolved dependencies and other active project assignments. Use **View in Library** to locate an unmatched recording. Review is read-only. **Mark as completed** runs its own checks and saves a historical report alongside the project. Neither action verifies an independent archive or enables deletion.
 

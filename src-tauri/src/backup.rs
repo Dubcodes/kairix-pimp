@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -96,15 +96,6 @@ pub struct BackupJob {
     pub evidence: Vec<BackupAssetEvidence>,
     #[serde(default)]
     pub manifest: BackupManifest,
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct RestoreTestResult {
-    pub restore_path: String,
-    pub files_verified: usize,
-    pub bytes_verified: u64,
-    pub verified_at: String,
 }
 
 #[allow(dead_code)]
@@ -392,15 +383,27 @@ pub fn execute_backup(
 }
 
 pub fn verify_backup(job: &BackupJob) -> Result<(), String> {
+    verify_backup_cancellable(job, || false, |_| {})
+}
+
+pub(crate) fn verify_backup_cancellable(
+    job: &BackupJob,
+    cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(usize),
+) -> Result<(), String> {
     let generation = verify_backup_location(job)?;
-    for asset in &job.manifest.assets {
+    for (i, asset) in job.manifest.assets.iter().enumerate() {
+        progress(i);
+        if cancelled() {
+            return Err("Backup verification cancelled".into());
+        }
         let destination = resolve_backup_asset(job, &generation, asset)?;
         if destination
             .metadata()
             .map_err(|error| error.to_string())?
             .len()
             != asset.size_bytes
-            || sha256(&destination)? != asset.sha256
+            || crate::sha256_cancellable(&destination, &cancelled)? != asset.sha256
         {
             return Err(format!(
                 "Backup verification failed for {}",
@@ -417,7 +420,7 @@ pub fn verify_backup(job: &BackupJob) -> Result<(), String> {
                 .map_err(|error| error.to_string())?
                 .len()
                 != asset.size_bytes
-                || sha256(&portable)? != asset.sha256
+                || crate::sha256_cancellable(&portable, &cancelled)? != asset.sha256
             {
                 return Err(format!(
                     "Portable generation asset verification failed for {}",
@@ -477,90 +480,12 @@ pub fn resolve_backup_relative(
     resolve_backup_asset(job, generation, asset)
 }
 
-pub fn restore_backup_test(
+#[cfg(test)]
+pub(crate) fn restore_backup_test(
     job: &BackupJob,
-    restore_root: &Path,
-) -> Result<RestoreTestResult, String> {
-    if job.state != "verified" {
-        return Err("Only a verified backup can be used for a restore test".into());
-    }
-    verify_backup(job)?;
-    let generation = PathBuf::from(&job.generation_path)
-        .canonicalize()
-        .map_err(|error| format!("Backup generation is unavailable: {error}"))?;
-    let restore_root = restore_root
-        .canonicalize()
-        .map_err(|error| format!("Cannot resolve restore-test destination: {error}"))?;
-    if !restore_root.is_dir() {
-        return Err("Restore-test destination is not a directory".into());
-    }
-    if fs::read_dir(&restore_root)
-        .map_err(|error| format!("Cannot inspect restore-test destination: {error}"))?
-        .next()
-        .is_some()
-    {
-        return Err("Choose an empty folder for the restore test".into());
-    }
-    if fs_safe::within(&generation, &restore_root) || fs_safe::within(&restore_root, &generation) {
-        return Err("Restore-test destination must be independent of the backup".into());
-    }
-    let staging_marker = fs_safe::resolve_for_create(
-        &restore_root,
-        ".kairix-pimp-restore-staging/.pimp-staging-root",
-    )?;
-    let staging = staging_marker
-        .parent()
-        .ok_or("Restore-test staging has no parent directory")?
-        .to_path_buf();
-    for asset in &job.manifest.assets {
-        let source = resolve_backup_asset(job, &generation, asset)?;
-        let staged = fs_safe::resolve_for_create(&staging, &asset.relative_path)?;
-        copy_and_flush(&source, &staged)?;
-        if sha256(&staged)? != asset.sha256 {
-            return Err(format!(
-                "Restore-test staging verification failed for {}",
-                asset.relative_path
-            ));
-        }
-        let destination = fs_safe::resolve_for_create(&restore_root, &asset.relative_path)?;
-        if destination.exists() {
-            return Err(format!(
-                "Restore-test destination collision was left untouched: {}",
-                asset.relative_path
-            ));
-        }
-        fs_safe::promote_no_overwrite(&staged, &destination).map_err(|error| {
-            if error == "__destination_exists__" {
-                format!(
-                    "Restore-test destination collision was left untouched: {}",
-                    asset.relative_path
-                )
-            } else {
-                error
-            }
-        })?;
-    }
-    for asset in &job.manifest.assets {
-        let restored = fs_safe::resolve_existing(&restore_root, &asset.relative_path)?;
-        if restored
-            .metadata()
-            .map_err(|error| error.to_string())?
-            .len()
-            != asset.size_bytes
-            || sha256(&restored)? != asset.sha256
-        {
-            return Err(format!(
-                "Independent restore verification failed for {}",
-                asset.relative_path
-            ));
-        }
-    }
-    Ok(RestoreTestResult {
-        restore_path: restore_root.to_string_lossy().into_owned(),
-        files_verified: job.manifest.source_file_count,
-        bytes_verified: job.manifest.source_bytes,
-        verified_at: Utc::now().to_rfc3339(),
-    })
+    root: &Path,
+) -> Result<crate::restore_test::RestoreTestResult, String> {
+    crate::restore_test::run(job, root, &[], || false, |_, _, _| {})
 }
 
 pub(crate) fn copy_and_flush(source: &Path, destination: &Path) -> Result<(), String> {
@@ -680,6 +605,7 @@ pub(crate) fn destination_volume_identity(path: &Path) -> Result<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temporary(name: &str) -> PathBuf {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

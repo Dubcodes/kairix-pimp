@@ -212,3 +212,7 @@ Projects sends only the stable ID to `review_project_finalization`. The native b
 ## Archive dependency check
 
 The explicit archive option on `review_project_finalization` takes a stable project ID. It shares the review worker, locks, cancellation and post-scan checks. The native host builds an in-memory index using the existing read-only adapter and compares recognized file paths with freshly hashed candidates. It does not update the persisted index or follow saved links to external media. The ordinary review and completion paths retain their previous evidence policy.
+
+## Restore test reports
+
+The existing backup restore command shares the exclusive archive restore worker and volume admission with other recovery work. Recheck the registered generation against its on-disk manifest and retained volume identity before restoring. Verify each staged file and independently hash the promoted files. Check recognized dependencies against the resulting relative paths and identities. Recheck destination snapshots and the manifest before returning the report. The live project, its index, its device-local path mapping and catalogue are never used to fill gaps. A test cannot register a restore, change project completion or authorize cleanup.

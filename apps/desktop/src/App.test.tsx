@@ -464,7 +464,7 @@ describe('native application integration', () => {
     ).toBeVisible();
   });
 
-  it('offers registered verified restoration by keyboard and retains external originals', async () => {
+  const verifiedJob = () => {
     const backup: import('./bridge').BackupJob = {
       schemaVersion: 1,
       id: 'backup-a',
@@ -491,6 +491,125 @@ describe('native application integration', () => {
         assets: [],
       },
     };
+    return backup;
+  };
+
+  const openRestoreTest = async () => {
+    mocks.backupJobs = [verifiedJob()];
+    mocks.chooseFolder.mockResolvedValue('Test copy');
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    const button = await screen.findByRole('button', {
+      name: 'Test restore to empty folder',
+    });
+    expect(button).toHaveAccessibleDescription(/separate empty folder/);
+    button.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(mocks.testProjectBackupRestore).toHaveBeenCalledWith(
+        'backup-a',
+        'Test copy',
+      ),
+    );
+    return { user, button };
+  };
+
+  const restoreFixture = {
+    backupId: 'backup-a',
+    restorePath: 'Test copy',
+    verifiedAt: '2026-12-27T02:00:00Z',
+    filesVerified: 6,
+    bytesVerified: 4500,
+    projectCount: 1,
+    projects: [
+      {
+        projectFile: 'Field project.prproj',
+        findings: {
+          issues: [],
+          missing: ['Media/shot.mov'],
+          unresolved: [],
+          check: {
+            outsideProject: ['External/clip.mp4'],
+            absoluteLocal: [],
+            relativeMatches: ['Media/sound.wav'],
+          },
+        },
+      },
+    ],
+  };
+
+  it('starts a restore test by keyboard and separates byte verification from dependency findings', async () => {
+    mocks.testProjectBackupRestore.mockResolvedValue(restoreFixture);
+    const { user } = await openRestoreTest();
+    const report = within(
+      await screen.findByRole('region', { name: 'Restore test report' }),
+    );
+    expect(report.getByText('Restored files verified')).toBeVisible();
+    expect(report.getByText('Field project.prproj')).toBeVisible();
+    expect(report.getByText('Dependencies need review')).toBeVisible();
+    for (const [heading, path] of [
+      [/Outside the restored/, 'External/clip.mp4'],
+      [/Missing from/, 'Media/shot.mov'],
+      [/Matched relative/, 'Media/sound.wav'],
+    ] as const) {
+      const summary = report.getByText(heading);
+      summary.focus();
+      expect(summary).toHaveFocus();
+      await user.click(summary);
+      expect(await report.findByText(path)).toBeVisible();
+    }
+    expect(mocks.restoreVerifiedArchive).not.toHaveBeenCalled();
+    expect(report.getByText(/Cleanup remains disabled/)).toBeVisible();
+  });
+
+  it('keeps unknown coverage visible and drops a previous report on a failed restore', async () => {
+    mocks.testProjectBackupRestore
+      .mockResolvedValueOnce({
+        ...restoreFixture,
+        projectCount: 0,
+        projects: [],
+      })
+      .mockResolvedValueOnce({ ...restoreFixture, projectCount: 12 })
+      .mockResolvedValueOnce({ ...restoreFixture, backupId: 'different' });
+    const { user, button } = await openRestoreTest();
+    expect(
+      await screen.findByText(/Dependency coverage is unknown/),
+    ).toBeVisible();
+    await user.click(button);
+    expect(await screen.findByText(/Only 1 of 12/)).toBeVisible();
+    await user.click(button);
+    expect(await screen.findByText(/belongs to another backup/)).toBeVisible();
+    expect(
+      screen.queryByRole('region', { name: 'Restore test report' }),
+    ).toBeNull();
+  });
+
+  it('cancels only the selected test and never shows a success report on cancellation', async () => {
+    let reject!: (error: Error) => void;
+    mocks.testProjectBackupRestore.mockReturnValue(
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+    );
+    const { user, button } = await openRestoreTest();
+    expect(button).toBeDisabled();
+    const cancel = await screen.findByRole('button', {
+      name: 'Cancel restore test',
+    });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.cancelArchiveRestore).toHaveBeenCalledWith('backup-a');
+    await act(async () => reject(new Error('Restore test cancelled safely')));
+    expect(
+      await screen.findByText(/Restore test cancelled safely/),
+    ).toBeVisible();
+    expect(screen.queryByText('Restored files verified')).toBeNull();
+    expect(button).toBeEnabled();
+  });
+
+  it('offers registered verified restoration by keyboard and retains external originals', async () => {
+    const backup = verifiedJob();
     mocks.backupJobs = [backup];
     mocks.settings.externalStorageRegistrations = [
       {

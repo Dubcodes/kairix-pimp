@@ -730,3 +730,7 @@ Keep a read-only review separate from the user's completion decision. Check the 
 ## 2026-12-27 — Check where saved dependencies resolve
 
 A matching local copy can coexist with a saved link to the Master Bin. Offer a separate read-only check that bypasses prior content matches, distinguishes absolute paths and reports unmatched files even when a same-named copy exists elsewhere. Leave archive verification unset until an independent restore and host-level validation can establish usability.
+
+## 2026-12-27 — Check restored generations in isolation
+
+A restored project can still refer to original media even when every copied byte matches. Evaluate eligible top-level projects in the selected test folder against the independently reread manifest assets. Keep all saved projects separate and report the inspection limit. Avoid silently selecting a main project or rebinding the current working folder. Require a separate playback exercise before concluding the project can be used offline.

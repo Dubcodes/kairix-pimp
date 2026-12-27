@@ -14,6 +14,7 @@ mod project_discovery;
 mod project_finalization;
 mod project_usage;
 mod resource_governor;
+mod restore_test;
 
 use backup::BackupJob;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -545,6 +546,7 @@ struct ArchiveRestoreJob {
 #[derive(Clone)]
 struct ActiveArchiveRestore {
     id: String,
+    test_job_id: Option<String>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -2754,10 +2756,17 @@ fn restore_source_still_authorized(
 }
 
 #[tauri::command]
-fn cancel_archive_restore(state: State<'_, NativeState>) {
-    if let Some(active) = state.archive_restore_active.lock().unwrap().as_ref() {
-        active.cancelled.store(true, Ordering::Release);
+fn cancel_archive_restore(state: State<'_, NativeState>, test_job_id: Option<String>) {
+    cancel_matching_restore(&state, test_job_id.as_deref());
+}
+
+fn cancel_matching_restore(state: &NativeState, test_job_id: Option<&str>) {
+    let guard = state.archive_restore_active.lock().unwrap();
+    let Some(active) = guard.as_ref() else { return };
+    if active.test_job_id.as_deref() != test_job_id {
+        return;
     }
+    active.cancelled.store(true, Ordering::Release);
     if let Some(operation) = state.archive_restore_status.lock().unwrap().as_mut() {
         operation.state = "cancelling".into();
         operation.stage = "Stopping after the current safe read".into();
@@ -2767,11 +2776,19 @@ fn cancel_archive_restore(state: State<'_, NativeState>) {
 }
 
 fn begin_archive_restore(state: &NativeState) -> Result<ActiveArchiveRestore, String> {
+    reserve_restore(state, None)
+}
+
+fn reserve_restore(
+    state: &NativeState,
+    test_job_id: Option<String>,
+) -> Result<ActiveArchiveRestore, String> {
     let mut active = state.archive_restore_active.lock().unwrap();
     if active.is_some() {
         return Err("Another archive restoration is already running".into());
     }
     let operation = ActiveArchiveRestore {
+        test_job_id,
         id: Uuid::new_v4().to_string(),
         cancelled: Arc::new(AtomicBool::new(false)),
     };
@@ -3553,7 +3570,7 @@ async fn test_project_backup_restore(
     state: State<'_, NativeState>,
     job_id: String,
     restore_root: String,
-) -> Result<backup::RestoreTestResult, String> {
+) -> Result<restore_test::RestoreTestResult, String> {
     let _operation = begin_critical_operation(&state.operations, "backup restore test")?;
     let job = {
         let state = app.state::<NativeState>();
@@ -3563,13 +3580,39 @@ async fn test_project_backup_restore(
             .find(|job| job.id == job_id)
             .ok_or("Backup job no longer exists")?
     };
+    let active = reserve_restore(&state, Some(job_id))?;
+    let operation = active.clone();
     let worker_app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let worker_state = worker_app.state::<NativeState>();
         let settings = load_settings_file(&worker_app)?;
         configure_volume_governor(&worker_state, &settings);
         let source_volume = volume_resource_id(Path::new(&job.destination_root))?;
         let destination_volume = volume_resource_id(Path::new(&restore_root))?;
+        let cancelled = || operation.cancelled.load(Ordering::Acquire);
+        let started = Utc::now().to_rfc3339();
+        let progress = |stage: &str, completed_items, total_items| {
+            *worker_state.archive_restore_status.lock().unwrap() = Some(BackgroundOperation {
+                id: operation.id.clone(),
+                kind: "restore-test".into(),
+                title: format!("Test restore · {}", job.project_name),
+                state: if cancelled() { "cancelling" } else { "running" }.into(),
+                stage: stage.into(),
+                current_item: None,
+                completed_items,
+                total_items: Some(total_items),
+                bytes_completed: 0,
+                bytes_total: None,
+                counts: OperationCounts::default(),
+                cancellable: false,
+                pausable: false,
+                retryable: false,
+                error: None,
+                started_at: started.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+            });
+        };
+        progress("Waiting for storage", 0, job.manifest.assets.len());
         let mut volume_permit = worker_state.volume_governor.acquire(
             resource_governor::Request::new(
                 format!("Restore test: {}", job.project_name),
@@ -3580,15 +3623,31 @@ async fn test_project_backup_restore(
                     resource_governor::VolumeNeed::write(destination_volume.clone()),
                 ],
             ),
-            || false,
+            cancelled,
         )?;
-        let result = backup::restore_backup_test(&job, Path::new(&restore_root));
+        let protected = [
+            settings.master_bin_path.as_str(),
+            settings.working_projects_path.as_str(),
+            settings.shared_catalogue_path.as_str(),
+        ];
+        let result = restore_test::run(
+            &job,
+            Path::new(&restore_root),
+            &protected,
+            cancelled,
+            progress,
+        );
         match result {
             Ok(result) => {
-                volume_permit.add_bytes_for(&source_volume, result.bytes_verified, 0);
+                // Backup recheck + copy, staged readback + independent restore read.
+                volume_permit.add_bytes_for(
+                    &source_volume,
+                    result.bytes_verified.saturating_mul(2),
+                    0,
+                );
                 volume_permit.add_bytes_for(
                     &destination_volume,
-                    result.bytes_verified,
+                    result.bytes_verified.saturating_mul(2),
                     result.bytes_verified,
                 );
                 Ok(result)
@@ -3601,8 +3660,10 @@ async fn test_project_backup_restore(
             }
         }
     })
-    .await
-    .map_err(|error| format!("Restore-test worker failed: {error}"))?
+    .await;
+    *state.archive_restore_status.lock().unwrap() = None;
+    finish_archive_restore(&state, &active.id);
+    result.map_err(|error| format!("Restore-test worker failed: {error}"))?
 }
 
 fn discovery_status_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -18108,6 +18169,22 @@ mod tests {
         let mut removed = initial.clone();
         removed.external_storage_registrations.clear();
         assert!(!restore_settings_match(&initial, &removed, &registration));
+    }
+
+    #[test]
+    fn restore_test_cancellation_cannot_stop_an_unrelated_restore() {
+        let state = NativeState::default();
+        let test = reserve_restore(&state, Some("test-a".into())).unwrap();
+        assert!(begin_archive_restore(&state).is_err());
+        cancel_matching_restore(&state, None);
+        cancel_matching_restore(&state, Some("test-b"));
+        assert!(!test.cancelled.load(Ordering::Acquire));
+        cancel_matching_restore(&state, Some("test-a"));
+        assert!(test.cancelled.load(Ordering::Acquire));
+        finish_archive_restore(&state, &test.id);
+        let restore = begin_archive_restore(&state).unwrap();
+        cancel_matching_restore(&state, Some("test-a"));
+        assert!(!restore.cancelled.load(Ordering::Acquire));
     }
 
     #[test]

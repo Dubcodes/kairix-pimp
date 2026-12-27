@@ -21,7 +21,7 @@ use crate::{
     fs_safe,
 };
 
-const OBJECT_ROOT: &str = "Kairix PIMP Backups/objects/sha256";
+pub(crate) const OBJECT_ROOT: &str = "Kairix PIMP Backups/objects/sha256";
 
 pub fn plan(
     project_id: &str,

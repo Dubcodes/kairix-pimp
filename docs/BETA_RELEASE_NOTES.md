@@ -1,4 +1,11 @@
-# Kairix PIMP Light 0.6.5 — Development
+# Kairix PIMP Light 0.6.6 — Development
+
+## Changes since 0.6.5
+
+- **Archive → Backup jobs → Test restore to empty folder** now compares the backup manifest with the registered generation and verifies the files in a separate restore folder.
+- Inspect the latest test report for missing paths, absolute paths, outside links and recognized relative paths matched to verified restored files. PIMP checks up to eight eligible top-level saved projects and reports incomplete coverage.
+- Follow progress or cancel the test. Files already written remain in place, so retry in a fresh empty directory outside your media, projects, catalogue and backup store.
+- Test playback separately with original media offline. The test leaves the project association, original files and cleanup permissions unchanged.
 
 ## Changes since 0.6.4
 
