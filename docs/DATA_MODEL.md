@@ -86,3 +86,7 @@ Portable project metadata schema 2 adds a catalogue event-vector revision, ident
 ## 0.6.3 compatibility
 
 Device settings add a default-empty `mainPremiereFiles` map keyed by stable project ID with one direct filename per selection. Choice tokens bind the current canonical path and source snapshot for validation only. Shared project manifests and portable event schemas are unchanged. Newly discovered media use the existing `integrityByDevice` field at registration. Legacy missing evidence remains eligible for verification.
+
+## Collection coverage
+
+A schema-2 finalization report may include `coverage`. It records the main project filename at review time, unmatched stable media IDs with Master Bin relative paths, newly hashed bytes and reused matches. Absence indicates unknown coverage on older reports. The filename is historical evidence and never sets another device's main-file preference. Missing or unresolved evidence cannot establish archive independence. Review alone writes no snapshot.

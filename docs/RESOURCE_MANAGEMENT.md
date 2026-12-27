@@ -63,3 +63,7 @@ Automated synthetic tests cover per-volume serialization, independent volumes, r
 ## Pending verification
 
 Verify pending enumerates metadata and requests explicit scan admission only for stable files without matching local Deep or selective Deep evidence. It uses the existing 10,000-candidate ceiling for each of pending registered reads and unknown relocation candidates, retains handles through revalidation, and reports bytes hashed. Additional work remains pending. The action does not request catalogue-wide enrichment.
+
+## Collection review
+
+Inventory is bounded to 100,000 files and depth 64. Reject unmatched sizes before opening project media for content verification. Review at most 4,096 eligible candidates, report truncation and use explicit scan admission for new SHA-256 reads. Reuse matching stored evidence only with the corresponding portable and catalogue identity, hash and size plus the project path, file identity and modification snapshot. Recheck matched file snapshots and report successful new media bytes hashed separately from reuse.

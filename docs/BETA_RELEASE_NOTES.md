@@ -1,4 +1,10 @@
-# Kairix PIMP Light 0.6.3 — Development
+# Kairix PIMP Light 0.6.4 — Development
+
+## Changes since 0.6.3
+
+- Choose **Projects → Review before archiving** to check a project without marking it completed. The report distinguishes matched copies, linked files without a match, missing paths, unresolved dependencies and assignments to other active projects.
+- Expand a finding to see the paths. Search long lists and jump to unmatched recordings in the Library. A missing match can mean the file was never collected, falls outside the scan limits or needs further verification.
+- Open a saved finalization report after returning to a project. Older reports show unknown coverage until a new review. Completion and review never authorize cleanup or certify an independent archive.
 
 ## Changes since 0.6.2
 

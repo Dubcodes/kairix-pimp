@@ -384,6 +384,14 @@ fn parse_legacy(value: &Value, line_number: u64) -> Result<EventEnvelope, String
 
 pub fn read_events(root: &Path) -> Result<EventRead, String> {
     fs::create_dir_all(event_dir(root)).map_err(|error| error.to_string())?;
+    read_existing_events(root)
+}
+
+pub fn load_existing(root: &Path) -> Result<Catalogue, String> {
+    Ok(rebuild(read_existing_events(root)?))
+}
+
+fn read_existing_events(root: &Path) -> Result<EventRead, String> {
     let mut result = EventRead::default();
     let mut entries: Vec<_> = fs::read_dir(event_dir(root))
         .map_err(|error| error.to_string())?

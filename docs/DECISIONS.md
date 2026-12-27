@@ -722,3 +722,7 @@ Known early decisions predate this log; their original dates were not recorded. 
 ## 2026-12-26 — Pending verification and main saved file
 
 Recompute pending work from metadata to handle changes since the last count. Retain the original verification observation at registration so a repeated inventory can skip its content. Preserve explicit Full verification for deliberate rereads. Keep main-file selection local to each project and device, since available saved variants can differ between devices. Never infer a choice from filename order or project name.
+
+## 2026-12-27 — Review before project completion
+
+Keep a read-only review separate from the user's completion decision. Check the current saved-project index and report uncertainty if its source changed. Use the same collection rules for both operations and rerun checks before completion. Retain the last saved report as historical evidence. A review in memory grants no authority to modify an archive, media or project status.

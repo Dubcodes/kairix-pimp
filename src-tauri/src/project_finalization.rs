@@ -49,7 +49,26 @@ pub struct SharedRecording {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CollectionCoverage {
+    pub main_premiere_project: Option<String>,
+    pub uncollected: Vec<UncollectedRecording>,
+    pub bytes_hashed: u64,
+    pub reused_matches: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UncollectedRecording {
+    pub media_id: String,
+    pub master_relative_path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectFinalizationReport {
+    // Absent on older reports. Absence must not be interpreted as zero gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CollectionCoverage>,
     pub project_id: String,
     pub generated_at: String,
     pub collected_recordings: Vec<CollectedRecording>,
@@ -219,14 +238,69 @@ pub fn match_collected_recordings(
     (matches, issues)
 }
 
+/// Include positive current imports and manual assignments. A paired recording
+/// needs both physical files even when only one side is assigned.
+pub fn uncollected_recordings(
+    project_id: &str,
+    catalogue: &Catalogue,
+    usage: &[crate::project_usage::ProjectUsageEvidence],
+    collected: &[CollectedRecording],
+) -> Vec<UncollectedRecording> {
+    let mut expected = usage
+        .iter()
+        .filter(|item| item.project_id == project_id && item.category.is_some())
+        .map(|item| item.media_id.as_str())
+        .collect::<BTreeSet<_>>();
+    for media in &catalogue.media {
+        if media.project_ids.iter().any(|id| id == project_id) {
+            expected.insert(&media.id);
+        }
+    }
+    for media in &catalogue.media {
+        if let Some(audio) = media.attached_audio_id.as_deref() {
+            if expected.contains(media.id.as_str()) || expected.contains(audio) {
+                expected.insert(&media.id);
+                expected.insert(audio);
+            }
+        }
+    }
+    let matched = collected
+        .iter()
+        .map(|file| file.media_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut gaps = catalogue
+        .media
+        .iter()
+        .filter(|media| {
+            expected.contains(media.id.as_str()) && !matched.contains(media.id.as_str())
+        })
+        .map(|media| UncollectedRecording {
+            media_id: media.id.clone(),
+            master_relative_path: media.relative_path.clone(),
+        })
+        .collect::<Vec<_>>();
+    gaps.sort_by(|a, b| {
+        a.master_relative_path
+            .cmp(&b.master_relative_path)
+            .then(a.media_id.cmp(&b.media_id))
+    });
+    gaps
+}
+
 pub fn shared_with_unfinished_projects(
     project_id: &str,
     collected: &[CollectedRecording],
+    uncollected: &[UncollectedRecording],
     catalogue: &Catalogue,
 ) -> Vec<SharedRecording> {
-    let collected_ids = collected
+    let reviewed_ids = collected
         .iter()
         .map(|recording| recording.media_id.as_str())
+        .chain(
+            uncollected
+                .iter()
+                .map(|recording| recording.media_id.as_str()),
+        )
         .collect::<BTreeSet<_>>();
     let project_state = catalogue
         .projects
@@ -236,7 +310,7 @@ pub fn shared_with_unfinished_projects(
     let mut shared = catalogue
         .media
         .iter()
-        .filter(|media| collected_ids.contains(media.id.as_str()))
+        .filter(|media| reviewed_ids.contains(media.id.as_str()))
         .filter_map(|media| {
             let mut unfinished = media
                 .project_ids
@@ -664,6 +738,7 @@ mod tests {
             shared_with_unfinished_projects: vec![],
             issues: vec![],
             premiere_evidence_state: "current".into(),
+            coverage: None,
             archive_complete: false,
         }
     }
@@ -695,6 +770,81 @@ mod tests {
             observed_modified_millis: None,
             integrity_by_device: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn coverage_counts_each_assigned_or_imported_file_once_and_includes_paired_audio() {
+        let mut video = media("v", "v-hash", &["a"]);
+        video.attached_audio_id = Some("a1".into());
+        let catalogue = Catalogue {
+            media: vec![
+                video,
+                media("a1", "audio", &[]),
+                media("i", "imported", &["b"]),
+                media("h", "old", &[]),
+                media("b", "other", &["b"]),
+            ],
+            projects: vec![project("a", false), project("b", false)],
+            ..Default::default()
+        };
+        let usage =
+            |id: &str, category: Option<String>| crate::project_usage::ProjectUsageEvidence {
+                project_id: "a".into(),
+                media_id: id.into(),
+                historical: category.is_none(),
+                category,
+                uncertain: true,
+            };
+        let references = [usage("i", Some("imported".into())), usage("h", None)];
+        let collected = CollectedRecording {
+            media_id: "v".into(),
+            project_relative_path: "video.mp4".into(),
+            master_relative_path: "Master/v.mp4".into(),
+            sha256: "v-hash".into(),
+            size_bytes: 4,
+            project_file_modified_millis: None,
+            project_file_identity: "v".into(),
+        };
+        let gaps = uncollected_recordings(
+            "a",
+            &catalogue,
+            &references,
+            &[collected.clone(), collected],
+        );
+        let shared = shared_with_unfinished_projects("a", &[], &gaps, &catalogue);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].media_id, "i");
+        assert_eq!(shared[0].unfinished_project_ids, vec!["b"]);
+        assert_eq!(
+            gaps.iter()
+                .map(|item| item.media_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a1", "i"]
+        );
+    }
+
+    #[test]
+    fn legacy_reports_keep_unknown_coverage_and_new_reports_round_trip() {
+        let mut evidence = report("a");
+        let old = serde_json::to_value(&evidence).unwrap();
+        assert!(old.get("coverage").is_none());
+        assert!(serde_json::from_value::<ProjectFinalizationReport>(old)
+            .unwrap()
+            .coverage
+            .is_none());
+        evidence.coverage = Some(CollectionCoverage {
+            main_premiere_project: Some("Main.prproj".into()),
+            uncollected: vec![],
+            bytes_hashed: 20,
+            reused_matches: 2,
+        });
+        assert_eq!(
+            serde_json::from_value::<ProjectFinalizationReport>(
+                serde_json::to_value(&evidence).unwrap()
+            )
+            .unwrap(),
+            evidence
+        );
     }
 
     #[test]
@@ -765,7 +915,7 @@ mod tests {
             project_file_identity: "fixture-identity".into(),
         }];
         assert_eq!(
-            shared_with_unfinished_projects("project-a", &collected, &catalogue)[0]
+            shared_with_unfinished_projects("project-a", &collected, &[], &catalogue)[0]
                 .unfinished_project_ids,
             vec!["project-b"]
         );
@@ -787,6 +937,7 @@ mod tests {
             shared_with_unfinished_projects: vec![],
             issues: vec![],
             premiere_evidence_state: "current".into(),
+            coverage: None,
             archive_complete: false,
         };
         let revision = BTreeMap::from([("device-a".into(), 3)]);
@@ -842,6 +993,7 @@ mod tests {
                 shared_with_unfinished_projects: vec![],
                 issues: vec![],
                 premiere_evidence_state: "current".into(),
+                coverage: None,
                 archive_complete: false,
             },
             BTreeMap::from([("device-a".into(), 5), ("device-b".into(), 2)]),
@@ -893,6 +1045,7 @@ mod tests {
             shared_with_unfinished_projects: vec![],
             issues: vec![],
             premiere_evidence_state: "current".into(),
+            coverage: None,
             archive_complete: false,
         };
 
@@ -956,6 +1109,7 @@ mod tests {
             shared_with_unfinished_projects: vec![],
             issues: vec![],
             premiere_evidence_state: "current".into(),
+            coverage: None,
             archive_complete: false,
         };
         let metadata = build_portable_metadata(
@@ -1050,6 +1204,7 @@ mod tests {
             shared_with_unfinished_projects: vec![],
             issues: vec![],
             premiere_evidence_state: "current".into(),
+            coverage: None,
             archive_complete: false,
         };
         let metadata = build_portable_metadata(
@@ -1121,6 +1276,7 @@ mod tests {
             shared_with_unfinished_projects: vec![],
             issues: vec![],
             premiere_evidence_state: "current".into(),
+            coverage: None,
             archive_complete: false,
         };
         let metadata = build_portable_metadata(

@@ -58,3 +58,7 @@ Use the shortest applicable duration. `prefers-reduced-motion: reduce` collapses
 ## Library controls
 
 Keep Rescan and Verify pending together. Show the project usage category after a project is selected. Distinguish visible recordings from their grouped file totals. Allow filenames two lines with a full title, use theme text colors and omit empty tag and project rows. For ambiguous folders, present a keyboard-accessible disclosure, searchable file selection and explicit registration action.
+
+## Reviewing project files
+
+Separate **Review before archiving** from **Mark as completed**. Label historical reports, missing coverage and uncertain Premiere evidence explicitly. Expand file lists on demand and provide a search field above ten entries. Resolve Library navigation by stable ID, preserve grouped audio navigation and restore keyboard focus when closing the temporary review.

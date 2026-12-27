@@ -123,6 +123,12 @@ export interface ReturnedProjectDiscoveryResult {
   cancelled: boolean;
 }
 export interface ProjectFinalizationReport {
+  coverage?: {
+    mainPremiereProject: string | null;
+    uncollected: { mediaId: string; masterRelativePath: string }[];
+    bytesHashed: number;
+    reusedMatches: number;
+  };
   projectId: string;
   generatedAt: string;
   collectedRecordings: Array<{
@@ -244,6 +250,8 @@ export interface ProjectAsset {
   modifiedAt?: string;
 }
 export interface ProjectInventory {
+  savedFinalization?: ProjectFinalizationReport | null;
+  savedFinalizationError?: string | null;
   projectId: string;
   rootPath: string;
   itemCount: number;
@@ -1043,6 +1051,10 @@ export const desktopBridge = {
     }),
   inventoryProject: (projectId: string) =>
     invoke<ProjectInventory>('inventory_project', { projectId }),
+  reviewProjectFinalization: (projectId: string) =>
+    invoke<ProjectFinalizationReport>('review_project_finalization', {
+      projectId,
+    }),
   setProjectCompletion: (projectId: string, completed: boolean) =>
     invoke<ProjectCompletionOutcome>('set_project_completion', {
       projectId,

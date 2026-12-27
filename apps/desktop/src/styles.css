@@ -2767,6 +2767,71 @@ select:disabled {
 .project-finalization-report p {
   margin: 0;
 }
+.project-finalization-report .project-summary-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
+}
+.project-finalization-report .project-summary-grid > div {
+  padding: 10px;
+}
+.project-finalization-report .project-summary-grid strong {
+  font-size: 1.1rem;
+}
+.project-review-description,
+.project-finalization-report p {
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  margin: 0;
+}
+.project-finalization-report,
+.saved-finalization {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.project-finalization-report summary,
+.saved-finalization > summary {
+  cursor: pointer;
+  color: var(--accent-strong);
+  padding: 6px 0;
+}
+.project-finalization-report details {
+  border-top: 1px solid var(--border);
+}
+.project-finalization-report input[type='search'] {
+  background: var(--bg-control);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px;
+  width: min(100%, 400px);
+}
+.project-finalization-report li {
+  padding: 3px 0;
+}
+.project-finalization-report .section-head {
+  margin-bottom: 0;
+}
+.project-finalization-report .review-attention {
+  color: var(--accent-strong);
+}
+.project-review-recording {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.project-finalization-report button {
+  color: var(--text);
+  border: 1px solid var(--border);
+  background: var(--bg-control);
+  padding: 6px 9px;
+  border-radius: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.project-finalization-report button:hover {
+  border-color: var(--accent);
+}
 .project-finalization-report ul {
   max-height: 180px;
   overflow: auto;

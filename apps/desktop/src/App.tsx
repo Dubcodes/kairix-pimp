@@ -43,6 +43,7 @@ import {
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
 import { MediaThumbnail } from './components/MediaThumbnail';
+import { ProjectFinalizationSummary } from './components/ProjectFinalizationSummary';
 import { ProcessingWorkspace } from './components/ProcessingWorkspace';
 import {
   desktopBridge,
@@ -71,6 +72,7 @@ import {
   type PremiereChoiceGroup,
   type PremiereChoice,
   type ProjectCompletionOutcome,
+  type ProjectFinalizationReport,
   type ProjectUsageEvidence,
   type ProjectRecord,
   type ProvisionalMetadataPatch,
@@ -176,70 +178,6 @@ const enrichmentVideoType = (fileType: string) =>
     'r3d',
     'braw',
   ].includes(fileType.toLocaleLowerCase());
-
-function ProjectFinalizationSummary({
-  outcome,
-}: {
-  outcome: ProjectCompletionOutcome;
-}) {
-  const report = outcome.report;
-  return (
-    <section
-      className="project-finalization-report"
-      aria-label="Project finalization report"
-    >
-      <div className="section-head">
-        <div>
-          <h3>Finalization report</h3>
-          <span>
-            Portable evidence: {outcome.portableMetadataPath} · archive
-            verification remains incomplete
-          </span>
-        </div>
-      </div>
-      <div className="project-summary-grid">
-        <div>
-          <span>Collected recordings</span>
-          <strong>{report.collectedRecordings.length}</strong>
-        </div>
-        <div>
-          <span>Unresolved dependencies</span>
-          <strong>{report.unresolvedDependencies.length}</strong>
-        </div>
-        <div>
-          <span>Missing files</span>
-          <strong>{report.missingFiles.length}</strong>
-        </div>
-        <div>
-          <span>Shared with active projects</span>
-          <strong>{report.sharedWithUnfinishedProjects.length}</strong>
-        </div>
-      </div>
-      {(report.issues.length > 0 ||
-        report.unresolvedDependencies.length > 0 ||
-        report.missingFiles.length > 0) && (
-        <details>
-          <summary>Review incomplete evidence</summary>
-          <ul>
-            {[
-              ...report.issues,
-              ...report.unresolvedDependencies.map(
-                (value) => `Unresolved: ${value}`,
-              ),
-              ...report.missingFiles.map((value) => `Missing: ${value}`),
-            ].map((value) => (
-              <li key={value}>{value}</li>
-            ))}
-          </ul>
-        </details>
-      )}
-      <p className="project-finalization-safety">
-        Completion records workflow intent only. It does not verify an
-        independent archive and never authorizes deletion.
-      </p>
-    </section>
-  );
-}
 
 const keyboardInputOwner = (target: EventTarget | null) => {
   const selector = [
@@ -375,6 +313,10 @@ export function App() {
   const [projectInventory, setProjectInventory] = useState<ProjectInventory>();
   const [projectInventoryLoading, setProjectInventoryLoading] = useState(false);
   const [projectInventoryError, setProjectInventoryError] = useState('');
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const [projectReview, setProjectReview] =
+    useState<ProjectFinalizationReport>();
+  const [reviewingProject, setReviewingProject] = useState(false);
   const [projectCompletionBusy, setProjectCompletionBusy] = useState<string>();
   const [projectCompletionOutcome, setProjectCompletionOutcome] =
     useState<ProjectCompletionOutcome>();
@@ -3110,12 +3052,36 @@ export function App() {
       setBusy(false);
     }
   };
+  const reviewProject = async (projectId: string) => {
+    const generation = projectInventoryGeneration.current;
+    setProjectCompletionBusy(projectId);
+    setReviewingProject(true);
+    setProjectReview(undefined);
+    setError('');
+    setMessage('');
+    try {
+      const review = await desktopBridge.reviewProjectFinalization(projectId);
+      if (generation !== projectInventoryGeneration.current) return;
+      if (review.projectId !== projectId)
+        throw new Error(
+          'The review belongs to another project. Refresh inventory.',
+        );
+      setProjectReview(review);
+    } catch (reason) {
+      if (generation === projectInventoryGeneration.current)
+        setError(errorText(reason));
+    } finally {
+      setProjectCompletionBusy(undefined);
+      setReviewingProject(false);
+    }
+  };
   const changeProjectCompletion = async (
     project: ProjectRecord,
     completed: boolean,
   ) => {
     setProjectContextMenu(undefined);
     setProjectCompletionBusy(project.id);
+    setProjectReview(undefined);
     setError('');
     setMessage(
       completed
@@ -3142,6 +3108,8 @@ export function App() {
   };
   const refreshProjectInventory = async (projectId: string) => {
     const generation = ++projectInventoryGeneration.current;
+    setProjectReview(undefined);
+    setProjectCompletionOutcome(undefined);
     setProjectInventoryLoading(true);
     setProjectInventoryError('');
     try {
@@ -3323,6 +3291,10 @@ export function App() {
     setView('Library');
     setFolder('All media');
     setQuery('');
+    setTagFilters([]);
+    setUsageProjectId(undefined);
+    setUsageCategory('');
+    if (!target.available) setIncludeUnavailable(true);
     replaceSelection([target.id], target.id);
     setLibraryLocateId(target.id);
   };
@@ -7944,6 +7916,8 @@ export function App() {
                   onClick={() => {
                     projectInventoryGeneration.current += 1;
                     setSelectedProjectId(undefined);
+                    setProjectReview(undefined);
+                    setProjectCompletionOutcome(undefined);
                     setProjectInventory(undefined);
                     setProjectInventoryError('');
                     setProjectInventoryLoading(false);
@@ -8042,7 +8016,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  disabled={projectInventoryLoading}
+                  disabled={projectInventoryLoading || !!projectCompletionBusy}
                   onClick={() =>
                     void refreshProjectInventory(selectedProject.id)
                   }
@@ -8052,7 +8026,17 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  disabled={projectCompletionBusy === selectedProject.id}
+                  disabled={projectInventoryLoading || !!projectCompletionBusy}
+                  ref={reviewButton}
+                  aria-describedby="project-review-description"
+                  onClick={() => void reviewProject(selectedProject.id)}
+                >
+                  <Search size={15} aria-hidden="true" /> Review before
+                  archiving
+                </button>
+                <button
+                  type="button"
+                  disabled={!!projectCompletionBusy || projectInventoryLoading}
                   onClick={() =>
                     void changeProjectCompletion(
                       selectedProject,
@@ -8075,13 +8059,12 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      void desktopBridge.cancelProjectFinalization();
-                      setMessage(
-                        'Cancelling finalization after the current safe read…',
-                      );
+                      void desktopBridge
+                        .cancelProjectFinalization()
+                        .catch((reason) => setError(errorText(reason)));
                     }}
                   >
-                    Cancel finalization
+                    {reviewingProject ? 'Cancel review' : 'Cancel finalization'}
                   </button>
                 )}
                 {selectedProjectSyncIssue && (
@@ -8105,10 +8088,63 @@ export function App() {
                   Library remains available.
                 </div>
               )}
-              {projectCompletionOutcome?.project.id === selectedProject.id && (
+              <p
+                id="project-review-description"
+                className="project-review-description"
+              >
+                Review checks project copies against the catalogue and reads
+                saved Premiere evidence. It leaves project status and files
+                unchanged.
+              </p>
+              {reviewingProject &&
+                projectCompletionBusy === selectedProject.id && (
+                  <p role="status">
+                    Checking project files and saved dependencies…
+                  </p>
+                )}
+              {projectInventory?.savedFinalizationError && (
+                <p role="alert" className="error">
+                  Saved report unavailable.{' '}
+                  {projectInventory.savedFinalizationError}
+                </p>
+              )}
+              {projectReview?.projectId === selectedProject.id ? (
                 <ProjectFinalizationSummary
-                  outcome={projectCompletionOutcome}
+                  onLocate={navigateProjectMediaToLibrary}
+                  report={projectReview}
+                  projects={catalogue.projects}
+                  source="review"
+                  onClose={() => {
+                    setProjectReview(undefined);
+                    reviewButton.current?.focus();
+                  }}
                 />
+              ) : projectCompletionOutcome?.project.id ===
+                selectedProject.id ? (
+                <ProjectFinalizationSummary
+                  onLocate={navigateProjectMediaToLibrary}
+                  report={projectCompletionOutcome.report}
+                  projects={catalogue.projects}
+                  source="saved"
+                />
+              ) : (
+                projectInventory?.savedFinalization?.projectId ===
+                  selectedProject.id && (
+                  <details className="saved-finalization">
+                    <summary>
+                      View saved finalization report ·{' '}
+                      {new Date(
+                        projectInventory.savedFinalization.generatedAt,
+                      ).toLocaleString()}
+                    </summary>
+                    <ProjectFinalizationSummary
+                      onLocate={navigateProjectMediaToLibrary}
+                      report={projectInventory.savedFinalization}
+                      projects={catalogue.projects}
+                      source="saved"
+                    />
+                  </details>
+                )
               )}
 
               <section className="project-info-editor">
@@ -8932,7 +8968,10 @@ export function App() {
               </div>
               {projectCompletionOutcome && !selectedProject && (
                 <ProjectFinalizationSummary
-                  outcome={projectCompletionOutcome}
+                  onLocate={navigateProjectMediaToLibrary}
+                  report={projectCompletionOutcome.report}
+                  projects={catalogue.projects}
+                  source="saved"
                 />
               )}
               {projectContextMenu && projectContextMenuProject && (
@@ -8948,9 +8987,7 @@ export function App() {
                   <button
                     type="button"
                     role="menuitem"
-                    disabled={
-                      projectCompletionBusy === projectContextMenuProject.id
-                    }
+                    disabled={Boolean(projectCompletionBusy)}
                     onClick={() =>
                       void changeProjectCompletion(
                         projectContextMenuProject,
