@@ -68,6 +68,8 @@ import {
   type PendingVerificationItem,
   type RelocationReview,
   type ProjectInventory,
+  type PremiereChoiceGroup,
+  type PremiereChoice,
   type ProjectCompletionOutcome,
   type ProjectUsageEvidence,
   type ProjectRecord,
@@ -284,7 +286,70 @@ interface PendingNativeDrag {
   droppedMessage: string;
 }
 
+function MainPremierePicker({
+  options,
+  current,
+  register,
+  onChoose,
+}: {
+  options: PremiereChoice[];
+  current?: string | null;
+  register?: boolean;
+  onChoose: (token: string) => Promise<void>;
+}) {
+  const [selection, setSelection] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const choice = options.find((option) => option.token === selection[0]);
+  return (
+    <div className="main-project-picker">
+      <SearchableComboBox
+        label="Main Premiere file"
+        options={options.map(({ token, fileName }) => ({
+          id: token,
+          label: fileName,
+        }))}
+        selectedIds={choice ? selection : []}
+        onSelectionChange={setSelection}
+        disabled={saving}
+        placeholder={current || 'Choose a .prproj file…'}
+      />
+      <button
+        type="button"
+        disabled={saving || !choice || choice.fileName === current}
+        onClick={async () => {
+          if (!choice) return;
+          setSaving(true);
+          try {
+            await onChoose(choice.token);
+          } finally {
+            setSaving(false);
+          }
+        }}
+      >
+        {saving
+          ? 'Saving…'
+          : register
+            ? 'Register and set main project'
+            : 'Set main project'}
+      </button>
+      <small>
+        {register ? 'Registers this folder and writes its PIMP manifest. ' : ''}
+        The main file is saved on this device. Premiere files stay unchanged.
+      </small>
+    </div>
+  );
+}
+
+type ScanRequest = { full: boolean; announce: boolean; pendingOnly: boolean };
+
 export function App() {
+  const [primaryChoices, setPrimaryChoices] = useState<PremiereChoiceGroup[]>(
+    [],
+  );
+  const [choiceFolder, setChoiceFolder] = useState<string[]>([]);
+  const activeChoice =
+    primaryChoices.find((group) => group.folder === choiceFolder[0]) ??
+    primaryChoices[0];
   const native = nativeAvailable();
   const [settings, setSettings] = useState<DeviceSettings>(emptySettings);
   const [catalogue, setCatalogue] = useState<Catalogue>(emptyCatalogue);
@@ -573,9 +638,7 @@ export function App() {
       }),
   );
   const scanActive = useRef(false);
-  const queuedScanRequest = useRef<
-    { full: boolean; announce: boolean } | undefined
-  >(undefined);
+  const queuedScanRequests = useRef<ScanRequest[]>([]);
   const automaticUpdateCheckStarted = useRef(false);
 
   const configured = Boolean(settings.initializedCataloguePath);
@@ -659,7 +722,7 @@ export function App() {
       .listPendingVerification()
       .then(setPendingVerificationItems)
       .catch((reason) => setError(errorText(reason)));
-  }, [native, settingsSection, view]);
+  }, [native, settingsSection, view, discoveryStatus.lastCompletedAt]);
   useEffect(() => {
     const preservePendingSettings = (event: BeforeUnloadEvent) => {
       if (!savingSettings.hasUnsavedChanges()) return;
@@ -680,13 +743,16 @@ export function App() {
     if (generation === catalogueRequestGeneration.current) setCatalogue(next);
   }, []);
   const runDiscovery = useCallback(
-    async (full = false, announce = false) => {
+    async (full = false, announce = false, pendingOnly = false) => {
       if (scanActive.current) {
         if (announce) {
-          queuedScanRequest.current = {
-            full: full || Boolean(queuedScanRequest.current?.full),
-            announce,
-          };
+          if (
+            !queuedScanRequests.current.some(
+              (queued) =>
+                queued.full === full && queued.pendingOnly === pendingOnly,
+            )
+          )
+            queuedScanRequests.current.push({ full, announce, pendingOnly });
           setMessage(
             'A Library scan is already active. Your manual request is queued and will run next.',
           );
@@ -695,7 +761,8 @@ export function App() {
       }
       scanActive.current = true;
       try {
-        let request: { full: boolean; announce: boolean } | undefined = {
+        let request: ScanRequest | undefined = {
+          pendingOnly,
           full,
           announce,
         };
@@ -703,11 +770,26 @@ export function App() {
           Awaited<ReturnType<typeof desktopBridge.rescan>> | undefined;
         while (request) {
           try {
-            latest = await desktopBridge.rescan(request.full);
+            latest = request.pendingOnly
+              ? await desktopBridge.rescan(false, true)
+              : await desktopBridge.rescan(request.full);
+            if (request.pendingOnly) {
+              const completed = latest;
+              setDiscoveryStatus((previous) => ({
+                ...previous,
+                ...completed,
+                full: false,
+                pendingOnly: true,
+                running: false,
+                filesProcessed: completed.scanned,
+                totalFiles: completed.scanned,
+                lastCompletedAt: completed.completedAt,
+              }));
+              setSelectedVerificationIds(new Set());
+            }
           } catch (reason) {
             if (request.announce) setError(errorText(reason));
-            request = queuedScanRequest.current;
-            queuedScanRequest.current = undefined;
+            request = queuedScanRequests.current.shift();
             continue;
           }
           if (
@@ -716,18 +798,18 @@ export function App() {
             latest.changed > 0
           ) {
             await refresh();
-            void desktopBridge
-              .enrichMedia(request.announce)
-              .then(refresh)
-              .catch(() => undefined);
+            if (!request.pendingOnly)
+              void desktopBridge
+                .enrichMedia(request.announce)
+                .then(refresh)
+                .catch(() => undefined);
           }
           if (request.announce) {
             setMessage(
-              `${request.full ? 'Full verification' : 'Scan'} complete: ${latest.registered} registered, ${latest.relocated ?? 0} relocated, ${latest.changed} evidence updates, ${latest.pending} pending (${latest.pendingDetails.stabilizing} stabilizing, ${latest.pendingDetails.needsFullVerification} require targeted content verification, ${latest.pendingDetails.changedDuringScan} changed during scan), ${latest.errors} errors · ${size(latest.bytesHashed ?? 0)} hashed.`,
+              `${request.pendingOnly ? 'Pending verification' : request.full ? 'Full verification' : 'Scan'} complete: ${latest.registered} registered, ${latest.relocated ?? 0} relocated, ${latest.changed} evidence updates, ${latest.pending} pending (${latest.pendingDetails.stabilizing} stabilizing, ${latest.pendingDetails.needsFullVerification} awaiting verification or review, ${latest.pendingDetails.changedDuringScan} changed during scan), ${latest.errors} errors · ${size(latest.bytesHashed ?? 0)} hashed.`,
             );
           }
-          request = queuedScanRequest.current;
-          queuedScanRequest.current = undefined;
+          request = queuedScanRequests.current.shift();
         }
         return latest;
       } catch (reason) {
@@ -1291,7 +1373,8 @@ export function App() {
       checking = true;
       try {
         const result = await desktopBridge.discoverReturnedProjects();
-        if (disposed) return;
+        if (disposed || result.cancelled) return;
+        if (result.primaryChoices) setPrimaryChoices(result.primaryChoices);
         if (
           result.reassociated > 0 ||
           (result.projectsRegistered ?? 0) > 0 ||
@@ -2763,6 +2846,47 @@ export function App() {
       setBusy(false);
     }
   };
+  const visibleFileCount = useMemo(
+    () =>
+      settings.showAttachedAudioSeparately
+        ? filtered.length
+        : filtered.reduce(
+            (count, item) => count + (item.attachedAudioId ? 2 : 1),
+            0,
+          ),
+    [filtered, settings.showAttachedAudioSeparately],
+  );
+  const pendingAction =
+    discoveryStatus.running && discoveryStatus.pendingOnly ? (
+      <button
+        type="button"
+        onClick={() =>
+          void desktopBridge
+            .cancelBackgroundOperation('library-discovery')
+            .catch((reason) => setError(errorText(reason)))
+        }
+      >
+        Cancel verification
+      </button>
+    ) : (
+      <button
+        className="verify-pending"
+        type="button"
+        disabled={busy || verificationProgress != null}
+        title="Check file metadata and hash only stable files without current verification"
+        onClick={async () => {
+          setBusy(true);
+          setError('');
+          try {
+            await runDiscovery(false, true, true);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        Verify pending ({discoveryStatus.pending})
+      </button>
+    );
   const doFullRescan = async () => {
     setBusy(true);
     setError('');
@@ -2796,7 +2920,7 @@ export function App() {
         `Catalogue items: ${catalogue.media.length}`,
         `Last scan: ${discoveryStatus.lastCompletedAt ?? 'never'}`,
         `Scan pending/errors: ${discoveryStatus.pending}/${discoveryStatus.errors}`,
-        `Pending detail: ${discoveryStatus.pendingDetails.stabilizing} stabilizing, ${discoveryStatus.pendingDetails.needsFullVerification} require full verification, ${discoveryStatus.pendingDetails.changedDuringScan} changed during scan`,
+        `Pending detail: ${discoveryStatus.pendingDetails.stabilizing} stabilizing, ${discoveryStatus.pendingDetails.needsFullVerification} await verification or review, ${discoveryStatus.pendingDetails.changedDuringScan} changed during scan`,
         `Jobs: ${JSON.stringify(jobCounts)}`,
         `FFmpeg: ${mediaTools?.ffmpegAvailable ? 'available' : 'unavailable'}`,
         `FFprobe: ${mediaTools?.ffprobeAvailable ? 'available' : 'unavailable'}`,
@@ -3036,6 +3160,35 @@ export function App() {
     } finally {
       if (generation === projectInventoryGeneration.current)
         setProjectInventoryLoading(false);
+    }
+  };
+  const chooseMainProject = async (
+    projectId: string | null,
+    folder: string | null,
+    token: string,
+  ) => {
+    setError('');
+    try {
+      const generation = projectInventoryGeneration.current;
+      const id = await desktopBridge.chooseMainPremiereProject(
+        projectId,
+        folder,
+        token,
+      );
+      if (folder)
+        setPrimaryChoices((groups) =>
+          groups.filter((group) => group.folder !== folder),
+        );
+      setMessage('Main Premiere file saved on this device.');
+      if (projectId && generation === projectInventoryGeneration.current) {
+        setProjectInventory(undefined);
+        await refreshProjectInventory(id);
+      } else if (folder) {
+        await refresh();
+        setProjectUsageEvidence(await desktopBridge.listProjectUsageEvidence());
+      }
+    } catch (reason) {
+      setError(errorText(reason));
     }
   };
   const openProject = (project: ProjectRecord) => {
@@ -4076,6 +4229,36 @@ export function App() {
             )}
           </section>
         )}
+        {(view === 'Library' || view === 'Projects') && activeChoice && (
+          <details className="primary-project-notice">
+            <summary>
+              Choose main Premiere project · {activeChoice.folder}
+              {primaryChoices.length > 1
+                ? ` (${primaryChoices.length} folders)`
+                : ''}
+            </summary>
+            {primaryChoices.length > 1 && (
+              <SearchableComboBox
+                label="Project folder"
+                options={primaryChoices.map(({ folder }) => ({
+                  id: folder,
+                  label: folder,
+                }))}
+                selectedIds={[activeChoice.folder]}
+                onSelectionChange={setChoiceFolder}
+                clearable={false}
+              />
+            )}
+            <MainPremierePicker
+              key={activeChoice.folder}
+              options={activeChoice.options}
+              register
+              onChoose={(token) =>
+                chooseMainProject(null, activeChoice.folder, token)
+              }
+            />
+          </details>
+        )}
         {(message || error) && (
           <section className={`notice ${error ? 'error' : ''}`}>
             <span>{error || message}</span>
@@ -4524,11 +4707,14 @@ export function App() {
                   <fieldset className="settings-subsection pending-verification">
                     <legend>Pending Verification</legend>
                     <p>
-                      Opening this view reads catalogue and filesystem metadata
-                      only. SHA-256 reads start only for the registered files
-                      you select below. Pending does not mean corrupt.
+                      Verify pending checks file metadata and hashes only stable
+                      files without current Deep verification, including newly
+                      discovered files. Unresolved matches stay pending for
+                      review. You can also select individual registered files
+                      below.
                     </p>
                     <div className="scan-actions">
+                      {pendingAction}
                       <label>
                         <input
                           type="checkbox"
@@ -5421,7 +5607,7 @@ export function App() {
                         {discoveryStatus.pendingDetails.stabilizing}{' '}
                         stabilizing,{' '}
                         {discoveryStatus.pendingDetails.needsFullVerification}{' '}
-                        require full verification,{' '}
+                        await verification or review,{' '}
                         {discoveryStatus.pendingDetails.changedDuringScan}{' '}
                         changed during scan) · {discoveryStatus.errors} errors
                       </dd>
@@ -5655,10 +5841,14 @@ export function App() {
           />
         ) : view === 'Library' ? (
           <>
-            <section className="toolbar">
+            <section
+              className="toolbar library-toolbar"
+              aria-label="Library search and filters"
+            >
               <label className="search">
                 <Search size={17} />
                 <input
+                  aria-label="Search Library"
                   ref={librarySearchRef}
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
@@ -5691,23 +5881,27 @@ export function App() {
                   placeholder="Project usage…"
                 />
               </div>
-              <label>
-                Usage category
-                <select
-                  aria-label="Project usage category"
-                  disabled={!usageProjectId}
-                  value={usageCategory}
-                  onChange={(event) =>
-                    setUsageCategory(event.target.value as typeof usageCategory)
-                  }
-                >
-                  <option value="">All project evidence</option>
-                  <option value="none">No known current association</option>
-                  <option value="unverified">Unverified association</option>
-                  <option value="imported">Verified saved-bin import</option>
-                  <option value="timeline">Verified timeline use</option>
-                </select>
-              </label>
+              {usageProjectId && (
+                <label className="usage-category">
+                  Usage category
+                  <select
+                    aria-label="Project usage category"
+                    disabled={!usageProjectId}
+                    value={usageCategory}
+                    onChange={(event) =>
+                      setUsageCategory(
+                        event.target.value as typeof usageCategory,
+                      )
+                    }
+                  >
+                    <option value="">All project evidence</option>
+                    <option value="none">No known current association</option>
+                    <option value="unverified">Unverified association</option>
+                    <option value="imported">Verified saved-bin import</option>
+                    <option value="timeline">Verified timeline use</option>
+                  </select>
+                </label>
+              )}
               <label
                 className="availability-toggle"
                 title="Unavailable means not present on this device; it does not mean safely archived"
@@ -5722,14 +5916,35 @@ export function App() {
                 />
                 Include unavailable
               </label>
-              <button disabled={busy} onClick={doRescan}>
-                <RefreshCw size={15} />
-                {discoveryStatus.running
-                  ? discoveryStatus.totalFiles > 0
-                    ? `Scanning ${discoveryStatus.filesProcessed}/${discoveryStatus.totalFiles}`
-                    : `Scanning · ${discoveryStatus.filesProcessed} processed`
-                  : 'Inventory and reconcile moved files'}
-              </button>
+              <div className="library-scan-actions">
+                <button
+                  disabled={
+                    busy ||
+                    Boolean(
+                      discoveryStatus.running && discoveryStatus.pendingOnly,
+                    )
+                  }
+                  onClick={doRescan}
+                  aria-label={
+                    discoveryStatus.running
+                      ? undefined
+                      : 'Inventory and reconcile moved files'
+                  }
+                  title="Inventory and reconcile moved files"
+                >
+                  <RefreshCw size={15} />
+                  {discoveryStatus.running
+                    ? discoveryStatus.pendingOnly
+                      ? `Verifying · ${size(discoveryStatus.bytesHashed ?? 0)} hashed`
+                      : discoveryStatus.totalFiles > 0
+                        ? `Scanning ${discoveryStatus.filesProcessed}/${discoveryStatus.totalFiles}`
+                        : `Scanning · ${discoveryStatus.filesProcessed} processed`
+                    : 'Rescan'}
+                </button>
+                {(discoveryStatus.pending > 0 ||
+                  (discoveryStatus.running && discoveryStatus.pendingOnly)) &&
+                  pendingAction}
+              </div>
             </section>
             {viewerRecording && (
               <section
@@ -6250,7 +6465,12 @@ export function App() {
                             settings.folderDateDisplay ?? 'original',
                           )}
                     </h2>
-                    <span>{filtered.length} persisted items</span>
+                    <span>
+                      {!settings.showAttachedAudioSeparately &&
+                        `${filtered.length} recording${filtered.length === 1 ? '' : 's'} · `}
+                      {visibleFileCount}{' '}
+                      {visibleFileCount === 1 ? 'file' : 'files'}
+                    </span>
                   </div>
                   <label>
                     <span>Media order</span>
@@ -6524,7 +6744,9 @@ export function App() {
                                 });
                               }}
                             />
-                            <strong>{item.originalFilename}</strong>
+                            <strong title={item.originalFilename}>
+                              {item.originalFilename}
+                            </strong>
                             <small>
                               {duration(item.technical.durationSeconds)}
                             </small>
@@ -6548,7 +6770,12 @@ export function App() {
                                 : 'Stored elsewhere'}
                             </span>
                           )}
-                          <small>{item.relativePath}</small>
+                          <small title={item.relativePath}>
+                            {item.relativePath
+                              .split('/')
+                              .slice(0, -1)
+                              .join(' / ') || 'Master Bin'}
+                          </small>
                           <div className="pills">
                             {logicalTags(item, catalogue.media).map((tag) => (
                               <span className="tag-chip" key={tag}>
@@ -6619,12 +6846,13 @@ export function App() {
                               {item.attachedAudioId ? (
                                 <>
                                   <Volume2 size={12} /> 2 associated files
-                                  ·{' '}
                                 </>
                               ) : item.technical.hasAudio === false ? (
                                 <VolumeX size={12} />
                               ) : null}
-                              {size(item.technical.sizeBytes)} ·{' '}
+                            </span>
+                            <span>{size(item.technical.sizeBytes)}</span>
+                            <span>
                               {item.available
                                 ? 'Available locally'
                                 : 'Synchronizing / unavailable locally'}
@@ -7771,7 +7999,10 @@ export function App() {
                 <div>
                   <span>Main Premiere project</span>
                   <strong>
-                    {projectInventory?.mainPremiereProject ?? 'Not found'}
+                    {projectInventory?.mainPremiereProject ??
+                      (projectInventory?.premiereChoices?.length
+                        ? 'Choose a file'
+                        : 'Not found')}
                   </strong>
                 </div>
                 <div>
@@ -7784,6 +8015,19 @@ export function App() {
                 </div>
               </div>
 
+              {projectInventory?.premiereChoices &&
+                (projectInventory.premiereChoices.length > 1 ||
+                  (!projectInventory.mainPremiereProject &&
+                    projectInventory.premiereChoices.length > 0)) && (
+                  <MainPremierePicker
+                    key={selectedProject.id}
+                    current={projectInventory.mainPremiereProject}
+                    options={projectInventory.premiereChoices}
+                    onChoose={(token) =>
+                      chooseMainProject(selectedProject.id, null, token)
+                    }
+                  />
+                )}
               <div className="project-actions">
                 <button
                   type="button"

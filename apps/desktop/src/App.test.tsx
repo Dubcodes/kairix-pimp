@@ -75,6 +75,7 @@ const mocks = vi.hoisted(() => ({
     ((jobs: import('./bridge').IngestJob[]) => void) | undefined,
   refreshMediaAvailability: vi.fn(),
   discoverReturnedProjects: vi.fn(),
+  chooseMainPremiereProject: vi.fn(),
   listProjectUsageEvidence: vi.fn(),
   rescan: vi.fn(),
   discoveryListener: undefined as
@@ -176,6 +177,7 @@ vi.mock('./bridge', () => ({
     catalogueSignature: mocks.catalogueSignature,
     refreshMediaAvailability: mocks.refreshMediaAvailability,
     discoverReturnedProjects: mocks.discoverReturnedProjects,
+    chooseMainPremiereProject: mocks.chooseMainPremiereProject,
     listProjectUsageEvidence: mocks.listProjectUsageEvidence,
     getSavedProjectIndex: vi.fn(async () => null),
     initializeIngestJobs: mocks.initializeIngestJobs,
@@ -721,6 +723,7 @@ describe('native application integration', () => {
     mocks.catalogueListener = undefined;
     mocks.refreshMediaAvailability.mockReset();
     mocks.refreshMediaAvailability.mockResolvedValue(false);
+    mocks.chooseMainPremiereProject.mockReset().mockResolvedValue('project-a');
     mocks.discoverReturnedProjects.mockReset();
     mocks.discoverReturnedProjects.mockResolvedValue({
       foldersInspected: 0,
@@ -2193,6 +2196,110 @@ describe('native application integration', () => {
     );
   });
 
+  it('verifies the pending set by keyboard without requesting a full scan', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole('button', {
+      name: 'Inventory and reconcile moved files',
+    });
+    act(() =>
+      mocks.discoveryListener?.({
+        running: false,
+        full: false,
+        filesProcessed: 1313,
+        totalFiles: 1313,
+        registered: 0,
+        changed: 0,
+        pending: 39,
+        pendingDetails: {
+          stabilizing: 0,
+          needsFullVerification: 39,
+          changedDuringScan: 0,
+        },
+        errors: 0,
+      }),
+    );
+    mocks.rescan.mockResolvedValueOnce({
+      scanned: 1313,
+      registered: 1,
+      changed: 37,
+      pending: 1,
+      pendingDetails: {
+        stabilizing: 0,
+        needsFullVerification: 1,
+        changedDuringScan: 0,
+      },
+      errors: 0,
+      bytesHashed: 390,
+      full: false,
+      completedAt: '2026-12-26T01:00:00Z',
+    });
+    const verify = screen.getByRole('button', { name: 'Verify pending (39)' });
+    verify.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.rescan).toHaveBeenCalledWith(false, true);
+    expect(mocks.rescan).not.toHaveBeenCalledWith(true);
+    expect(
+      await screen.findByText(
+        /Pending verification complete: .*1 pending .*390 B hashed/,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole('button', { name: 'Verify pending (1)' }),
+    ).toBeEnabled();
+  });
+
+  it('requires an explicit main file and keeps the picker after a stale choice', async () => {
+    mocks.discoverReturnedProjects.mockResolvedValue({
+      reassociated: 0,
+      metadataRestored: 0,
+      conflicts: 0,
+      issues: [],
+      cancelled: false,
+      primaryChoices: [
+        {
+          folder: 'Episode',
+          options: [
+            { fileName: 'Edit.prproj', token: 'original' },
+            { fileName: 'Updated.prproj', token: 'updated' },
+          ],
+        },
+      ],
+    });
+    mocks.chooseMainPremiereProject.mockRejectedValueOnce(
+      new Error('Project file changed'),
+    );
+    const user = userEvent.setup();
+    render(<App />);
+    const summary = await screen.findByText(
+      /Choose main Premiere project .*Episode/,
+    );
+    summary.focus();
+    await user.keyboard('{Enter}');
+    if (!summary.closest('details')?.open) await user.click(summary);
+    const save = screen.getByRole('button', {
+      name: 'Register and set main project',
+    });
+    expect(save).toBeDisabled();
+    await user.type(
+      screen.getByRole('combobox', { name: 'Main Premiere file' }),
+      'Updated',
+    );
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(save).toBeEnabled();
+    save.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.chooseMainPremiereProject).toHaveBeenCalledWith(
+      null,
+      'Episode',
+      'updated',
+    );
+    expect(await screen.findByText(/Project file changed/)).toBeVisible();
+    await user.click(save);
+    expect(await screen.findByText(/Main Premiere file saved/)).toBeVisible();
+    expect(summary).not.toBeInTheDocument();
+  });
+
   it('runs an explicit manual rescan from the real library', async () => {
     mocks.rescan.mockResolvedValue({
       scanned: 3,
@@ -2218,7 +2325,7 @@ describe('native application integration', () => {
     expect(mocks.rescan).toHaveBeenCalledWith(false);
     expect(
       await screen.findByText(
-        'Scan complete: 2 registered, 0 relocated, 0 evidence updates, 1 pending (0 stabilizing, 1 require targeted content verification, 0 changed during scan), 0 errors · 0 B hashed.',
+        'Scan complete: 2 registered, 0 relocated, 0 evidence updates, 1 pending (0 stabilizing, 1 awaiting verification or review, 0 changed during scan), 0 errors · 0 B hashed.',
       ),
     ).toBeVisible();
   });
@@ -3372,6 +3479,7 @@ describe('native application integration', () => {
     expect(await screen.findByText('DJI_0001.MP4')).toBeVisible();
     expect(screen.queryByRole('option', { name: /dji_0001.wav/i })).toBeNull();
     expect(screen.getByText(/2 associated files/)).toBeVisible();
+    expect(screen.getByText('1 recording · 2 files')).toBeVisible();
     expect(screen.getByText('lav')).toBeVisible();
     expect(screen.getByText('Sound Unit')).toBeVisible();
     await user.type(
@@ -4395,6 +4503,65 @@ describe('native application integration', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('switches the main file on a registered project without registering it again', async () => {
+    mocks.catalogue = {
+      ...mocks.catalogue,
+      projects: [
+        {
+          id: 'project-a',
+          name: 'Studio',
+          workingDirectory: '.',
+          notes: '',
+          tags: [],
+          mediaIds: [],
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    };
+    const inventory = {
+      projectId: 'project-a',
+      rootPath: 'C:\\Projects\\Studio',
+      itemCount: 2,
+      sizeBytes: 10,
+      scannedAt: '2026-12-20T00:00:00Z',
+      items: [],
+      premiereChoices: [
+        { fileName: 'Main.prproj', token: 'first' },
+        { fileName: 'Second.prproj', token: 'second' },
+      ],
+    };
+    mocks.inventoryProject
+      .mockResolvedValueOnce({
+        ...inventory,
+        mainPremiereProject: 'Main.prproj',
+      })
+      .mockResolvedValue({
+        ...inventory,
+        mainPremiereProject: 'Second.prproj',
+      });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Projects' }));
+    await user.click(
+      screen.getByRole('button', { name: /Studio.*0 assigned/ }),
+    );
+    await user.click(
+      await screen.findByRole('combobox', { name: 'Main Premiere file' }),
+    );
+    await user.click(screen.getByRole('option', { name: 'Second.prproj' }));
+    const save = screen.getByRole('button', { name: 'Set main project' });
+    save.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.chooseMainPremiereProject).toHaveBeenCalledWith(
+      'project-a',
+      null,
+      'second',
+    );
+    expect(
+      await screen.findByText('Second.prproj', { selector: 'strong' }),
+    ).toBeVisible();
   });
 
   it('surfaces returned-project discovery issues concisely', async () => {

@@ -102,7 +102,16 @@ export interface NativeDragThreshold {
   vertical: number;
 }
 
+export interface PremiereChoice {
+  fileName: string;
+  token: string;
+}
+export interface PremiereChoiceGroup {
+  folder: string;
+  options: PremiereChoice[];
+}
 export interface ReturnedProjectDiscoveryResult {
+  primaryChoices?: PremiereChoiceGroup[];
   foldersInspected: number;
   manifestsFound: number;
   primaryProjectsFound?: number;
@@ -239,7 +248,8 @@ export interface ProjectInventory {
   rootPath: string;
   itemCount: number;
   sizeBytes: number;
-  mainPremiereProject?: string;
+  mainPremiereProject?: string | null;
+  premiereChoices?: PremiereChoice[];
   scannedAt: string;
   items: ProjectAsset[];
   premiereIndex?: {
@@ -485,6 +495,7 @@ export interface PendingDiscoveryCounts {
   changedDuringScan: number;
 }
 export interface DiscoveryStatus {
+  pendingOnly?: boolean;
   running: boolean;
   full: boolean;
   filesProcessed: number;
@@ -1101,7 +1112,18 @@ export const desktopBridge = {
     invoke<void>('open_project_folder', { projectId }),
   revealProjectAsset: (projectId: string, relativePath: string) =>
     invoke<void>('reveal_project_asset', { projectId, relativePath }),
-  rescan: (full = false) => invoke<RescanResult>('rescan', { full }),
+  rescan: (full = false, pendingOnly = false) =>
+    invoke<RescanResult>('rescan', { full, pendingOnly }),
+  chooseMainPremiereProject: (
+    projectId: string | null,
+    folder: string | null,
+    choiceId: string,
+  ) =>
+    invoke<string>('choose_main_premiere_project', {
+      projectId,
+      folder,
+      choiceId,
+    }),
   getDiscoveryStatus: () => invoke<DiscoveryStatus>('get_discovery_status'),
   getResourceGovernorStatus: () =>
     invoke<ResourceGovernorStatus>('get_resource_governor_status'),

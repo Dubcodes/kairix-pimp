@@ -4,13 +4,13 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Source `0.6.2` Development extends saved-reference matching, fixes signed asset naming and updates the development dependency lockfile. Use [GitHub Releases](https://github.com/Dubcodes/kairix-pimp/releases) for the published builds.
+Source `0.6.3` Development adds pending-only verification, per-device main Premiere file selection and a more compact Library. Native tests exercise the selection rule with 39 pending entries among 1,313 synthetic entries. Actual pending counts depend on local snapshots, synchronization and unresolved identities. Installed acceptance remains open. Use [GitHub Releases](https://github.com/Dubcodes/kairix-pimp/releases) for the published builds.
 
 The 0.6.2 application and both unsigned installers built locally. Product and version checks passed for the application, NSIS Setup and MSI. Each installer check rejected a renamed 0.4.0 package. The published 0.6.1 updater passed SHA-256, signature and signed-version checks with the repository public key. The same payload failed the 0.6.2 version check as required. These local checks do not establish channel publication or a successful installed upgrade.
 
 The 0.6.1 checkpoint adds metadata-first background relocation reconciliation for uniquely plausible missing identities, while optional full integrity verification remains separate. Targeted reads use the volume governor, retain protected-handle and commit-time scope/continuity safeguards, and report actual bytes hashed. Manual scans queue behind an active scan instead of disappearing, and relocation-only results refresh the frontend catalogue. Manual review now shows the exact searched destination and narrow-scope guidance.
 
-Working Projects discovery recognizes one stable top-level primary `.prproj` in a new project folder. Autosave, recovery, preview and generated paths are excluded. Multiple primary files require review. While the app is open, an independent 60-second poll indexes eligible saved projects in bounded passes and refreshes Library usage and the open Projects workspace. Unchanged snapshots are reused.
+Working Projects discovery recognizes one stable top-level primary `.prproj` in a new project folder. Autosave, recovery, preview and generated paths are excluded. Multiple primary files require a choice in Library or Projects. An absent chosen file requires another explicit choice. While the app is open, an independent 60-second poll indexes eligible saved projects in bounded passes and refreshes Library usage and the open Projects workspace. Unchanged snapshots are reused.
 
 Current identity-matched Premiere import evidence establishes project membership independently of timeline coverage. Manual assignments, current imports, timeline use and historical evidence remain distinct. Missing saved paths can resolve across successive verified catalogue relocations to the current path. References distinguish Master Bin, project-local, external shared, missing and unclassified locations. Numeric pseudo-paths remain unclassified.
 

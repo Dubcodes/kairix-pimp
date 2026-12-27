@@ -323,6 +323,8 @@ struct DeviceSettings {
     #[serde(default)]
     project_paths: HashMap<String, String>,
     #[serde(default)]
+    main_premiere_files: HashMap<String, String>,
+    #[serde(default)]
     start_with_windows: bool,
     #[serde(default = "default_true")]
     close_to_tray: bool,
@@ -426,6 +428,8 @@ struct ProjectInventory {
     item_count: usize,
     size_bytes: u64,
     main_premiere_project: Option<String>,
+    #[serde(default)]
+    premiere_choices: Vec<PremiereChoice>,
     scanned_at: String,
     items: Vec<ProjectAsset>,
     #[serde(default)]
@@ -646,6 +650,7 @@ impl Default for DeviceSettings {
             date_folder_pattern: "yyyymmdd".into(),
             initialized_catalogue_path: String::new(),
             project_paths: HashMap::new(),
+            main_premiere_files: HashMap::new(),
             start_with_windows: false,
             close_to_tray: true,
             startup_page: default_startup_page(),
@@ -1158,6 +1163,10 @@ impl PendingDiscoveryCounts {
 struct DiscoveryStatus {
     running: bool,
     full: bool,
+    #[serde(default)]
+    pending_only: bool,
+    #[serde(skip)]
+    previous_pending: Option<PendingDiscoveryCounts>,
     files_processed: usize,
     total_files: usize,
     registered: usize,
@@ -4117,6 +4126,7 @@ fn save_settings(
     let current = load_settings_file(&app)?;
     settings.device_id = preserve_device_identity(&current.device_id, &settings.device_id)?;
     settings.project_paths = current.project_paths.clone();
+    settings.main_premiere_files = current.main_premiere_files.clone();
     // External registrations are native verification evidence, not a webview
     // preference. Only the verified-registration command may replace them.
     settings.external_storage_registrations = current.external_storage_registrations.clone();
@@ -5733,6 +5743,8 @@ fn list_background_operations(
             kind: "library-scan".into(),
             title: if discovery.full {
                 "Full Library integrity verification".into()
+            } else if discovery.pending_only {
+                "Verify pending Library files".into()
             } else {
                 "Library scan".into()
             },
@@ -5741,7 +5753,7 @@ fn list_background_operations(
             current_item: None,
             completed_items: discovery.files_processed,
             total_items: Some(discovery.total_files),
-            bytes_completed: 0,
+            bytes_completed: discovery.bytes_hashed,
             bytes_total: None,
             counts: OperationCounts {
                 new_files: discovery.registered,
@@ -9748,6 +9760,8 @@ struct ReturnedProjectDiscoveryResult {
     #[serde(default)]
     primary_projects_found: usize,
     #[serde(default)]
+    primary_choices: Vec<PremiereChoiceGroup>,
+    #[serde(default)]
     projects_registered: usize,
     reassociated: usize,
     metadata_restored: usize,
@@ -9807,6 +9821,87 @@ fn restoration_patch_events(
     events
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PremiereChoice {
+    file_name: String,
+    token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct PremiereChoiceGroup {
+    folder: String,
+    options: Vec<PremiereChoice>,
+}
+
+fn premiere_choices(directory: &Path) -> Result<Vec<PremiereChoice>, String> {
+    let directory = directory
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    project_discovery::primary_names(&directory)?
+        .into_iter()
+        .map(|file_name| {
+            let path = fs_safe::resolve_existing(&directory, &file_name)?;
+            if path.parent() != Some(directory.as_path())
+                || path.file_name() != Some(file_name.as_ref())
+            {
+                return Err("Project file no longer belongs directly to this folder".into());
+            }
+            let snapshot = premiere_index::source_snapshot(
+                &File::open(&path).map_err(|error| error.to_string())?,
+            )?;
+            let token = format!(
+                "{:x}",
+                Sha256::digest(format!("{}\0{snapshot}", path.display()))
+            );
+            Ok(PremiereChoice { file_name, token })
+        })
+        .collect()
+}
+
+fn validate_premiere_choice(
+    directory: &Path,
+    token: &str,
+    registering: bool,
+) -> Result<String, String> {
+    let choices = premiere_choices(directory)?;
+    if registering && choices.len() < 2 {
+        return Err("Project folder changed. Refresh discovery.".into());
+    }
+    choices
+        .into_iter()
+        .find(|choice| choice.token == token)
+        .map(|choice| choice.file_name)
+        .ok_or_else(|| "Project file changed or disappeared. Refresh and choose again.".into())
+}
+
+fn selected_primary(names: &[String], preferred: Option<&str>) -> Option<String> {
+    match preferred {
+        Some(name) => names
+            .iter()
+            .find(|candidate| candidate.as_str() == name)
+            .cloned(),
+        None if names.len() == 1 => Some(names[0].clone()),
+        _ => None,
+    }
+}
+
+fn main_premiere_file(
+    settings: &DeviceSettings,
+    project_id: &str,
+    directory: &Path,
+) -> Option<String> {
+    let names = project_discovery::primary_names(directory).ok()?;
+    selected_primary(
+        &names,
+        settings
+            .main_premiere_files
+            .get(project_id)
+            .map(String::as_str),
+    )
+}
+
 fn premiere_index_snapshot_is_current(
     settings: &DeviceSettings,
     project_id: &str,
@@ -9821,6 +9916,11 @@ fn premiere_index_snapshot_is_current(
     let Ok(directory) = resolve_known_project_directory(settings, project_id) else {
         return false;
     };
+    if main_premiere_file(settings, project_id, &directory).as_deref()
+        != Some(index.source_relative_path.as_str())
+    {
+        return false;
+    }
     let Ok(path) = fs_safe::resolve_existing(&directory, &index.source_relative_path) else {
         return false;
     };
@@ -9853,7 +9953,11 @@ fn refresh_changed_premiere_indexes(
         .project_index_cancelled
         .store(false, Ordering::Release);
     let cancelled = || state.project_index_cancelled.load(Ordering::Acquire);
-    if load_settings_file(app)?.background_processing_paused {
+    let latest_settings = load_settings_file(app)?;
+    if latest_settings.background_processing_paused
+        || latest_settings.main_premiere_files != settings.main_premiere_files
+        || latest_settings.project_paths != settings.project_paths
+    {
         return Ok(0);
     }
     let mut refreshed = 0;
@@ -9873,13 +9977,9 @@ fn refresh_changed_premiere_indexes(
         }) {
             continue;
         }
-        let source_relative_path = if let Some(previous) = &previous {
-            previous.source_relative_path.clone()
-        } else {
-            let Ok(Some(primary)) = project_discovery::primary_project_in(&directory) else {
-                continue;
-            };
-            primary
+        let Some(source_relative_path) = main_premiere_file(settings, &project.id, &directory)
+        else {
+            continue;
         };
         let Ok(source) = fs_safe::resolve_existing(&directory, &source_relative_path) else {
             continue;
@@ -9923,7 +10023,10 @@ fn refresh_changed_premiere_indexes(
             continue;
         };
         volume_permit.add_bytes_for(&volume_id, source_size.saturating_mul(2), 0);
-        if let Some(previous) = &previous {
+        if let Some(previous) = previous
+            .as_ref()
+            .filter(|previous| previous.source_relative_path == source_relative_path)
+        {
             premiere_index::carry_forward_historical_evidence(&mut index, previous);
         }
         associate_premiere_media(&mut index, &directory, settings, catalogue);
@@ -9987,7 +10090,7 @@ async fn get_saved_project_index(
         let settings = load_settings_file(&app)?;
         let directory = resolve_known_project_directory(&settings, &project_id)?;
         let mut index: PremiereProjectIndex = read_json(&premiere_index_path(&app, &project_id)?)?;
-        if index.source_relative_path.is_empty() {
+        if index.source_relative_path.is_empty() || settings.main_premiere_files.get(&project_id).is_some_and(|name|name!=&index.source_relative_path) {
             return Ok(None);
         }
         if !premiere_index_snapshot_is_current(&settings, &project_id, &index) {
@@ -10238,6 +10341,26 @@ async fn discover_returned_projects(
             result.folders_inspected = scan.folders_inspected;
             result.manifests_found = scan.candidates.len();
             result.primary_projects_found = scan.primary_projects.len();
+            for directory in &scan.ambiguous_directories {
+                let Some(folder) = directory.file_name().and_then(|name| name.to_str()) else {
+                    result
+                        .issues
+                        .push("Cannot represent the project folder name".into());
+                    continue;
+                };
+                match premiere_choices(directory) {
+                    Ok(options) if options.len() > 1 => {
+                        result.primary_choices.push(PremiereChoiceGroup {
+                            folder: folder.to_string(),
+                            options,
+                        })
+                    }
+                    Ok(_) => (),
+                    Err(error) => result
+                        .issues
+                        .push(format!("Cannot list project files for {folder}: {error}")),
+                }
+            }
             result.issues.extend(scan.issues);
             result.conflicts += validation_issues.len();
             result.issues.extend(validation_issues);
@@ -10650,11 +10773,92 @@ fn update_project(
     Ok(next)
 }
 #[tauri::command]
+async fn choose_main_premiere_project(
+    app: AppHandle,
+    project_id: Option<String>,
+    folder: Option<String>,
+    choice_id: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<NativeState>();
+        save_main_premiere_choice(app.clone(), state, project_id, folder, choice_id)
+    })
+    .await
+    .map_err(|error| format!("Project selection worker failed: {error}"))?
+}
+
+fn save_main_premiere_choice(
+    app: AppHandle,
+    state: State<NativeState>,
+    project_id: Option<String>,
+    folder: Option<String>,
+    choice_id: String,
+) -> Result<String, String> {
+    match (project_id, folder) {
+        (None, Some(folder)) => {
+            if Path::new(&folder)
+                .file_name()
+                .and_then(|value| value.to_str())
+                != Some(folder.as_str())
+                || project_discovery::excluded_project_component(&folder)
+            {
+                return Err("Choose a direct Working Projects folder".into());
+            }
+            create_project_with_choice(app, state, folder.clone(), folder, Some(choice_id))
+                .map(|project| project.id)
+        }
+        (Some(id), None) => {
+            let _manifest = state.project_manifest_write.lock().unwrap();
+            let _index = state.project_index_write.lock().unwrap();
+            let mut settings = load_settings_file(&app)?;
+            if !load_catalogue_file(&settings)?
+                .projects
+                .iter()
+                .any(|project| project.id == id)
+            {
+                return Err("Unknown project".into());
+            }
+            let directory = resolve_known_project_directory(&settings, &id)?;
+            let manifest = directory.join(".pimp-project.json");
+            match fs::symlink_metadata(&manifest) {
+                Ok(metadata)
+                    if metadata.is_file()
+                        && fs_safe::resolve_existing(&directory, ".pimp-project.json")?
+                            == manifest =>
+                {
+                    if project_manifest_identity(&read_json::<serde_json::Value>(&manifest)?)? != id
+                    {
+                        return Err("Project identity changed. Refresh discovery.".into());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err("Project manifest cannot be verified. Refresh discovery.".into()),
+            }
+            let file_name = validate_premiere_choice(&directory, &choice_id, false)?;
+            settings.main_premiere_files.insert(id.clone(), file_name);
+            write_json_if_changed(&settings_path(&app)?, &settings)?;
+            Ok(id)
+        }
+        _ => Err("Choose one discovered folder or registered project".into()),
+    }
+}
+
+#[tauri::command]
 fn create_project(
     app: AppHandle,
     state: State<NativeState>,
     name: String,
     working_directory: String,
+) -> Result<ProjectRecord, String> {
+    create_project_with_choice(app, state, name, working_directory, None)
+}
+
+fn create_project_with_choice(
+    app: AppHandle,
+    state: State<NativeState>,
+    name: String,
+    working_directory: String,
+    choice_id: Option<String>,
 ) -> Result<ProjectRecord, String> {
     if name.trim().is_empty() {
         return Err("Project name is required".into());
@@ -10667,8 +10871,18 @@ fn create_project(
     let directory = fs_safe::resolve_project_directory(
         Path::new(&settings.working_projects_path),
         Path::new(&working_directory),
-        true,
+        choice_id.is_none(),
     )?;
+    if choice_id.is_some() {
+        let root = Path::new(&settings.working_projects_path)
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if directory != root.join(&working_directory)
+            || !matches!(fs::symlink_metadata(directory.join(".pimp-project.json")),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Err("Project folder or manifest changed. Refresh discovery.".into());
+        }
+    }
     let catalogue = {
         let _catalogue_guard = state.catalogue_write.lock().unwrap();
         load_catalogue_file(&settings)?
@@ -10712,6 +10926,12 @@ fn create_project(
         .iter()
         .any(|existing| existing.id == project.id);
     let settings_file = settings_path(&app)?;
+    if let Some(token) = choice_id {
+        let file_name = validate_premiere_choice(&directory, &token, true)?;
+        settings
+            .main_premiere_files
+            .insert(project.id.clone(), file_name);
+    }
     commit_project_creation_with(
         &sync_path,
         &settings_file,
@@ -10835,15 +11055,15 @@ fn project_asset_category(relative_path: &Path) -> String {
 
 fn inventory_project_directory(
     project_id: &str,
-    project_name: &str,
+    preferred: Option<&str>,
     directory: &Path,
 ) -> Result<ProjectInventory, String> {
-    inventory_project_directory_with_limits(project_id, project_name, directory, 100_000, 64)
+    inventory_project_directory_with_limits(project_id, preferred, directory, 100_000, 64)
 }
 
 fn inventory_project_directory_with_limits(
     project_id: &str,
-    project_name: &str,
+    preferred: Option<&str>,
     directory: &Path,
     max_entries: usize,
     max_depth: usize,
@@ -10883,22 +11103,12 @@ fn inventory_project_directory_with_limits(
         });
     }
     items.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    let normalized_name = project_name.trim().to_lowercase();
-    let main_premiere_project = items
+    let premiere_choices = premiere_choices(directory)?;
+    let names = premiere_choices
         .iter()
-        .filter(|item| item.category == "premiere-project")
-        .min_by_key(|item| {
-            let stem_matches = Path::new(&item.name)
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.to_lowercase() == normalized_name);
-            (
-                !stem_matches,
-                item.relative_path.matches('/').count(),
-                item.relative_path.clone(),
-            )
-        })
-        .map(|item| item.relative_path.clone());
+        .map(|choice| choice.file_name.clone())
+        .collect::<Vec<_>>();
+    let main_premiere_project = selected_primary(&names, preferred);
     let size_bytes = items.iter().try_fold(0_u64, |total, item| {
         total
             .checked_add(item.size_bytes)
@@ -10910,6 +11120,7 @@ fn inventory_project_directory_with_limits(
         item_count: items.len(),
         size_bytes,
         main_premiere_project,
+        premiere_choices,
         scanned_at: Utc::now().to_rfc3339(),
         items,
         premiere_index: None,
@@ -11068,9 +11279,13 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
         let task_project_id = project_id.clone();
         let task_operation_id = operation_id.clone();
         let task_app = app.clone();
+        let preferred = settings.main_premiere_files.get(&project_id).cloned();
         let (mut inventory, parsed_index) = tauri::async_runtime::spawn_blocking(move || {
-            let inventory =
-                inventory_project_directory(&task_project_id, &project_name, &task_directory)?;
+            let inventory = inventory_project_directory(
+                &task_project_id,
+                preferred.as_deref(),
+                &task_directory,
+            )?;
             update_project_inventory_operation(
                 &task_app.state::<NativeState>(),
                 &task_operation_id,
@@ -11106,12 +11321,18 @@ async fn inventory_project(app: AppHandle, project_id: String) -> Result<Project
                 Ok(mut index) => {
                     let native_state = app.state::<NativeState>();
                     let _index_guard = native_state.project_index_write.lock().unwrap();
+                    let latest = load_settings_file(&app)?;
+                    if !premiere_index_snapshot_is_current(&latest, &project_id, &index) {
+                        return Err("Main Premiere project changed. Refresh inventory.".into());
+                    }
                     let path = premiere_index_path(&app, &project_id)?;
                     if path.is_file() {
                         if let Ok(previous) = read_json::<PremiereProjectIndex>(&path) {
-                            premiere_index::carry_forward_historical_evidence(
-                                &mut index, &previous,
-                            );
+                            if previous.source_relative_path == relative {
+                                premiere_index::carry_forward_historical_evidence(
+                                    &mut index, &previous,
+                                );
+                            }
                         }
                     }
                     associate_premiere_media(&mut index, &directory, &settings, &catalogue);
@@ -11407,7 +11628,14 @@ fn finalization_report_for_project(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
-    let inventory = inventory_project_directory(&project.id, &project.name, directory)?;
+    let inventory = inventory_project_directory(
+        &project.id,
+        settings
+            .main_premiere_files
+            .get(&project.id)
+            .map(String::as_str),
+        directory,
+    )?;
     let candidates = inventory
         .items
         .iter()
@@ -12100,6 +12328,13 @@ fn publish_discovery_status(app: &AppHandle, state: &NativeState, status: &Disco
     let _ = app.emit("discovery-progress", status);
 }
 
+fn restore_pending_after_interruption(status: &mut DiscoveryStatus) {
+    if let Some(previous) = status.previous_pending.take() {
+        status.pending = previous.total();
+        status.pending_details = previous;
+    }
+}
+
 fn fail_discovery_scan(
     app: &AppHandle,
     state: &NativeState,
@@ -12107,6 +12342,7 @@ fn fail_discovery_scan(
     error: String,
 ) -> String {
     status.running = false;
+    restore_pending_after_interruption(status);
     status.errors += 1;
     publish_discovery_status(app, state, status);
     diagnostic_log(app, "ERROR", "library-scan", &error);
@@ -12120,6 +12356,7 @@ fn cancel_discovery_scan(
     detail: String,
 ) -> String {
     status.running = false;
+    restore_pending_after_interruption(status);
     publish_discovery_status(app, state, status);
     diagnostic_log(app, "INFO", "library-scan", &detail);
     detail
@@ -12265,19 +12502,85 @@ fn log_playback_event(app: AppHandle, event: String, detail: String) {
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Quick,
+    Pending,
+    Full,
+}
+
+impl ScanMode {
+    fn skip_current(
+        self,
+        item: &MediaItem,
+        device_id: &str,
+        snapshot: &fs_safe::FileSnapshot,
+    ) -> bool {
+        self != Self::Full && has_verified_snapshot(item, device_id, snapshot)
+    }
+}
+
+fn register_discovered_media(
+    candidate: &VerifiedDiscoveryCandidate,
+    device_id: &str,
+    capture: Option<String>,
+    provenance: String,
+) -> Result<MediaItem, String> {
+    let mut item = new_media(
+        &candidate.path,
+        candidate.relative_path.clone(),
+        None,
+        candidate.sha256.clone(),
+        capture,
+        provenance,
+        false,
+    )?;
+    // Registration and its first local observation must survive the same append.
+    item.integrity_by_device.insert(
+        device_id.into(),
+        catalogue::IntegrityEvidence {
+            observed_size: candidate.continuity.length,
+            observed_modified_millis: candidate
+                .continuity
+                .modified_millis
+                .map(|value| value as u64),
+            observed_sha256: Some(candidate.sha256.clone()),
+            needs_review: false,
+            observed_at: Some(Utc::now().to_rfc3339()),
+            verification_method: Some("deep".into()),
+        },
+    );
+    Ok(item)
+}
+
 #[tauri::command]
-async fn rescan(app: AppHandle, full: Option<bool>) -> Result<RescanResult, String> {
-    let full = full.unwrap_or(false);
+async fn rescan(
+    app: AppHandle,
+    full: Option<bool>,
+    pending_only: Option<bool>,
+) -> Result<RescanResult, String> {
+    let mode = match (full.unwrap_or(false), pending_only.unwrap_or(false)) {
+        (true, true) => return Err("Choose either pending files or the full Library".into()),
+        (true, false) => ScanMode::Full,
+        (false, true) => ScanMode::Pending,
+        _ => ScanMode::Quick,
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<NativeState>();
         let _operation = begin_critical_operation(&state.operations, "library scan")?;
-        run_rescan(&app, &state, full)
+        run_rescan(&app, &state, mode)
     })
     .await
     .map_err(|error| format!("Library scan worker failed: {error}"))?
 }
 
-fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<RescanResult, String> {
+fn run_rescan(
+    app: &AppHandle,
+    state: &NativeState,
+    mode: ScanMode,
+) -> Result<RescanResult, String> {
+    let full = mode == ScanMode::Full;
+    let explicit = mode != ScanMode::Quick;
     let settings = load_settings_file(&app)?;
     configure_volume_governor(state, &settings);
     let master = PathBuf::from(&settings.master_bin_path);
@@ -12290,11 +12593,11 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     let mut status = DiscoveryStatus {
         running: true,
         full,
+        pending_only: mode == ScanMode::Pending,
         started_at: Some(started_at),
         ..load_discovery_status(app, state)?
     };
-    status.running = true;
-    status.full = full;
+    status.previous_pending = status.pending_only.then(|| status.pending_details.clone());
     status.files_processed = 0;
     status.total_files = 0;
     status.registered = 0;
@@ -12312,7 +12615,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         .iter()
         .map(|item| (item.relative_path.to_ascii_lowercase(), item.clone()))
         .collect();
-    let missing_sizes = if full {
+    let missing_sizes = if explicit {
         HashSet::new()
     } else {
         relocation_missing_sizes(&master, &catalogue)
@@ -12327,6 +12630,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     let mut events = Vec::new();
     let mut verified_paths = Vec::new();
     let mut verified_candidates = Vec::new();
+    let mut pending_reads = Vec::new();
     let mut relocation_search_paths = HashMap::new();
     let mut relocation_search_scope_complete = true;
     let mut result = RescanResult {
@@ -12377,12 +12681,11 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         let targeted_relocation =
             !known.contains_key(&path_key) && missing_sizes.contains(&snapshot.length);
         if let Some(item) = known.get(&path_key) {
-            let verified_snapshot = has_verified_snapshot(item, &settings.device_id, &snapshot);
-            if !full && verified_snapshot {
+            if mode.skip_current(item, &settings.device_id, &snapshot) {
                 observations.verified(&relative);
                 continue;
             }
-            if !verified_snapshot
+            if !has_verified_snapshot(item, &settings.device_id, &snapshot)
                 && discovery::Decision::Wait == observations.observe(&relative, &snapshot, now)
             {
                 result.pending_details.stabilizing += 1;
@@ -12392,18 +12695,26 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                 continue;
             }
         } else if discovery::Decision::Wait == observations.observe(&relative, &snapshot, now) {
-            relocation_search_scope_complete &= !full && !targeted_relocation;
+            relocation_search_scope_complete &= !explicit && !targeted_relocation;
             result.pending_details.stabilizing += 1;
             result.pending = result.pending_details.total();
             status.pending = result.pending;
             status.pending_details = result.pending_details.clone();
             continue;
         }
-        if (!full && !targeted_relocation)
+        if mode == ScanMode::Pending
+            && known.contains_key(&path_key)
+            && pending_reads.len() >= MAX_AUTOMATIC_RELOCATION_CANDIDATES
+        {
+            result.pending_details.needs_full_verification += 1;
+            result.pending = result.pending_details.total();
+            continue;
+        }
+        if (!explicit && !targeted_relocation)
             || (!known.contains_key(&path_key)
                 && verified_candidates.len() >= MAX_AUTOMATIC_RELOCATION_CANDIDATES)
         {
-            if full || targeted_relocation {
+            if explicit || targeted_relocation {
                 relocation_search_scope_complete = false;
             }
             result.pending_details.needs_full_verification += 1;
@@ -12412,6 +12723,13 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             status.pending_details = result.pending_details.clone();
             continue;
         }
+        let Ok(canonical) = fs_safe::resolve_existing(&master, &relative) else {
+            relocation_search_scope_complete = false;
+            result.errors += 1;
+            status.errors = result.errors;
+            continue;
+        };
+        let path = canonical.as_path();
         let volume_id = match volume_resource_id(path) {
             Ok(volume_id) => volume_id,
             Err(_) => {
@@ -12424,12 +12742,12 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         let mut volume_permit = match state.volume_governor.acquire(
             resource_governor::Request::new(
                 format!("Library verification: {relative}"),
-                if full {
+                if explicit {
                     resource_governor::PRIORITY_EXPLICIT_SCAN
                 } else {
                     resource_governor::PRIORITY_MAINTENANCE
                 },
-                !full,
+                !explicit,
                 vec![resource_governor::VolumeNeed::read(volume_id.clone())],
             ),
             || state.discovery_cancelled.load(Ordering::Acquire),
@@ -12485,10 +12803,16 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             continue;
         }
         if let Some(item) = known.get(&path_key) {
+            if !hash.eq_ignore_ascii_case(&item.sha256) {
+                result.pending_details.needs_full_verification += 1;
+            }
             if let Some(event) =
                 evidence_observation_event(item, &settings.device_id, &snapshot, hash.clone())
             {
                 events.push(event);
+            }
+            if mode == ScanMode::Pending {
+                pending_reads.push((item, hash_evidence, protected_handle));
             }
         } else {
             if verified_candidates.len() < MAX_AUTOMATIC_RELOCATION_CANDIDATES {
@@ -12516,7 +12840,10 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             }
         }
         verified_paths.push(relative);
-        if result.scanned % 25 == 0 {
+        if result.scanned % 25 == 0
+            || mode == ScanMode::Pending
+                && (pending_reads.len() + verified_candidates.len()) % 5 == 0
+        {
             publish_discovery_status(&app, &state, &status);
         }
     }
@@ -12591,7 +12918,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             {
                 continue;
             }
-            if !full {
+            if !explicit {
                 result.pending_details.needs_full_verification += 1;
                 result.pending = result.pending_details.total();
                 continue;
@@ -12604,14 +12931,11 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
                         continue;
                     }
                 };
-            let item = match new_media(
-                &candidate.path,
-                candidate.relative_path.clone(),
-                None,
-                candidate.sha256.clone(),
+            let item = match register_discovered_media(
+                candidate,
+                &settings.device_id,
                 capture,
                 provenance,
-                true,
             ) {
                 Ok(item) => item,
                 Err(_) => {
@@ -12649,7 +12973,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
     }
     let append_catalogue = load_catalogue_file(&settings)
         .map_err(|error| fail_discovery_scan(app, state, &mut status, error))?;
-    let same_target_sizes = full
+    let same_target_sizes = explicit
         || verified_candidates.is_empty()
         || relocation_missing_sizes(&master, &append_catalogue) == missing_sizes;
     let append_plan = prepare_automatic_relocation_commit(
@@ -12676,6 +13000,28 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         ));
     }
     let resolution = &append_plan.resolution;
+    let by_id: HashMap<_, _> = append_catalogue
+        .media
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+    for (item, evidence, handle) in &pending_reads {
+        let still_current = by_id.get(item.id.as_str()).is_some_and(|current| {
+            current.id == item.id
+                && current.sha256 == item.sha256
+                && current.relative_path == item.relative_path
+        });
+        let path_evidence = fs_safe::resolve_existing(&master, &item.relative_path)
+            .and_then(|path| open_protected_read(&path))
+            .and_then(|file| evidence_for_handle(&file));
+        if !still_current
+            || evidence_for_handle(handle).as_ref() != Ok(evidence)
+            || path_evidence.as_ref() != Ok(evidence)
+        {
+            return Err(fail_discovery_scan(app, state, &mut status,
+                "A pending file or its catalogue identity changed. No scan results were saved. Retry pending verification.".into()));
+        }
+    }
     result.relocated = resolution.relocated_paths.len();
     result.pending_details.needs_full_verification += resolution.pending_paths.len();
     result.pending = result.pending_details.total();
@@ -12692,21 +13038,17 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             observed_sha256,
             needs_review,
             verification_method,
-        } => append_catalogue
-            .media
-            .iter()
-            .find(|item| item.id == *media_id)
-            .is_some_and(|item| {
-                !evidence_matches(
-                    item,
-                    &settings.device_id,
-                    *observed_size,
-                    *observed_modified_millis,
-                    observed_sha256.as_deref(),
-                    *needs_review,
-                    verification_method.as_deref().unwrap_or("deep"),
-                )
-            }),
+        } => by_id.get(media_id.as_str()).is_some_and(|item| {
+            !evidence_matches(
+                item,
+                &settings.device_id,
+                *observed_size,
+                *observed_modified_millis,
+                observed_sha256.as_deref(),
+                *needs_review,
+                verification_method.as_deref().unwrap_or("deep"),
+            )
+        }),
         _ => true,
     });
     result.registered = events
@@ -12739,8 +13081,15 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
             std::iter::empty::<(String, Option<String>)>(),
         )?;
     }
+    let registered_paths: HashSet<_> = next
+        .media
+        .iter()
+        .map(|item| item.relative_path.to_ascii_lowercase())
+        .collect();
     for relative in verified_paths {
-        if !resolution.pending_paths.contains(&relative) {
+        if registered_paths.contains(&relative.to_ascii_lowercase())
+            && !resolution.pending_paths.contains(&relative)
+        {
             observations.verified(&relative);
         }
     }
@@ -12748,6 +13097,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         .map_err(|error| fail_discovery_scan(&app, &state, &mut status, error))?;
     result.completed_at = Utc::now().to_rfc3339();
     status.running = false;
+    status.previous_pending = None;
     status.registered = result.registered;
     status.relocated = result.relocated;
     status.changed = result.changed;
@@ -12763,7 +13113,7 @@ fn run_rescan(app: &AppHandle, state: &NativeState, full: bool) -> Result<Rescan
         "library-scan",
         &format!(
             "mode={} scanned={} registered={} relocated={} evidence_updates={} pending={} stabilizing={} needs_full_verification={} changed_during_scan={} errors={} bytes_hashed={}",
-            if full { "full" } else { "quick" },
+            match mode { ScanMode::Full => "full", ScanMode::Pending => "pending", ScanMode::Quick => "quick" },
             result.scanned,
             result.registered,
             result.relocated,
@@ -12874,7 +13224,7 @@ fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationIt
     let known_paths = catalogue
         .media
         .iter()
-        .map(|item| item.relative_path.as_str())
+        .map(|item| item.relative_path.to_ascii_lowercase())
         .collect::<HashSet<_>>();
     let mut items = Vec::with_capacity(catalogue.media.len() + observations.candidates.len());
     for item in &catalogue.media {
@@ -12904,7 +13254,7 @@ fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationIt
     for (relative_path, observation) in observations
         .candidates
         .iter()
-        .filter(|(path, _)| !known_paths.contains(path.as_str()))
+        .filter(|(path, _)| !known_paths.contains(&path.to_ascii_lowercase()))
     {
         let available = fs_safe::resolve_existing(&master, relative_path).is_ok();
         let original_filename = Path::new(relative_path)
@@ -16956,6 +17306,7 @@ pub fn run() {
             update_media,
             update_project,
             create_project,
+            choose_main_premiere_project,
             retry_project_synchronization,
             inventory_project,
             set_project_completion,
@@ -17578,6 +17929,132 @@ mod tests {
             sha256,
             protected_handle: Arc::new(protected_handle),
         }
+    }
+
+    #[test]
+    fn interrupted_pending_verification_retains_the_last_completed_counts() {
+        let mut status = DiscoveryStatus {
+            pending_only: true,
+            previous_pending: Some(PendingDiscoveryCounts {
+                needs_full_verification: 39,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        restore_pending_after_interruption(&mut status);
+        assert_eq!(status.pending, 39);
+        assert_eq!(status.pending_details.needs_full_verification, 39);
+    }
+
+    #[test]
+    fn pending_verification_skips_current_entries_and_registration_survives_replay() {
+        let master = temporary("pending-registration");
+        let path = master.join("clip.MP4");
+        fs::write(&path, b"verified bytes").unwrap();
+        let candidate = verified_discovery_candidate(&master, &path);
+        let item = register_discovered_media(&candidate, "device", None, "unknown".into()).unwrap();
+        let root = master.join(".pimp");
+        catalogue::append(
+            &root,
+            "device",
+            vec![CatalogueEvent::MediaRegistered { media: item }],
+        )
+        .unwrap();
+        let catalogue = catalogue::load(&root).unwrap();
+        let item = &catalogue.media[0];
+        let snapshot = fs_safe::snapshot(&path).unwrap();
+        assert!(ScanMode::Pending.skip_current(item, "device", &snapshot));
+        assert!(ScanMode::Quick.skip_current(item, "device", &snapshot));
+        assert!(!ScanMode::Full.skip_current(item, "device", &snapshot));
+        assert!(!ScanMode::Pending.skip_current(item, "another-device", &snapshot));
+        assert!(
+            evidence_observation_event(item, "device", &snapshot, candidate.sha256.clone())
+                .is_none()
+        );
+        let mut hashes = 0;
+        for position in 0..1313 {
+            let mut entry = item.clone();
+            entry.id = format!("media-{position}");
+            let evidence = entry.integrity_by_device.get_mut("device").unwrap();
+            match position {
+                0..=9 => entry.integrity_by_device.clear(),
+                10..=19 => evidence.verification_method = Some("fast".into()),
+                20..=29 => evidence.observed_size += 1,
+                30..=38 => evidence.needs_review = true,
+                39..=99 => evidence.verification_method = Some("selective-deep".into()),
+                _ => (),
+            }
+            if ScanMode::Pending.skip_current(&entry, "device", &snapshot) {
+                continue;
+            }
+            hashes += 1;
+            assert!(position < 39);
+            assert!(evidence_observation_event(
+                &entry,
+                "device",
+                &snapshot,
+                candidate.sha256.clone()
+            )
+            .is_some());
+        }
+        assert_eq!(hashes, 39);
+        drop(candidate);
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
+    fn premiere_file_choice_is_bound_to_the_folder_and_never_falls_back() {
+        let root = temporary("premiere-main-choice");
+        let directory = root.join("Episode");
+        fs::create_dir_all(directory.join("Auto-Save")).unwrap();
+        for name in [
+            "Episode.prproj",
+            "Updated.PRPROJ",
+            "recovery.prproj",
+            "Auto-Save/Backup.prproj",
+        ] {
+            fs::write(directory.join(name), name).unwrap();
+        }
+        let inventory = inventory_project_directory("episode", None, &directory).unwrap();
+        assert!(inventory.main_premiere_project.is_none());
+        assert_eq!(inventory.premiere_choices.len(), 2);
+        let choice = &inventory.premiere_choices[1];
+        assert_eq!(choice.file_name, "Updated.PRPROJ");
+        let name = validate_premiere_choice(&directory, &choice.token, true).unwrap();
+        assert!(validate_premiere_choice(&root, &choice.token, false).is_err());
+        assert!(validate_premiere_choice(&directory, "../Episode.prproj", false).is_err());
+        let mut settings = DeviceSettings::default();
+        settings
+            .main_premiere_files
+            .insert("episode".into(), name.clone());
+        let settings_file = root.join("settings.json");
+        write_json(&settings_file, &settings).unwrap();
+        let restored: DeviceSettings = read_json(&settings_file).unwrap();
+        assert_eq!(
+            main_premiere_file(&restored, "episode", &directory),
+            Some(name.clone())
+        );
+        assert_eq!(
+            inventory_project_directory("episode", Some(&name), &directory)
+                .unwrap()
+                .main_premiere_project,
+            Some(name.clone())
+        );
+        fs::write(directory.join(&name), b"changed since listing").unwrap();
+        assert!(validate_premiere_choice(&directory, &choice.token, false).is_err());
+        fs::remove_file(directory.join(&name)).unwrap();
+        assert_eq!(main_premiere_file(&restored, "episode", &directory), None);
+        assert_eq!(
+            inventory_project_directory("episode", Some(&name), &directory)
+                .unwrap()
+                .main_premiere_project,
+            None
+        );
+        assert_eq!(
+            fs::read(directory.join("Episode.prproj")).unwrap(),
+            b"Episode.prproj"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -22535,8 +23012,7 @@ mod tests {
             fs::write(directory.join(relative), bytes).unwrap();
         }
 
-        let inventory =
-            inventory_project_directory("project-a", "Simple Vlog 057", &directory).unwrap();
+        let inventory = inventory_project_directory("project-a", None, &directory).unwrap();
         assert_eq!(inventory.item_count, 8);
         assert_eq!(
             inventory.main_premiere_project.as_deref(),
@@ -22570,15 +23046,14 @@ mod tests {
         assert!(inventory.items.iter().any(|item| item.category == "other"));
         assert!(directory.join("Simple Vlog 057.prproj").is_file());
         fs::write(directory.join("assets/video/new-take.mp4"), b"new").unwrap();
-        let refreshed =
-            inventory_project_directory("project-a", "Simple Vlog 057", &directory).unwrap();
+        let refreshed = inventory_project_directory("project-a", None, &directory).unwrap();
         assert_eq!(refreshed.item_count, 9);
         assert!(refreshed
             .items
             .iter()
             .any(|item| item.relative_path == "assets/video/new-take.mp4"));
         fs::remove_dir_all(root).unwrap();
-        assert!(inventory_project_directory("project-a", "Simple Vlog 057", &directory).is_err());
+        assert!(inventory_project_directory("project-a", None, &directory).is_err());
     }
 
     #[test]
@@ -22590,9 +23065,8 @@ mod tests {
             fs::write(directory.join(format!("asset-{index}.mp4")), b"media").unwrap();
         }
 
-        let error =
-            inventory_project_directory_with_limits("project-a", "Budget Test", &directory, 3, 64)
-                .unwrap_err();
+        let error = inventory_project_directory_with_limits("project-a", None, &directory, 3, 64)
+            .unwrap_err();
         assert!(error.contains("stopped after 3 files"));
         assert_eq!(fs::read(directory.join("asset-0.mp4")).unwrap(), b"media");
         fs::remove_dir_all(root).unwrap();

@@ -2,7 +2,7 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Choose the newest numbered Development release for Windows. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-**0.6.2 Development.** PIMP can associate a missing saved Premiere path with the same recording after several verified moves. It preserves the path saved in the project and never edits the Premiere file. This version also corrects the signed update filenames and checks Windows installer identities before publication.
+**0.6.3 Development source.** Use **Verify pending** in the Library to check stable files that still need local verification. PIMP inspects metadata across the Master Bin and skips content reads for current Deep evidence. **Settings → Ingest & Discovery → Pending Verification** shows individual reasons. Ambiguous Premiere folders offer **Choose main Premiere project**. To change a selection, open the folder in **Projects**. The choice stays on this device. The Library shows recordings and their file count separately when audio is grouped.
 
 Kairix PIMP remains a beta and is not declared production-stable. Use disposable or independently backed-up media while installed-app, production-media and real two-device Syncthing acceptance remain incomplete. See [Windows installation](docs/WINDOWS_INSTALLATION.md), [all releases](https://github.com/Dubcodes/kairix-pimp/releases), the [official website](https://www.dubcodesmedia.com/kairix/kairix-pimp), or [report a problem](https://github.com/Dubcodes/kairix-pimp/issues).
 

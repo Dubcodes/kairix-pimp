@@ -66,6 +66,7 @@ pub struct ProjectDiscoveryScan {
     pub folders_inspected: usize,
     pub candidates: Vec<ProjectCandidate>,
     pub primary_projects: Vec<PrimaryProjectCandidate>,
+    pub ambiguous_directories: Vec<PathBuf>,
     pub issues: Vec<String>,
     pub cancelled: bool,
 }
@@ -79,7 +80,7 @@ fn modified_millis(metadata: &fs::Metadata) -> Option<u128> {
         .map(|duration| duration.as_millis())
 }
 
-fn excluded_project_component(name: &str) -> bool {
+pub fn excluded_project_component(name: &str) -> bool {
     let normalized = name.to_ascii_lowercase();
     normalized.contains("auto-save")
         || normalized.contains("autosave")
@@ -95,9 +96,15 @@ pub fn is_primary_project_name(name: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("prproj"))
 }
 
-pub fn primary_project_in(directory: &Path) -> Result<Option<String>, String> {
-    let mut primary = None;
-    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
+pub fn primary_names(directory: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for (offset, entry) in fs::read_dir(directory)
+        .map_err(|error| error.to_string())?
+        .enumerate()
+    {
+        if offset >= MAX_DISCOVERY_ENTRIES {
+            return Err("Project folder exceeds the entry limit".into());
+        }
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_primary_project_name(&name)
@@ -106,13 +113,19 @@ pub fn primary_project_in(directory: &Path) -> Result<Option<String>, String> {
                 .map_err(|error| error.to_string())?
                 .is_file()
         {
-            if primary.is_some() {
-                return Err("Multiple primary Premiere files require explicit review".into());
-            }
-            primary = Some(name);
+            names.push(name);
         }
     }
-    Ok(primary)
+    names.sort();
+    Ok(names)
+}
+
+pub fn primary_project_in(directory: &Path) -> Result<Option<String>, String> {
+    let mut names = primary_names(directory)?;
+    if names.len() > 1 {
+        return Err("Multiple primary Premiere files require explicit review".into());
+    }
+    Ok(names.pop())
 }
 
 pub fn revalidate_primary_candidate(
@@ -362,11 +375,7 @@ pub fn scan_working_projects(
         if candidates.len() == 1 {
             result.primary_projects.push(candidates.remove(0));
         } else {
-            result.issues.push(format!(
-                "{} contains multiple primary Premiere projects ({}); choose or register the intended project explicitly",
-                directory.display(),
-                candidates.iter().map(|candidate| candidate.file_name.as_str()).collect::<Vec<_>>().join(", ")
-            ));
+            result.ambiguous_directories.push(directory);
         }
     }
     result.candidates.sort_by(|left, right| {
@@ -488,10 +497,12 @@ mod tests {
         let scan = scan_working_projects(&root, || false, |_| {}).unwrap();
         assert_eq!(scan.primary_projects.len(), 1);
         assert_eq!(scan.primary_projects[0].file_name, "main.PRPROJ");
-        assert!(scan
-            .issues
-            .iter()
-            .any(|issue| issue.contains("multiple primary")));
+        assert_eq!(scan.ambiguous_directories.len(), 1);
+        assert_eq!(
+            primary_names(&scan.ambiguous_directories[0]).unwrap().len(),
+            2
+        );
+        assert!(primary_project_in(&scan.ambiguous_directories[0]).is_err());
         revalidate_primary_candidate(&scan.authorized_root, &scan.primary_projects[0]).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
