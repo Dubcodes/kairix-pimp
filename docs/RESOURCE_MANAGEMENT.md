@@ -67,3 +67,7 @@ Verify pending enumerates metadata and requests explicit scan admission only for
 ## Collection review
 
 Inventory is bounded to 100,000 files and depth 64. Reject unmatched sizes before opening project media for content verification. Review at most 4,096 eligible candidates, report truncation and use explicit scan admission for new SHA-256 reads. Reuse matching stored evidence only with the corresponding portable and catalogue identity, hash and size plus the project path, file identity and modification snapshot. Recheck matched file snapshots and report successful new media bytes hashed separately from reuse.
+
+## Explicit archive dependency check
+
+Apply the existing inventory and 4,096 candidate limits. A fresh bounded main-file read and eligible media reads use explicit scan admission and cancellation. Report newly hashed media bytes separately from the main project read. Check at most 10,000 saved references and report incomplete coverage at the limit. Do not follow external references or fall back to original media. Access to the catalogue and configured folder metadata is still required.

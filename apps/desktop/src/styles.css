@@ -2767,6 +2767,16 @@ select:disabled {
 .project-finalization-report p {
   margin: 0;
 }
+.archive-check-result {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--accent-strong);
+  background: var(--bg-control);
+}
+.archive-check-result strong {
+  color: var(--text);
+}
 .project-finalization-report .project-summary-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
 }

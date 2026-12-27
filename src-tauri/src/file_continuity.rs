@@ -21,7 +21,9 @@ pub(crate) fn metadata_modified_millis(metadata: &fs::Metadata) -> Option<u128> 
 }
 
 #[cfg(target_os = "windows")]
-fn identity_for_handle(file: &File) -> Result<String, String> {
+fn windows_file_info(
+    file: &File,
+) -> Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION, String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -39,6 +41,12 @@ fn identity_for_handle(file: &File) -> Result<String, String> {
             std::io::Error::last_os_error()
         ));
     }
+    Ok(information)
+}
+
+#[cfg(target_os = "windows")]
+fn identity_for_handle(file: &File) -> Result<String, String> {
+    let information = windows_file_info(file)?;
     Ok(format!(
         "win:{:08x}:{:08x}{:08x}",
         information.dwVolumeSerialNumber, information.nFileIndexHigh, information.nFileIndexLow
@@ -60,6 +68,22 @@ fn identity_for_handle(file: &File) -> Result<String, String> {
         metadata.len(),
         metadata_modified_millis(&metadata).unwrap_or_default()
     ))
+}
+
+pub(crate) fn require_single_link(file: &File) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let single = windows_file_info(file)?.nNumberOfLinks == 1;
+    #[cfg(unix)]
+    let single = {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().map_err(|error| error.to_string())?.nlink() == 1
+    };
+    #[cfg(not(any(target_os = "windows", unix)))]
+    let single = false;
+    if !single {
+        return Err("Cannot confirm a separate file with a single hard link".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn evidence_for_handle(file: &File) -> Result<ContinuityEvidence, String> {

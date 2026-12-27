@@ -208,3 +208,7 @@ The existing scanner accepts Quick, Pending or Full mode. Pending uses the same 
 ## Project review
 
 Projects sends only the stable ID to `review_project_finalization`. The native blocking worker shares the collection matcher with completion. It replays existing events without initializing or migrating a catalogue, reads the selected saved index and returns before any project intent, event or portable write. Only completion requests a persisted index refresh. Project inventory loads the historical report independently of current findings and surfaces invalid report data separately. Review, completion and explicit project recovery share a single worker gate so a new operation cannot reset another operation's cancellation.
+
+## Archive dependency check
+
+The explicit archive option on `review_project_finalization` takes a stable project ID. It shares the review worker, locks, cancellation and post-scan checks. The native host builds an in-memory index using the existing read-only adapter and compares recognized file paths with freshly hashed candidates. It does not update the persisted index or follow saved links to external media. The ordinary review and completion paths retain their previous evidence policy.

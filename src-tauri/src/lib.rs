@@ -1,3 +1,4 @@
+mod archive_check;
 mod backup;
 mod backup_discovery;
 mod catalogue;
@@ -11075,11 +11076,21 @@ fn inventory_project_directory_with_limits(
     cancelled: impl Fn() -> bool,
 ) -> Result<ProjectInventory, String> {
     let mut items = Vec::new();
-    for entry in WalkDir::new(directory).follow_links(false).into_iter() {
+    let mut walk = WalkDir::new(directory).follow_links(false).into_iter();
+    while let Some(entry) = walk.next() {
         if cancelled() {
             return Err("Project review cancelled during inventory".into());
         }
         let entry = entry.map_err(|error| format!("Project inventory failed: {error}"))?;
+        #[cfg(windows)]
+        if entry.file_type().is_dir()
+            && archive_check::is_link(
+                &fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?,
+            )
+        {
+            walk.skip_current_dir();
+            continue;
+        }
         if entry.depth() > max_depth {
             return Err(format!(
                 "Project inventory stopped because the folder hierarchy exceeds {max_depth} levels"
@@ -11676,10 +11687,44 @@ fn preserve_project_derivatives(
     (preserved, issues)
 }
 
+enum ReviewEvidence<'a> {
+    Standard(Option<&'a PortableProjectMetadata>),
+    Archive,
+}
+
+fn fresh_archive_index(
+    state: &NativeState,
+    directory: &Path,
+    name: &str,
+) -> Result<PremiereProjectIndex, String> {
+    let path = archive_check::local_path(directory, name)?.ok_or("Main project disappeared")?;
+    let volume_id = volume_resource_id(&path)?;
+    let cancelled = || state.project_finalization_cancelled.load(Ordering::Acquire);
+    let mut permit = state.volume_governor.acquire(
+        resource_governor::Request::new(
+            "Archive dependency check",
+            resource_governor::PRIORITY_EXPLICIT_SCAN,
+            false,
+            vec![resource_governor::VolumeNeed::read(volume_id.clone())],
+        ),
+        cancelled,
+    )?;
+    let file = open_protected_read(&path)?;
+    file_continuity::require_single_link(&file)?;
+    let snapshot = premiere_index::source_snapshot(&file)?;
+    let index =
+        premiere_index::index_project_cancellable(&path, name, Utc::now().to_rfc3339(), cancelled)?;
+    permit.add_bytes_for(&volume_id, evidence_for_handle(&file)?.length, 0);
+    if index.source_snapshot.as_ref() != Some(&snapshot) {
+        return Err("Main project changed during the check".into());
+    }
+    Ok(index)
+}
+
 fn finalization_report_for_project(
     state: &NativeState,
     mut index: Option<PremiereProjectIndex>,
-    previous: Option<&PortableProjectMetadata>,
+    evidence: ReviewEvidence<'_>,
     settings: &DeviceSettings,
     catalogue: &Catalogue,
     project: &ProjectRecord,
@@ -11700,8 +11745,12 @@ fn finalization_report_for_project(
         .values()
         .map(|(_, size)| *size)
         .collect::<HashSet<_>>();
+    let archive = matches!(evidence, ReviewEvidence::Archive);
+    if archive {
+        archive_check::ensure_separate_root(directory, &settings.master_bin_path)?;
+    }
     let mut previous_recordings = HashMap::new();
-    if let Some(metadata) = previous {
+    if let ReviewEvidence::Standard(Some(metadata)) = evidence {
         let archived = metadata
             .media
             .iter()
@@ -11732,6 +11781,17 @@ fn finalization_report_for_project(
         64,
         cancelled,
     )?;
+    let mut index_error = None;
+    if archive {
+        index = inventory.main_premiere_project.as_deref().and_then(|name| {
+            fresh_archive_index(state, directory, name)
+                .map_err(|error| {
+                    index_error = Some(format!("Cannot check the main project: {error}"));
+                })
+                .ok()
+        });
+        ensure_finalization_commit_allowed(&state.project_finalization_cancelled, true)?;
+    }
     let mut bytes_hashed = 0u64;
     let mut reused_matches = 0;
     let candidates = inventory
@@ -11743,7 +11803,12 @@ fn finalization_report_for_project(
             if cancelled() {
                 return Err("Project review cancelled before hashing".to_string());
             }
-            let path = fs_safe::resolve_existing(directory, &asset.relative_path)?;
+            let path = if archive {
+                archive_check::local_path(directory, &asset.relative_path)?
+                    .ok_or("Project file disappeared")?
+            } else {
+                fs_safe::resolve_existing(directory, &asset.relative_path)?
+            };
             let snapshot = fs_safe::snapshot(&path)?;
             Ok(CollectionCandidate {
                 file_identity: file_identity(&path)?,
@@ -11773,6 +11838,13 @@ fn finalization_report_for_project(
                     return Ok(previous.sha256.clone());
                 }
             }
+            let _single_link = if archive {
+                let file = open_protected_read(&candidate.path)?;
+                file_continuity::require_single_link(&file)?;
+                Some(file)
+            } else {
+                None
+            };
             let before = fs_safe::snapshot(&candidate.path)?;
             if before.length != candidate.size_bytes {
                 return Err("File changed after project inventory".into());
@@ -11812,15 +11884,39 @@ fn finalization_report_for_project(
     let premiere_evidence_state = match index.as_ref() {
         None => "missing",
         Some(_) if !current => "stale",
+        Some(saved) if saved.status == "partial" => "incomplete",
         Some(saved) if saved.status != "supported" => "unsupported",
         Some(saved) if !saved.current_evidence_complete => "incomplete",
         Some(_) => "current",
     }
     .to_string();
     // A superseded main file must never supply current dependency warnings.
+    if let Some(error) = index_error {
+        issues.push(error);
+    }
+    let mut current_index = index.take().filter(|_| current);
+    let (archive_check, unresolved_dependencies, missing_files) = if archive {
+        let findings = archive_check::inspect(
+            directory,
+            &settings.master_bin_path,
+            current_index.as_mut(),
+            catalogue,
+            &collected_recordings,
+            cancelled,
+        )?;
+        issues.extend(findings.issues);
+        (Some(findings.check), findings.unresolved, findings.missing)
+    } else {
+        if let Some(saved) = &mut current_index {
+            associate_premiere_media(saved, directory, settings, catalogue);
+        }
+        let (unresolved, missing, dependency_issues) =
+            project_dependency_report(directory, current_index.as_ref());
+        issues.extend(dependency_issues);
+        (None, unresolved, missing)
+    };
     let mut indexes = HashMap::new();
-    if let Some(mut saved) = index.take().filter(|_| current) {
-        associate_premiere_media(&mut saved, directory, settings, catalogue);
+    if let Some(saved) = current_index {
         indexes.insert(
             project.id.clone(),
             ProjectUsageIndex {
@@ -11837,11 +11933,6 @@ fn finalization_report_for_project(
         &usage,
         &collected_recordings,
     );
-    let (unresolved_dependencies, missing_files, dependency_issues) = project_dependency_report(
-        directory,
-        indexes.get(&project.id).map(|saved| &saved.index),
-    );
-    issues.extend(dependency_issues);
     if premiere_evidence_state != "current" {
         issues.push(format!(
             "Selected project's saved Premiere evidence is {premiere_evidence_state}; finalization remains uncertain"
@@ -11857,6 +11948,7 @@ fn finalization_report_for_project(
     );
     Ok(ProjectFinalizationReport {
         coverage: Some(project_finalization::CollectionCoverage {
+            archive_check,
             main_premiere_project: inventory.main_premiere_project,
             uncollected,
             bytes_hashed,
@@ -11883,8 +11975,21 @@ fn recheck_collected_files(
 ) -> Result<(), String> {
     for recording in &report.collected_recordings {
         ensure_finalization_commit_allowed(cancelled, true)?;
-        let path = fs_safe::resolve_existing(directory, &recording.project_relative_path)?;
-        let current = evidence_for_handle(&open_protected_read(&path)?)?;
+        let archive = report
+            .coverage
+            .as_ref()
+            .is_some_and(|c| c.archive_check.is_some());
+        let path = if archive {
+            archive_check::local_path(directory, &recording.project_relative_path)?
+                .ok_or("Project copy disappeared")?
+        } else {
+            fs_safe::resolve_existing(directory, &recording.project_relative_path)?
+        };
+        let handle = open_protected_read(&path)?;
+        if archive {
+            file_continuity::require_single_link(&handle)?;
+        }
+        let current = evidence_for_handle(&handle)?;
         if current.identity != recording.project_file_identity
             || current.length != recording.size_bytes
             || current.modified_millis != recording.project_file_modified_millis.map(u128::from)
@@ -11927,8 +12032,14 @@ async fn set_project_completion(
 async fn review_project_finalization(
     app: AppHandle,
     project_id: String,
+    check_archive: Option<bool>,
 ) -> Result<ProjectFinalizationReport, String> {
-    run_project_action(app, project_id, ProjectAction::Review)
+    let action = if check_archive == Some(true) {
+        ProjectAction::CheckArchive
+    } else {
+        ProjectAction::Review
+    };
+    run_project_action(app, project_id, action)
         .await
         .map(|outcome| outcome.report)
 }
@@ -11936,6 +12047,7 @@ async fn review_project_finalization(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectAction {
     Review,
+    CheckArchive,
     Complete,
     Reopen,
 }
@@ -12000,7 +12112,7 @@ fn run_project_action_sync(
             refresh_changed_premiere_indexes(&app, &initial_settings, &selected, 1)?;
         }
         let index_path = premiere_index_path(&app, &project_id)?;
-        let index = if index_path.is_file() {
+        let index = if action != ProjectAction::CheckArchive && index_path.is_file() {
             Some(read_json::<PremiereProjectIndex>(&index_path)?)
         } else {
             None
@@ -12008,7 +12120,11 @@ fn run_project_action_sync(
         finalization_report_for_project(
             &state,
             index,
-            initial_portable.as_ref(),
+            if action == ProjectAction::CheckArchive {
+                ReviewEvidence::Archive
+            } else {
+                ReviewEvidence::Standard(initial_portable.as_ref())
+            },
             &initial_settings,
             &initial_catalogue,
             &initial_project,
@@ -12059,7 +12175,10 @@ fn run_project_action_sync(
                 .into(),
         );
     }
-    if action == ProjectAction::Review {
+    if action == ProjectAction::CheckArchive {
+        archive_check::ensure_separate_root(&directory, &settings.master_bin_path)?;
+    }
+    if matches!(action, ProjectAction::Review | ProjectAction::CheckArchive) {
         ensure_finalization_commit_allowed(&state.project_finalization_cancelled, true)?;
         return Ok(ProjectCompletionOutcome {
             project: initial_project,
@@ -17644,6 +17763,130 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_check_rehashes_exact_dependencies_and_never_accepts_outside_copies() {
+        let root = temporary("archive-check");
+        let dir = root.join("project");
+        fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let main = dir.join("Main.prproj");
+        let copy = dir.join("copy.mp4");
+        fs::write(&copy, b"video").unwrap();
+        let media = new_media(
+            &copy,
+            "Day 1/clip.mp4".into(),
+            None,
+            sha256(&copy).unwrap(),
+            None,
+            "unknown".into(),
+            false,
+        )
+        .unwrap();
+        let project: ProjectRecord = serde_json::from_value(serde_json::json!({
+            "id":"a", "name":"Field shoot", "workingDirectory":".", "createdAt":"now"
+        }))
+        .unwrap();
+        let catalogue = Catalogue {
+            media: vec![media],
+            projects: vec![project.clone()],
+            ..Default::default()
+        };
+        let mut settings = DeviceSettings::default();
+        settings.working_projects_path =
+            root.canonicalize().unwrap().to_string_lossy().into_owned();
+        settings
+            .project_paths
+            .insert(project.id.clone(), dir.to_string_lossy().into_owned());
+        let offline = root.canonicalize().unwrap().join("Offline");
+        settings.master_bin_path = offline.to_string_lossy().into_owned();
+        let state = NativeState::default();
+        let check = || {
+            finalization_report_for_project(
+                &state,
+                None,
+                ReviewEvidence::Archive,
+                &settings,
+                &catalogue,
+                &project,
+                &dir,
+            )
+            .unwrap()
+        };
+        let save_fixture = |path: &str| {
+            let source = format!(
+                r#"<PremiereData Version="3"><Project>
+            <BinProjectItem ObjectUID="root"><Name>Root</Name><ProjectItemContainer><ClipProjectItem ObjectRef="ps"/></ProjectItemContainer></BinProjectItem>
+            <ClipProjectItem ObjectID="ps"><Sequence ObjectURef="s"/></ClipProjectItem>
+            <ProjectItemContainer><ClipProjectItem ObjectRef="pm"/></ProjectItemContainer>
+            <ClipProjectItem ObjectID="pm"><Media ObjectRef="m"/></ClipProjectItem>
+            <Media ObjectID="m"><ActualMediaFilePath>{path}</ActualMediaFilePath></Media>
+            <Sequence ObjectUID="s"><Name>Cut</Name><VideoClipTrackItem ObjectUID="t"><Media ObjectRef="m"/></VideoClipTrackItem></Sequence>
+            <Sequence ObjectURef="s"/><Sequence ObjectURef="s"/></Project></PremiereData>"#
+            );
+            fs::write(&main, source.as_bytes()).unwrap();
+            source
+        };
+        let no_main = check();
+        assert_eq!(no_main.premiere_evidence_state, "missing");
+        assert!(!no_main.issues.is_empty());
+        let original = save_fixture("copy.mp4");
+        let local = check();
+        let coverage = local.coverage.as_ref().unwrap();
+        assert_eq!(
+            local.premiere_evidence_state, "current",
+            "{:?}",
+            local.issues
+        );
+        assert_eq!((coverage.bytes_hashed, coverage.reused_matches), (5, 0));
+        assert_eq!(
+            coverage.archive_check.as_ref().unwrap().relative_matches,
+            vec!["copy.mp4"]
+        );
+        assert!(local.unresolved_dependencies.is_empty());
+        assert!(local.issues.is_empty(), "{:?}", local.issues);
+        assert!(!local.archive_complete);
+        assert_eq!(fs::read_to_string(&main).unwrap(), original);
+        let restored: ProjectFinalizationReport =
+            serde_json::from_value(serde_json::to_value(&local).unwrap()).unwrap();
+        assert!(restored.coverage.unwrap().archive_check.is_none());
+        save_fixture(&offline.join("Day 1/clip.mp4").to_string_lossy());
+        let external = check();
+        let findings = external.coverage.unwrap().archive_check.unwrap();
+        assert!(findings.relative_matches.is_empty());
+        assert_eq!(findings.outside_project.len(), 1);
+        assert!(findings.outside_project[0].contains("matching copy in copy.mp4"));
+        assert!(!offline.exists());
+        save_fixture(&copy.to_string_lossy());
+        assert_eq!(
+            check()
+                .coverage
+                .unwrap()
+                .archive_check
+                .unwrap()
+                .absolute_local
+                .len(),
+            1
+        );
+        save_fixture("missing.mp4");
+        assert_eq!(check().missing_files, vec!["missing.mp4"]);
+        save_fixture("../escape.mp4");
+        assert!(!check().unresolved_dependencies.is_empty());
+        save_fixture("copy.mp4");
+        fs::write(&copy, b"other").unwrap();
+        let changed = check();
+        assert_eq!(changed.coverage.unwrap().bytes_hashed, 5);
+        assert!(!changed.unresolved_dependencies.is_empty());
+        assert!(changed.collected_recordings.is_empty());
+        fs::write(&main, b"unreadable").unwrap();
+        assert!(check()
+            .issues
+            .iter()
+            .any(|v| v.contains("Cannot check the main project")));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(project.completed_at.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn project_review_only_reads_matching_sources_and_rechecks_before_completion() {
         let root = temporary("project-review");
         let project_dir = root.join("project");
@@ -17689,7 +17932,7 @@ mod tests {
         let report = finalization_report_for_project(
             &state,
             Some(stale),
-            None,
+            ReviewEvidence::Standard(None),
             &settings,
             &catalogue,
             &project,
@@ -17723,7 +17966,7 @@ mod tests {
         let again = finalization_report_for_project(
             &state,
             None,
-            Some(&portable),
+            ReviewEvidence::Standard(Some(&portable)),
             &settings,
             &catalogue,
             &project,
@@ -17742,7 +17985,7 @@ mod tests {
         let after = finalization_report_for_project(
             &state,
             None,
-            Some(&portable),
+            ReviewEvidence::Standard(Some(&portable)),
             &settings,
             &catalogue,
             &project,

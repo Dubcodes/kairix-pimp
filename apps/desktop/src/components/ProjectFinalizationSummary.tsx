@@ -97,6 +97,17 @@ export function ProjectFinalizationSummary({
   for (const item of coverage?.uncollected ?? [])
     mediaNames.set(item.mediaId, item.masterRelativePath);
   const saved = source === 'saved';
+  const check = saved ? undefined : coverage?.archiveCheck;
+  const needsReview =
+    check &&
+    (report.premiereEvidenceState !== 'current' ||
+      !check.relativeMatches.length ||
+      check.outsideProject.length ||
+      check.absoluteLocal.length ||
+      report.issues.length ||
+      missingFiles.length ||
+      unresolvedDependencies.length ||
+      coverage?.uncollected.length);
   return (
     <section
       className="project-finalization-report"
@@ -105,7 +116,11 @@ export function ProjectFinalizationSummary({
       <div className="section-head">
         <div>
           <h3>
-            {saved ? 'Saved finalization report' : 'Read-only project review'}
+            {saved
+              ? 'Saved finalization report'
+              : check
+                ? 'Archive dependency check'
+                : 'Read-only project review'}
           </h3>
           <span>
             {projectNames.get(report.projectId) ?? report.projectId} ·{' '}
@@ -126,6 +141,29 @@ export function ProjectFinalizationSummary({
           Historical snapshot from .pimp-project-metadata.json. Run a new review
           to check the current files.
         </p>
+      ) : check ? (
+        <div className="archive-check-result">
+          <p role="status">
+            <strong>
+              {needsReview
+                ? 'Dependencies need review'
+                : 'All recognized paths have matching relative copies'}
+            </strong>
+            {' · '}
+            {check.relativeMatches.length} relative{' '}
+            {check.relativeMatches.length === 1 ? 'match' : 'matches'} ·{' '}
+            {check.outsideProject.length} outside the project ·{' '}
+            {check.absoluteLocal.length} absolute{' '}
+            {check.absoluteLocal.length === 1 ? 'path' : 'paths'} inside
+          </p>
+          <p>
+            {check.outsideProject.length > 0 &&
+              'Review outside links for relinking in Premiere. '}
+            {check.absoluteLocal.length > 0 &&
+              'Absolute paths may break after a move. '}
+            Test a restored copy in Premiere with the original media offline.
+          </p>
+        </div>
       ) : (
         <p role="status">
           Review finished. Project status, media and portable metadata are
@@ -182,6 +220,22 @@ export function ProjectFinalizationSummary({
           <strong>{sharedWithUnfinishedProjects.length}</strong>
         </div>
       </div>
+      {check && (
+        <>
+          <Findings
+            title="Outside the project folder"
+            items={check.outsideProject}
+          />
+          <Findings
+            title="Absolute paths inside the project"
+            items={check.absoluteLocal}
+          />
+          <Findings
+            title="Relative paths with verified copies"
+            items={check.relativeMatches}
+          />
+        </>
+      )}
       <Findings title="Review issues" items={report.issues} />
       <Findings title="Missing file paths" items={missingFiles} />
       <Findings title="Unresolved paths" items={unresolvedDependencies} />

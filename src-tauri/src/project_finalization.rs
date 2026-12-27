@@ -50,6 +50,9 @@ pub struct SharedRecording {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionCoverage {
+    // Only a live check can provide these device-local results.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub archive_check: Option<crate::archive_check::ArchiveCheck>,
     pub main_premiere_project: Option<String>,
     pub uncollected: Vec<UncollectedRecording>,
     pub bytes_hashed: u64,
@@ -207,6 +210,10 @@ pub fn match_collected_recordings(
         };
         let known = by_hash.get(hash.as_str()).cloned().unwrap_or_default();
         match known.as_slice() {
+            [media] if media.technical.size_bytes != candidate.size_bytes => issues.push(format!(
+                "{} matches a hash but the catalogue size disagrees",
+                candidate.relative_path
+            )),
             [media] => matches.push(CollectedRecording {
                 media_id: media.id.clone(),
                 project_relative_path: candidate.relative_path.clone(),
@@ -833,6 +840,7 @@ mod tests {
             .coverage
             .is_none());
         evidence.coverage = Some(CollectionCoverage {
+            archive_check: None,
             main_premiere_project: Some("Main.prproj".into()),
             uncollected: vec![],
             bytes_hashed: 20,
