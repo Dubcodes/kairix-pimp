@@ -409,7 +409,14 @@ export interface AnalysisResult {
   }>;
   extensions: Record<string, unknown>;
 }
+export interface ProcessingConfiguration {
+  schemaVersion: 1;
+  execution: 'local-only';
+  transcript: boolean;
+  visualObservations: boolean;
+}
 export interface ProcessingJob {
+  configuration?: ProcessingConfiguration;
   schemaVersion: 1;
   id: string;
   mediaId: string;
@@ -1119,7 +1126,7 @@ export const desktopBridge = {
   listAnalysisResults: () => invoke<AnalysisResult[]>('list_analysis_results'),
   enqueueProcessingJob: (
     mediaId: string,
-    configuration: Record<string, unknown>,
+    configuration: ProcessingConfiguration,
   ) =>
     invoke<ProcessingJob>('enqueue_processing_job', {
       mediaId,

@@ -1,4 +1,12 @@
-# Kairix PIMP Light 0.6.8 — Development
+# Kairix PIMP Light 0.6.9 — Development
+
+## Changes since 0.6.8
+
+- When opening PIMP, including after an update, see which startup step is running and how long it has taken. If the workspace cannot open, check the message and choose **Retry startup**.
+- Job recovery, catalogue reads and thumbnail lookups run away from the Windows UI thread. The Library displays the first 60 cards and adds more as you scroll. Keyboard navigation, search and selection work across batches.
+- **Settings → Diagnostics** includes startup timings in the copied summary.
+- In **Processing**, choose transcript, visual observations or both for queued recordings. These options stay with the job. PIMP checks for compatible saved results on restart and labels historical results when the recording changes. Light contains no inference runtime.
+- This update leaves pending verification and cleanup policies unchanged.
 
 ## Changes since 0.6.7
 

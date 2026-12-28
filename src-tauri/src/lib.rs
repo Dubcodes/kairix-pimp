@@ -2041,36 +2041,73 @@ fn save_processing_state(
     Ok(())
 }
 
+// Catalogue replay, recovery, process probes and cache lookups can each
+// take seconds on slow storage. Never run them on the WebView event thread.
+async fn desktop_io<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("Desktop worker stopped: {error}"))?
+}
+
 #[tauri::command]
-fn initialize_processing_jobs(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+async fn initialize_processing_jobs(
+    app: AppHandle,
+) -> Result<Vec<processing::ProcessingJob>, String> {
+    desktop_io(move || initialize_processing_jobs_blocking(app)).await
+}
+
+fn initialize_processing_jobs_blocking(
+    app: AppHandle,
+) -> Result<Vec<processing::ProcessingJob>, String> {
     let state = app.state::<NativeState>();
     let _guard = state.processing_store.lock().unwrap();
     let mut jobs = load_processing_jobs(&app)?;
-    if processing::recover_interrupted(&mut jobs) {
+    let results = load_analysis_results(&app)?;
+    if processing::reconcile(&mut jobs, &results)? {
         write_json(&processing_jobs_path(&app)?, &jobs)?;
     }
     Ok(jobs)
 }
 
 #[tauri::command]
-fn list_processing_jobs(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+async fn list_processing_jobs(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
+    desktop_io(move || list_processing_jobs_blocking(app)).await
+}
+
+fn list_processing_jobs_blocking(app: AppHandle) -> Result<Vec<processing::ProcessingJob>, String> {
     let state = app.state::<NativeState>();
     let _guard = state.processing_store.lock().unwrap();
     load_processing_jobs(&app)
 }
 
 #[tauri::command]
-fn list_analysis_results(app: AppHandle) -> Result<Vec<processing::AnalysisResult>, String> {
+async fn list_analysis_results(app: AppHandle) -> Result<Vec<processing::AnalysisResult>, String> {
+    desktop_io(move || list_analysis_results_blocking(app)).await
+}
+
+fn list_analysis_results_blocking(
+    app: AppHandle,
+) -> Result<Vec<processing::AnalysisResult>, String> {
     let state = app.state::<NativeState>();
     let _guard = state.processing_store.lock().unwrap();
     load_analysis_results(&app)
 }
 
 #[tauri::command]
-fn enqueue_processing_job(
+async fn enqueue_processing_job(
     app: AppHandle,
     media_id: String,
-    configuration: serde_json::Value,
+    configuration: processing::ProcessingConfiguration,
+) -> Result<processing::ProcessingJob, String> {
+    desktop_io(move || enqueue_processing_job_blocking(app, media_id, configuration)).await
+}
+
+fn enqueue_processing_job_blocking(
+    app: AppHandle,
+    media_id: String,
+    configuration: processing::ProcessingConfiguration,
 ) -> Result<processing::ProcessingJob, String> {
     let state = app.state::<NativeState>();
     let settings = load_settings_file(&app)?;
@@ -2080,20 +2117,12 @@ fn enqueue_processing_job(
         .iter()
         .find(|media| media.id == media_id)
         .ok_or("The selected media identity is no longer in the catalogue")?;
-    let configuration_bytes = serde_json::to_vec(&configuration)
-        .map_err(|error| format!("Cannot serialize processing configuration: {error}"))?;
-    let configuration_hash = format!("{:x}", Sha256::digest(configuration_bytes));
     let _guard = state.processing_store.lock().unwrap();
     let mut jobs = load_processing_jobs(&app)?;
     let results = load_analysis_results(&app)?;
-    let job = processing::enqueue(
-        &mut jobs,
-        &results,
-        &media.id,
-        &media.sha256,
-        &configuration_hash,
-    )?;
-    save_processing_state(&app, &jobs, &results)?;
+    let job = processing::enqueue(&mut jobs, &results, &media.id, &media.sha256, configuration)?;
+    write_json(&processing_jobs_path(&app)?, &jobs)?;
+    let _ = app.emit("processing-state-changed", &jobs);
     Ok(job)
 }
 
@@ -2134,34 +2163,58 @@ fn update_processing_job(
     let state = app.state::<NativeState>();
     let _guard = state.processing_store.lock().unwrap();
     let mut jobs = load_processing_jobs(app)?;
-    let results = load_analysis_results(app)?;
-    let job = update(&mut jobs, job_id)?;
-    save_processing_state(app, &jobs, &results)?;
+    let mut job = update(&mut jobs, job_id)?;
+    if job.state == "queued" {
+        let results = load_analysis_results(app)?;
+        let retried = jobs
+            .iter_mut()
+            .find(|item| item.id == job_id)
+            .ok_or("Processing job disappeared")?;
+        processing::reconcile(std::slice::from_mut(retried), &results)?;
+        job = retried.clone();
+    }
+    write_json(&processing_jobs_path(app)?, &jobs)?;
+    let _ = app.emit("processing-state-changed", &jobs);
     Ok(job)
 }
 
 #[tauri::command]
-fn cancel_processing_job(
+async fn cancel_processing_job(
     app: AppHandle,
     job_id: String,
 ) -> Result<processing::ProcessingJob, String> {
-    update_processing_job(&app, &job_id, processing::cancel)
+    desktop_io(move || update_processing_job(&app, &job_id, processing::cancel)).await
 }
 
 #[tauri::command]
-fn pause_processing_job(
+async fn pause_processing_job(
     app: AppHandle,
     job_id: String,
 ) -> Result<processing::ProcessingJob, String> {
-    update_processing_job(&app, &job_id, processing::pause)
+    desktop_io(move || update_processing_job(&app, &job_id, processing::pause)).await
 }
 
 #[tauri::command]
-fn retry_processing_job(
+async fn retry_processing_job(
     app: AppHandle,
     job_id: String,
 ) -> Result<processing::ProcessingJob, String> {
-    update_processing_job(&app, &job_id, processing::retry)
+    desktop_io(move || {
+        let catalogue = load_catalogue_file(&load_settings_file(&app)?)?;
+        update_processing_job(&app, &job_id, |jobs, id| {
+            let job = processing::retry(jobs, id)?;
+            if !catalogue.media.iter().any(|item| {
+                item.id == job.media_id && item.sha256.eq_ignore_ascii_case(&job.content_sha256)
+            }) {
+                return Err(
+                    "The recording changed or is missing. Queue the current version instead."
+                        .into(),
+                );
+            }
+            Ok(job)
+        })
+    })
+    .await
 }
 
 fn load_archive_restore_jobs_unlocked(app: &AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
@@ -2183,7 +2236,13 @@ fn save_archive_restore_job(app: &AppHandle, job: &ArchiveRestoreJob) -> Result<
 }
 
 #[tauri::command]
-fn initialize_archive_restore_jobs(app: AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
+async fn initialize_archive_restore_jobs(app: AppHandle) -> Result<Vec<ArchiveRestoreJob>, String> {
+    desktop_io(move || initialize_archive_restore_jobs_blocking(app)).await
+}
+
+fn initialize_archive_restore_jobs_blocking(
+    app: AppHandle,
+) -> Result<Vec<ArchiveRestoreJob>, String> {
     let state = app.state::<NativeState>();
     let _guard = state.archive_restore_store.lock().unwrap();
     let mut jobs = load_archive_restore_jobs_unlocked(&app)?;
@@ -2251,7 +2310,11 @@ fn mark_interrupted_backup_jobs(jobs: &mut [BackupJob]) -> bool {
 }
 
 #[tauri::command]
-fn initialize_backup_jobs(app: AppHandle) -> Result<Vec<BackupJob>, String> {
+async fn initialize_backup_jobs(app: AppHandle) -> Result<Vec<BackupJob>, String> {
+    desktop_io(move || initialize_backup_jobs_blocking(app)).await
+}
+
+fn initialize_backup_jobs_blocking(app: AppHandle) -> Result<Vec<BackupJob>, String> {
     let state = app.state::<NativeState>();
     let _guard = state.backup_job_store.lock().unwrap();
     let mut jobs = load_backup_jobs_unlocked(&app)?;
@@ -4083,7 +4146,14 @@ fn append_events(settings: &DeviceSettings, events: Vec<CatalogueEvent>) -> Resu
 }
 
 #[tauri::command]
-fn load_settings(app: AppHandle, state: State<'_, NativeState>) -> Result<DeviceSettings, String> {
+async fn load_settings(app: AppHandle) -> Result<DeviceSettings, String> {
+    desktop_io(move || load_settings_blocking(app.clone(), app.state::<NativeState>())).await
+}
+
+fn load_settings_blocking(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+) -> Result<DeviceSettings, String> {
     let settings = load_settings_file(&app)?;
     configure_volume_governor(&state, &settings);
     Ok(settings)
@@ -4302,7 +4372,14 @@ fn save_settings(
 }
 
 #[tauri::command]
-fn load_catalogue(app: AppHandle, state: State<'_, NativeState>) -> Result<Catalogue, String> {
+async fn load_catalogue(app: AppHandle) -> Result<Catalogue, String> {
+    desktop_io(move || load_catalogue_blocking(app.clone(), app.state::<NativeState>())).await
+}
+
+fn load_catalogue_blocking(
+    app: AppHandle,
+    state: State<'_, NativeState>,
+) -> Result<Catalogue, String> {
     let _manifest_guard = state.project_manifest_write.lock().unwrap();
     let mut settings = load_settings_file(&app)?;
     let mut catalogue = load_catalogue_file(&settings)?;
@@ -4443,7 +4520,11 @@ async fn refresh_media_availability(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn catalogue_signature(app: AppHandle) -> Result<String, String> {
+async fn catalogue_signature(app: AppHandle) -> Result<String, String> {
+    desktop_io(move || catalogue_signature_blocking(app)).await
+}
+
+fn catalogue_signature_blocking(app: AppHandle) -> Result<String, String> {
     let settings = load_settings_file(&app)?;
     catalogue::event_signature(&catalogue_dir(&settings)?)
 }
@@ -5479,8 +5560,8 @@ fn removable_volumes() -> Vec<RemovableVolume> {
 }
 
 #[tauri::command]
-fn list_removable_volumes() -> Vec<RemovableVolume> {
-    removable_volumes()
+async fn list_removable_volumes() -> Result<Vec<RemovableVolume>, String> {
+    desktop_io(|| Ok(removable_volumes())).await
 }
 
 #[cfg(target_os = "windows")]
@@ -9039,7 +9120,12 @@ fn verified_completed_media(
 }
 
 #[tauri::command]
-fn initialize_ingest_jobs(
+async fn initialize_ingest_jobs(app: AppHandle) -> Result<Vec<IngestJob>, String> {
+    desktop_io(move || initialize_ingest_jobs_blocking(app.clone(), app.state::<NativeState>()))
+        .await
+}
+
+fn initialize_ingest_jobs_blocking(
     app: AppHandle,
     state: State<'_, NativeState>,
 ) -> Result<Vec<IngestJob>, String> {
@@ -12938,7 +13024,11 @@ fn evidence_observation_event_with_method(
 }
 
 #[tauri::command]
-fn get_discovery_status(
+async fn get_discovery_status(app: AppHandle) -> Result<DiscoveryStatus, String> {
+    desktop_io(move || get_discovery_status_blocking(app.clone(), app.state::<NativeState>())).await
+}
+
+fn get_discovery_status_blocking(
     app: AppHandle,
     state: State<'_, NativeState>,
 ) -> Result<DiscoveryStatus, String> {
@@ -12946,7 +13036,11 @@ fn get_discovery_status(
 }
 
 #[tauri::command]
-fn get_resource_governor_status(
+async fn get_resource_governor_status(app: AppHandle) -> Result<ResourceGovernorStatus, String> {
+    desktop_io(move || resource_status_blocking(app.clone(), app.state::<NativeState>())).await
+}
+
+fn resource_status_blocking(
     app: AppHandle,
     state: State<'_, NativeState>,
 ) -> Result<ResourceGovernorStatus, String> {
@@ -13726,7 +13820,13 @@ fn classify_pending_media(
 }
 
 #[tauri::command]
-fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationItem>, String> {
+async fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationItem>, String> {
+    desktop_io(move || list_pending_verification_blocking(app)).await
+}
+
+fn list_pending_verification_blocking(
+    app: AppHandle,
+) -> Result<Vec<PendingVerificationItem>, String> {
     let settings = load_settings_file(&app)?;
     let catalogue = load_catalogue_file(&settings)?;
     let master = PathBuf::from(&settings.master_bin_path);
@@ -16422,7 +16522,11 @@ fn tool_version(command: &str) -> Option<String> {
 }
 
 #[tauri::command]
-fn media_tools_status() -> MediaToolsStatus {
+async fn media_tools_status() -> Result<MediaToolsStatus, String> {
+    desktop_io(move || Ok(media_tools_status_blocking())).await
+}
+
+fn media_tools_status_blocking() -> MediaToolsStatus {
     let ffmpeg_version = tool_version("ffmpeg");
     let ffprobe_version = tool_version("ffprobe");
     MediaToolsStatus {
@@ -16576,7 +16680,11 @@ fn updater_configuration_for_key(
 }
 
 #[tauri::command]
-fn updater_configuration(app: AppHandle) -> UpdaterConfiguration {
+async fn updater_configuration(app: AppHandle) -> Result<UpdaterConfiguration, String> {
+    desktop_io(move || Ok(updater_configuration_blocking(app))).await
+}
+
+fn updater_configuration_blocking(app: AppHandle) -> UpdaterConfiguration {
     let channel = load_settings_file(&app)
         .map(|settings| settings.update_channel)
         .unwrap_or_else(|_| default_update_channel());
@@ -16716,7 +16824,14 @@ fn load_thumbnail(app: AppHandle, media_id: String) -> Result<Option<String>, St
 }
 
 #[tauri::command]
-fn load_thumbnail_sources(
+async fn load_thumbnail_sources(
+    app: AppHandle,
+    media_ids: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    desktop_io(move || load_thumbnail_sources_blocking(app, media_ids)).await
+}
+
+fn load_thumbnail_sources_blocking(
     app: AppHandle,
     media_ids: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
@@ -17094,7 +17209,14 @@ fn validate_hover_preview(
 }
 
 #[tauri::command]
-fn load_hover_preview_statuses(
+async fn load_hover_preview_statuses(
+    app: AppHandle,
+    media_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    desktop_io(move || load_hover_preview_statuses_blocking(app, media_ids)).await
+}
+
+fn load_hover_preview_statuses_blocking(
     app: AppHandle,
     media_ids: Vec<String>,
 ) -> Result<Vec<String>, String> {
@@ -17543,13 +17665,21 @@ async fn prepare_hover_preview(app: AppHandle, media_id: String) -> Result<(), S
 }
 
 #[tauri::command]
-fn hover_preview_cache_usage(app: AppHandle) -> Result<u64, String> {
+async fn hover_preview_cache_usage(app: AppHandle) -> Result<u64, String> {
+    desktop_io(move || hover_preview_cache_usage_blocking(app)).await
+}
+
+fn hover_preview_cache_usage_blocking(app: AppHandle) -> Result<u64, String> {
     let settings = load_settings_file(&app)?;
     Ok(preview_cache_usage(&legacy_hover_preview_root(&settings)?))
 }
 
 #[tauri::command]
-fn shared_hover_preview_usage(app: AppHandle) -> Result<u64, String> {
+async fn shared_hover_preview_usage(app: AppHandle) -> Result<u64, String> {
+    desktop_io(move || shared_hover_preview_usage_blocking(app)).await
+}
+
+fn shared_hover_preview_usage_blocking(app: AppHandle) -> Result<u64, String> {
     let settings = load_settings_file(&app)?;
     Ok(preview_cache_usage(&hover_preview_root(&settings)?))
 }
