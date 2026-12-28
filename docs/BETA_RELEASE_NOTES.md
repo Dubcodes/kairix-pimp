@@ -1,4 +1,11 @@
-# Kairix PIMP Light 0.6.7 — Development
+# Kairix PIMP Light 0.6.8 — Development
+
+## Changes since 0.6.7
+
+- **Archive → Review duplicate files** groups non-empty files with the same recorded size and SHA-256 at different paths. Searching a path keeps the other copies visible.
+- Check availability, temporary storage marks, project evidence and paired audio. Use **View in Library** to locate the recording.
+- **Verify selected copies** independently hashes 2–64 local files. The review shows the read estimate and progress. Cancel the check or leave Archive to stop.
+- The result is temporary. Even verified copies may be needed by other projects. Review cannot merge, move or remove files and does not update Library verification evidence.
 
 ## Changes since 0.6.6
 

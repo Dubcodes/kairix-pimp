@@ -74,3 +74,7 @@ Explain the empty-folder requirement and retention of partial files before start
 ## Pending and recovery navigation
 
 Review pending focuses the verification panel without starting a scan. Keep past unregistered paths separately available. Show unavailable marked IDs and unknown catalogue identities explicitly. A backup link focuses the corresponding job. Keep recovery a separate action with generation-wide scope. List path differences in keyboard-accessible disclosures with search for longer groups.
+
+## Duplicate review
+
+Show one candidate group at a time, with path search preserving group context. Display unavailable or conflicted rows with selection disabled. Show the estimated read size before verification and keep progress and cancellation adjacent. Clear the previous result when starting a new check or changing selection. Keep navigation to the Library separate from verification and avoid any implication that matching files are expendable.

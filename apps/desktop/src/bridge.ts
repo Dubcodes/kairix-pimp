@@ -514,6 +514,19 @@ export interface RescanResult {
   full: boolean;
   completedAt: string;
 }
+export interface DuplicateSelection {
+  sha256: string;
+  sizeBytes: number;
+  files: { mediaId: string; relativePath: string }[];
+}
+
+export interface DuplicateReport {
+  mediaIds: string[];
+  sha256: string;
+  bytesChecked: number;
+  checkedAt: string;
+}
+
 export interface PendingDiscoveryCounts {
   reasons?: {
     estimatedBytes: number;
@@ -1184,6 +1197,8 @@ export const desktopBridge = {
   openPublicReleaseInstaller: (url: string) =>
     invoke<void>('open_public_release_installer', { url }),
   openLogsFolder: () => invoke<void>('open_logs_folder'),
+  verifyDuplicateGroup: (operationId: string, group: DuplicateSelection) =>
+    invoke<DuplicateReport>('verify_duplicate_group', { operationId, group }),
   listPendingVerification: () =>
     invoke<PendingVerificationItem[]>('list_pending_verification'),
   verifyMediaIntegrity: (mediaId: string, operationId?: string) =>

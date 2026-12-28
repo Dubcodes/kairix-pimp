@@ -42,6 +42,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
+import { DuplicateReview } from './components/DuplicateReview';
 import { MediaThumbnail } from './components/MediaThumbnail';
 import {
   TemporaryStorage,
@@ -3900,8 +3901,9 @@ export function App() {
                   {operation.bytesTotal
                     ? ` · ${formatTransferBytes(operation.bytesCompleted)} / ${formatTransferBytes(operation.bytesTotal)} read`
                     : ''}
-                  {operation.kind ===
-                  'playback-proxy' ? null : operation.kind ===
+                  {operation.kind === 'playback-proxy' ||
+                  operation.kind ===
+                    'duplicate-review' ? null : operation.kind ===
                     'media-enrichment' ? (
                     <>
                       {' · '}
@@ -9207,6 +9209,14 @@ export function App() {
                 or authorize cleanup.
               </p>
             </div>
+
+            <DuplicateReview
+              catalogue={catalogue}
+              usage={projectUsageEvidence}
+              temporaryIds={settings.temporaryStorageMediaIds}
+              operations={backgroundOperations}
+              onLocate={navigateProjectMediaToLibrary}
+            />
 
             <section className="backup-provider">
               <h3>Degoo handoff</h3>
