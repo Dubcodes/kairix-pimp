@@ -1,5 +1,10 @@
 import { useMemo, useState } from 'react';
-import type { AnalysisResult, MediaItem, ProcessingJob } from '../bridge';
+import type {
+  AnalysisResult,
+  MediaItem,
+  ProcessingConfiguration,
+  ProcessingJob,
+} from '../bridge';
 
 interface Props {
   media: MediaItem[];
@@ -8,7 +13,10 @@ interface Props {
   results: AnalysisResult[];
   backgroundPaused: boolean;
   busy: boolean;
-  onQueue: (mediaIds: string[]) => Promise<void>;
+  onQueue: (
+    mediaIds: string[],
+    configuration: ProcessingConfiguration,
+  ) => Promise<void>;
   onPauseJob: (jobId: string) => Promise<void>;
   onRetryJob: (jobId: string) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
@@ -35,11 +43,17 @@ export function ProcessingWorkspace({
   onSetBackgroundPaused,
   onOpenTimecode,
 }: Props) {
+  const [transcript, setTranscript] = useState(true);
+  const [visual, setVisual] = useState(true);
   const [query, setQuery] = useState('');
   const mediaById = useMemo(
     () => new Map(media.map((item) => [item.id, item])),
     [media],
   );
+  const currentContent = (item: ProcessingJob | AnalysisResult) =>
+    mediaById.get(item.mediaId)?.sha256.toLowerCase() ===
+    item.contentSha256.toLowerCase();
+  const currentCount = results.filter(currentContent).length;
   const searchable = query.trim().toLocaleLowerCase();
   const visibleResults = useMemo(
     () =>
@@ -75,10 +89,37 @@ export function ProcessingWorkspace({
           </span>
         </div>
         <div className="processing-actions">
+          <label>
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={transcript}
+              onChange={(event) => setTranscript(event.target.checked)}
+            />{' '}
+            Transcript
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={visual}
+              onChange={(event) => setVisual(event.target.checked)}
+            />{' '}
+            Visual observations
+          </label>
           <button
             type="button"
-            disabled={busy || selectedAvailable.length === 0}
-            onClick={() => void onQueue(selectedAvailable)}
+            disabled={
+              busy || selectedAvailable.length === 0 || (!transcript && !visual)
+            }
+            onClick={() =>
+              void onQueue(selectedAvailable, {
+                schemaVersion: 1,
+                execution: 'local-only',
+                transcript,
+                visualObservations: visual,
+              })
+            }
           >
             Queue selected ({selectedAvailable.length})
           </button>
@@ -102,7 +143,10 @@ export function ProcessingWorkspace({
         <span>
           {jobs.filter((job) => job.state === 'paused').length} paused
         </span>
-        <span>{results.length} compatible results</span>
+        <span>{currentCount} current results</span>
+        {currentCount < results.length && (
+          <span>{results.length - currentCount} historical results</span>
+        )}
       </div>
 
       <section
@@ -112,7 +156,9 @@ export function ProcessingWorkspace({
         <div className="section-head">
           <div>
             <h3 id="processing-jobs-title">Queue</h3>
-            <span>Interrupted and failed jobs remain retryable.</span>
+            <span>
+              Retry uses the saved settings for the same recording content.
+            </span>
           </div>
         </div>
         {jobs.length === 0 ? (
@@ -133,6 +179,23 @@ export function ProcessingWorkspace({
                   <span>
                     {job.state} · {job.stage} · attempt {job.attempt}
                   </span>
+                  {job.configuration ? (
+                    <small>
+                      {[
+                        job.configuration.transcript && 'Transcript',
+                        job.configuration.visualObservations &&
+                          'Visual observations',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}{' '}
+                      · Local only
+                    </small>
+                  ) : (
+                    <small>Original settings unavailable</small>
+                  )}
+                  {!currentContent(job) && (
+                    <small>Historical job · Recording changed or missing</small>
+                  )}
                   {job.error && <small role="alert">{job.error}</small>}
                 </div>
                 <progress
@@ -155,7 +218,9 @@ export function ProcessingWorkspace({
                   ) && (
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={
+                        busy || !job.configuration || !currentContent(job)
+                      }
                       onClick={() => void onRetryJob(job.id)}
                     >
                       Retry
@@ -223,6 +288,12 @@ export function ProcessingWorkspace({
                     {new Date(result.completedAt).toLocaleString()}
                   </time>
                 </header>
+                {!currentContent(result) && (
+                  <p>
+                    Historical result · Recording changed or missing. Timecode
+                    navigation is unavailable.
+                  </p>
+                )}
                 {result.summary && <p>{result.summary}</p>}
                 {[...result.transcript]
                   .sort((a, b) => a.startSeconds - b.startSeconds)
@@ -230,6 +301,7 @@ export function ProcessingWorkspace({
                     <button
                       type="button"
                       className="analysis-observation"
+                      disabled={!currentContent(result)}
                       key={`${segment.startSeconds}-${index}`}
                       onClick={() =>
                         onOpenTimecode(result.mediaId, segment.startSeconds)
@@ -245,6 +317,7 @@ export function ProcessingWorkspace({
                     <button
                       type="button"
                       className="analysis-observation"
+                      disabled={!currentContent(result)}
                       key={`${observation.timestampSeconds}-${index}`}
                       onClick={() =>
                         onOpenTimecode(

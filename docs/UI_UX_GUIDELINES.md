@@ -78,3 +78,7 @@ Review pending focuses the verification panel without starting a scan. Keep past
 ## Duplicate review
 
 Show one candidate group at a time, with path search preserving group context. Display unavailable or conflicted rows with selection disabled. Show the estimated read size before verification and keep progress and cancellation adjacent. Clear the previous result when starting a new check or changing selection. Keep navigation to the Library separate from verification and avoid any implication that matching files are expendable.
+
+## Startup and processing
+
+Announce startup steps through a live status and show elapsed time without announcing every tick. Avoid invented percentages and respect reduced motion. Provide a keyboard retry on failure. Keep a manual Show more recordings button for the Library and support focus across batches. Label historical processing results and keep their timecode controls disabled.

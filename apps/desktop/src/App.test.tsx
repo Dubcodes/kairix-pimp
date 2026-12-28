@@ -373,6 +373,75 @@ const testJob = (id: string, state: IngestJob['state']): IngestJob => ({
 });
 
 describe('native application integration', () => {
+  it('keeps controls and background reads behind startup recovery and catalogue loading', async () => {
+    const ingest = deferred<IngestJob[]>();
+    const catalogue = deferred<Catalogue>();
+    mocks.initializeIngestJobs.mockReturnValueOnce(ingest.promise);
+    mocks.loadCatalogue.mockReturnValueOnce(catalogue.promise);
+    render(<App />);
+    expect(await screen.findByText(/Checking previous ingests/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull();
+    expect(mocks.initializeBackupJobs).not.toHaveBeenCalled();
+    await act(async () => ingest.resolve([]));
+    expect(
+      await screen.findByText(/Opening the media catalogue/),
+    ).toBeVisible();
+    expect(mocks.loadThumbnailSources).not.toHaveBeenCalled();
+    expect(mocks.loadHoverPreviewStatuses).not.toHaveBeenCalled();
+    expect(mocks.refreshMediaAvailability).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole('searchbox', { name: 'Search Library' }),
+    ).toBeNull();
+    await act(async () => catalogue.resolve(mocks.catalogue));
+    expect(
+      await screen.findByRole('button', { name: 'Settings' }),
+    ).toBeVisible();
+    expect(screen.queryByText('Opening your workspace')).toBeNull();
+  });
+
+  it('opens Library during a slow media tool probe and isolates a damaged processing store', async () => {
+    const user = userEvent.setup();
+    const tools = deferred<{
+      ffmpegAvailable: boolean;
+      ffprobeAvailable: boolean;
+    }>();
+    mocks.mediaToolsStatus.mockReturnValueOnce(tools.promise);
+    mocks.initializeProcessingJobs.mockRejectedValueOnce(
+      new Error('Invalid job settings'),
+    );
+    render(<App />);
+    expect(
+      await screen.findByRole('button', { name: 'Library' }),
+    ).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Processing' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Invalid job settings',
+    );
+    expect(screen.queryByRole('button', { name: /Queue selected/ })).toBeNull();
+    await act(async () =>
+      tools.resolve({ ffmpegAvailable: true, ffprobeAvailable: true }),
+    );
+  });
+
+  it('offers a keyboard retry after a failed startup without exposing an empty workspace', async () => {
+    const user = userEvent.setup();
+    mocks.loadCatalogue.mockRejectedValueOnce(
+      new Error('Storage disconnected'),
+    );
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Storage disconnected',
+    );
+    expect(screen.queryByRole('button', { name: 'Library' })).toBeNull();
+    const retry = screen.getByRole('button', { name: 'Retry startup' });
+    retry.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      await screen.findByRole('button', { name: 'Library' }),
+    ).toBeVisible();
+    expect(mocks.initializeIngestJobs).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
   it('keeps cleanup unavailable in the verified backup workspace', async () => {
     render(<App />);
     const user = userEvent.setup();
@@ -2695,6 +2764,16 @@ describe('native application integration', () => {
         ),
       ).toHaveLength(1);
       expect(document.querySelector('[value="NaN"]')).toBeNull();
+      const cards = document.querySelectorAll('.cards [role="option"]');
+      expect(cards).toHaveLength(60);
+      expect(cards[0]).toHaveAttribute('aria-setsize', String(count));
+      if (count === 100) {
+        fireEvent.keyDown(cards[59], { key: 'ArrowRight' });
+        expect(
+          document.querySelectorAll('.cards [role="option"]'),
+        ).toHaveLength(100);
+        expect(document.activeElement).toHaveAttribute('aria-posinset', '61');
+      }
     },
     15_000,
   );

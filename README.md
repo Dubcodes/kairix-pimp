@@ -2,7 +2,9 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Choose the newest numbered Development release for Windows. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-**0.6.8 Development source.** Open **Archive → Review duplicate files** to see different Master Bin paths with matching recorded SHA-256 and size. Filter by path to find a group. Review project links and paired files, choose 2–64 available copies and use **Verify selected copies** for an independent content check. The result applies only to the selected files at the time shown. Originals, metadata and pending verification status stay unchanged. No cleanup is enabled.
+**0.6.9 Development source.** PIMP shows the current startup step, elapsed time and a retry action on failure. The Library opens in batches of 60 cards. Search and selection still use the full filtered list. Diagnostics include startup timings. Processing saves the requested local analysis options and checks for matching saved results after an interruption. Light does not run inference.
+
+**Duplicate review.** Open **Archive → Review duplicate files** to see different Master Bin paths with matching recorded SHA-256 and size. Filter by path to find a group. Review project links and paired files, choose 2–64 available copies and use **Verify selected copies** for an independent content check. The result applies only to the selected files at the time shown. Originals, metadata and pending verification status stay unchanged. No cleanup is enabled.
 
 **Pending files.** In the Library, **Review pending** shows why files need attention and the estimated data to read. **Verify pending** rechecks the inventory and hashes only stable candidates without current local Deep evidence. Use **Show previously seen paths now absent** to inspect old discovery paths separately. An absent registered file still appears for review.
 

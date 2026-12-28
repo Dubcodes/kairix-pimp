@@ -42,6 +42,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
+import { StartupScreen, type StartupStep } from './components/StartupScreen';
 import { DuplicateReview } from './components/DuplicateReview';
 import { MediaThumbnail } from './components/MediaThumbnail';
 import {
@@ -297,6 +298,14 @@ export function App() {
     primaryChoices.find((group) => group.folder === choiceFolder[0]) ??
     primaryChoices[0];
   const native = nativeAvailable();
+  const [step, setStep] = useState<StartupStep | undefined>(
+    native ? 'settings' : undefined,
+  );
+  const [startupError, setStartupError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [startupStart, setStartupStart] = useState(() => performance.now());
+  const startupTimings = useRef<Record<string, number>>({});
+  const ready = step === undefined;
   const [settings, setSettings] = useState<DeviceSettings>(emptySettings);
   const [catalogue, setCatalogue] = useState<Catalogue>(emptyCatalogue);
   const catalogueRequestGeneration = useRef(0);
@@ -530,6 +539,7 @@ export function App() {
   const [backupJobs, setBackupJobs] = useState<BackupJob[]>([]);
   const [processingJobs, setProcessingJobs] = useState<ProcessingJob[]>([]);
   const [analysisResults, setAnalysisResults] = useState<AnalysisResult[]>([]);
+  const [processingError, setProcessingError] = useState('');
   const [processingBusy, setProcessingBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const [testingBackupId, setTestingBackupId] = useState<string>();
@@ -604,7 +614,7 @@ export function App() {
   const queuedScanRequests = useRef<ScanRequest[]>([]);
   const automaticUpdateCheckStarted = useRef(false);
 
-  const configured = Boolean(settings.initializedCataloguePath);
+  const configured = ready && Boolean(settings.initializedCataloguePath);
   useEffect(() => {
     if (!native) return;
     void desktopBridge
@@ -903,110 +913,151 @@ export function App() {
   useEffect(() => {
     if (!native) return;
     let disposed = false;
-    let stopProgress: (() => void) | undefined;
-    let stopDrop: (() => void) | undefined;
-    let stopJobs: (() => void) | undefined;
-    let stopDiscovery: (() => void) | undefined;
-    let stopCatalogue: (() => void) | undefined;
-    Promise.all([
-      desktopBridge.loadSettings(),
-      desktopBridge.onProgress(setProgress),
-      desktopBridge.onIngestJobsChanged(receiveJobs),
-      desktopBridge.onFileDrop((paths) => {
-        setInventory(undefined);
-        setInventoryError('');
-        setInventoryLoading(true);
-        setSources((current) => [...new Set([...current, ...paths])]);
-      }),
-      desktopBridge.mediaToolsStatus(),
-      desktopBridge.onDiscoveryProgress(setDiscoveryStatus),
-      desktopBridge.onCatalogueChanged(() => {
-        void refresh().catch((reason) => {
-          void desktopBridge.logUiError(
-            `Catalogue refresh event failed: ${errorText(reason)}`,
-          );
-        });
-      }),
-      desktopBridge.getDiscoveryStatus(),
-      desktopBridge.appInfo(),
-      desktopBridge.updaterConfiguration(),
-    ])
-      .then(
-        async ([
-          loaded,
-          unlistenProgress,
-          unlistenJobs,
-          unlistenDrop,
-          tools,
-          unlistenDiscovery,
-          unlistenCatalogue,
-          loadedDiscoveryStatus,
-          loadedApplicationInfo,
-          loadedUpdaterConfiguration,
-        ]) => {
-          if (disposed) {
-            unlistenProgress();
-            unlistenJobs();
-            unlistenDrop();
-            unlistenDiscovery();
-            unlistenCatalogue();
-            return;
-          }
-          stopProgress = unlistenProgress;
-          stopJobs = unlistenJobs;
-          stopDrop = unlistenDrop;
-          stopDiscovery = unlistenDiscovery;
-          stopCatalogue = unlistenCatalogue;
-          settingsRef.current = loaded;
-          savingSettings.setLatest(loaded);
-          setSettings(loaded);
-          setDateOverride(
-            loaded.ingestDateOrganization === 'original-file-dates'
-              ? 'original-file-dates'
-              : 'today',
-          );
-          setMediaTools(tools);
-          setApplicationInfo(loadedApplicationInfo);
-          setUpdaterConfiguration(loadedUpdaterConfiguration);
-          setUpdateStatus(
-            loadedUpdaterConfiguration.configured
-              ? 'Not checked in this session'
-              : 'Automatic updates not configured',
-          );
-          setDiscoveryStatus(loadedDiscoveryStatus);
-          setView((loaded.startupPage as View | undefined) ?? 'Library');
-          setJobs(await desktopBridge.initializeIngestJobs());
-          setBackupJobs(await desktopBridge.initializeBackupJobs());
-          setProcessingJobs(await desktopBridge.initializeProcessingJobs());
-          setAnalysisResults(await desktopBridge.listAnalysisResults());
-          setArchiveRestoreJobs(
-            await desktopBridge.initializeArchiveRestoreJobs(),
-          );
-          if (loaded.initializedCataloguePath) {
-            const before = await desktopBridge.catalogueSignature();
-            let nextCatalogue = await desktopBridge.loadCatalogue();
-            const after = await desktopBridge.catalogueSignature();
-            if (after !== before)
-              nextCatalogue = await desktopBridge.loadCatalogue();
-            catalogueSignature.current = after;
-            commitCatalogue(nextCatalogue);
-          }
-        },
-      )
-      .catch((reason) => {
-        const detail = errorText(reason);
-        setError(`Startup failed: ${detail}`);
-        void desktopBridge.logUiError(`Startup failed: ${detail}`);
-      });
-    return () => {
-      disposed = true;
-      stopProgress?.();
-      stopJobs?.();
-      stopDrop?.();
-      stopDiscovery?.();
-      stopCatalogue?.();
+    let acceptingInput = false;
+    let changedWhileLoading = false;
+    const stops: Array<() => void> = [];
+    const listen = async (registration: Promise<() => void>) => {
+      const stop = await registration;
+      if (disposed) stop();
+      else stops.push(stop);
     };
-  }, [commitCatalogue, native, refresh, savingSettings]);
+    const start = async () => {
+      const times: Record<string, number> = {};
+      let stage: StartupStep = 'settings';
+      let since = startupStart;
+      const advance = (next?: StartupStep) => {
+        const now = performance.now();
+        times[stage] = Math.round(now - since);
+        since = now;
+        if (next) stage = next;
+        setStep(next);
+      };
+      // Skip the discarded StrictMode mount and establish the device identity
+      // before any other command reads or creates the settings file.
+      await Promise.resolve();
+      if (disposed) return;
+      const loaded = await desktopBridge.loadSettings();
+      if (disposed) return;
+      void desktopBridge
+        .mediaToolsStatus()
+        .then((tools) => {
+          if (!disposed) setMediaTools(tools);
+        })
+        .catch(() => {
+          if (!disposed)
+            setMediaTools({ ffmpegAvailable: false, ffprobeAvailable: false });
+        });
+      const [status, info, updater] = await Promise.all([
+        desktopBridge.getDiscoveryStatus(),
+        desktopBridge.appInfo(),
+        desktopBridge.updaterConfiguration(),
+        listen(desktopBridge.onProgress(setProgress)),
+        listen(desktopBridge.onIngestJobsChanged(receiveJobs)),
+        listen(
+          desktopBridge.onFileDrop((paths) => {
+            if (!acceptingInput) {
+              setMessage(
+                'Startup was still in progress. Drop your files again to start an inventory.',
+              );
+              return;
+            }
+            setInventory(undefined);
+            setInventoryError('');
+            setInventoryLoading(true);
+            setSources((current) => [...new Set([...current, ...paths])]);
+          }),
+        ),
+        listen(desktopBridge.onDiscoveryProgress(setDiscoveryStatus)),
+        listen(
+          desktopBridge.onCatalogueChanged(() => {
+            if (!acceptingInput) {
+              changedWhileLoading = true;
+              return;
+            }
+            void refresh().catch((reason) => {
+              void desktopBridge.logUiError(
+                `Catalogue refresh event failed: ${errorText(reason)}`,
+              );
+            });
+          }),
+        ),
+      ]);
+      if (disposed) return;
+      settingsRef.current = loaded;
+      savingSettings.setLatest(loaded);
+      setSettings(loaded);
+      setDateOverride(
+        loaded.ingestDateOrganization === 'original-file-dates'
+          ? 'original-file-dates'
+          : 'today',
+      );
+      setDiscoveryStatus(status);
+      advance('ingest');
+      const ingest = await desktopBridge.initializeIngestJobs();
+      if (disposed) return;
+      setJobs(ingest);
+      advance('jobs');
+      const backups = await desktopBridge.initializeBackupJobs();
+      if (disposed) return;
+      setBackupJobs(backups);
+      try {
+        const processing = await desktopBridge.initializeProcessingJobs();
+        if (disposed) return;
+        const results = await desktopBridge.listAnalysisResults();
+        if (disposed) return;
+        setProcessingJobs(processing);
+        setAnalysisResults(results);
+        setProcessingError('');
+      } catch (reason) {
+        if (disposed) return;
+        // A damaged optional store must not lock the user out of ingest.
+        setProcessingError('Processing could not load. ' + errorText(reason));
+      }
+      const restores = await desktopBridge.initializeArchiveRestoreJobs();
+      if (disposed) return;
+      setArchiveRestoreJobs(restores);
+      if (loaded.initializedCataloguePath) {
+        advance('catalogue');
+        changedWhileLoading = false;
+        const before = await desktopBridge.catalogueSignature();
+        if (disposed) return;
+        let next = await desktopBridge.loadCatalogue();
+        if (disposed) return;
+        const after = await desktopBridge.catalogueSignature();
+        if (disposed) return;
+        if (changedWhileLoading || before !== after) {
+          advance('refresh');
+          next = await desktopBridge.loadCatalogue();
+          if (disposed) return;
+        }
+        catalogueSignature.current = after;
+        commitCatalogue(next);
+      }
+      setApplicationInfo(info);
+      setUpdaterConfiguration(updater);
+      setUpdateStatus(
+        updater.configured
+          ? 'Not checked in this session'
+          : 'Automatic updates not configured',
+      );
+      setView((loaded.startupPage as View | undefined) ?? 'Library');
+      acceptingInput = true;
+      advance();
+      startupTimings.current = times;
+    };
+    const cleanup = () => {
+      disposed = true;
+      for (const stop of stops.splice(0)) stop();
+    };
+    void start().catch((reason) => {
+      if (disposed) return;
+      cleanup();
+      const detail = errorText(reason) || 'Could not open the workspace.';
+      setStartupError(detail);
+      void desktopBridge.logUiError(`Startup failed: ${detail}`);
+    });
+    return cleanup;
+  }, [attempt, commitCatalogue, native, refresh, savingSettings, startupStart]);
   useEffect(() => {
     if (!native) return;
     let stop: (() => void) | undefined;
@@ -1183,13 +1234,19 @@ export function App() {
   useEffect(() => {
     if (!native || !configured) return;
     let current = true;
+    let pending = false;
     const refresh = () => {
+      if (pending) return;
+      pending = true;
       void desktopBridge
         .getResourceGovernorStatus()
         .then((status) => {
           if (current) setResourceStatus(status);
         })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          pending = false;
+        });
     };
     refresh();
     const timer = window.setInterval(refresh, 1_000);
@@ -1471,10 +1528,13 @@ export function App() {
     const mediaIds = catalogue.media
       .filter((item) => item.thumbnailPath)
       .map((item) => item.id);
-    void desktopBridge
-      .loadThumbnailSources(mediaIds)
+    const lookup = mediaIds.length
+      ? desktopBridge.loadThumbnailSources(mediaIds)
+      : Promise.resolve<Record<string, string>>({});
+    void lookup
       .then((sources) => {
-        setThumbnailSourceRequestCount((count) => count + 1);
+        if (mediaIds.length)
+          setThumbnailSourceRequestCount((count) => count + 1);
         if (generation === thumbnailSourceGeneration.current) {
           setThumbnailSources((current) => {
             const next = { ...current };
@@ -1505,8 +1565,10 @@ export function App() {
     if (!native) return;
     const mediaIds = catalogue.media.map((item) => item.id);
     let current = true;
-    void desktopBridge
-      .loadHoverPreviewStatuses(mediaIds)
+    const lookup = mediaIds.length
+      ? desktopBridge.loadHoverPreviewStatuses(mediaIds)
+      : Promise.resolve<string[]>([]);
+    void lookup
       .then((ready) => {
         if (current) setPreviewStoredIds(new Set(ready));
       })
@@ -1728,13 +1790,10 @@ export function App() {
           const itemFolder =
             item.relativePath.split('/').slice(0, -1).join('/') ||
             'Master Bin root';
-          const logicalIds = new Set(
-            expandLogicalMediaIds([item.id], catalogue.media),
-          );
           const usage = usageProjectId
             ? currentProjectUsageForLogicalRecording(
                 usageProjectId,
-                logicalIds,
+                new Set(expandLogicalMediaIds([item.id], catalogue.media)),
                 projectUsageEvidence,
               )
             : undefined;
@@ -1771,6 +1830,41 @@ export function App() {
       usageProjectId,
     ],
   );
+  // Keep selection and search over the full catalogue. Mount only the first
+  // few rows at startup and extend the list as the user approaches its end.
+  const [cardLimit, setCardLimit] = useState(60);
+  const moreCards = useRef<HTMLButtonElement>(null);
+  const focusAfterMount = useRef<string | undefined>(undefined);
+  const mountedCount = Math.min(
+    filtered.length,
+    Math.max(
+      cardLimit,
+      libraryLocateId
+        ? filtered.findIndex((item) => item.id === libraryLocateId) + 1
+        : 0,
+    ),
+  );
+  const showMoreCards = useCallback(() => {
+    setCardLimit(mountedCount + 60);
+  }, [mountedCount]);
+  useEffect(() => {
+    const button = moreCards.current;
+    if (!button || !window.IntersectionObserver || viewerMediaId) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) showMoreCards();
+      },
+      { root: libraryPanelRef.current, rootMargin: '480px 0px' },
+    );
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, [showMoreCards, view, viewerMediaId, filtered.length]);
+  useEffect(() => {
+    if (focusAfterMount.current) {
+      libraryCardRefs.current.get(focusAfterMount.current)?.focus();
+      focusAfterMount.current = undefined;
+    }
+  }, [mountedCount]);
   const replaceSelection = useCallback(
     (ids: string[], anchor: string | undefined, recordHistory = true) => {
       const known = new Set(catalogue.media.map((item) => item.id));
@@ -1994,6 +2088,12 @@ export function App() {
       setLibraryLocateId(undefined);
       return;
     }
+    setCardLimit((previous) =>
+      Math.max(
+        previous,
+        filtered.findIndex((item) => item.id === libraryLocateId) + 1,
+      ),
+    );
     const frame = window.requestAnimationFrame(() => {
       card.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
       card.focus({ preventScroll: true });
@@ -2011,6 +2111,7 @@ export function App() {
     [catalogue.media, catalogue.projects],
   );
   useEffect(() => {
+    if (!ready) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (view !== 'Library') return;
       const target = event.target as HTMLElement | null;
@@ -2092,6 +2193,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    ready,
     contextMenu,
     filtered,
     redoSelection,
@@ -2908,14 +3010,15 @@ export function App() {
         `Pending detail: ${discoveryStatus.pendingDetails.stabilizing} stabilizing, ${discoveryStatus.pendingDetails.needsFullVerification} await verification or review, ${discoveryStatus.pendingDetails.changedDuringScan} changed during scan`,
         `Pending reasons: ${pendingSummary.text}`,
         `Jobs: ${JSON.stringify(jobCounts)}`,
-        `FFmpeg: ${mediaTools?.ffmpegAvailable ? 'available' : 'unavailable'}`,
-        `FFprobe: ${mediaTools?.ffprobeAvailable ? 'available' : 'unavailable'}`,
+        `FFmpeg: ${!mediaTools ? 'checking' : mediaTools.ffmpegAvailable ? 'available' : 'unavailable'}`,
+        `FFprobe: ${!mediaTools ? 'checking' : mediaTools.ffprobeAvailable ? 'available' : 'unavailable'}`,
         `Thumbnail source batches: ${thumbnailSourceRequestCount}`,
         `Static thumbnail queue: ${staticThumbnailQueueStatus.active ? 1 : 0} active, ${staticThumbnailQueueStatus.queued} queued`,
         `Hover preview queue: ${previewQueueStatus.active ? 1 : 0} active, ${previewQueueStatus.queued} queued`,
         `Resource profile: ${resourceStatus?.profile ?? settings.resourceProfile}`,
         `Volume admission: ${resourceStatus?.volumes.reduce((total, volume) => total + volume.activeReaders, 0) ?? 0} readers, ${resourceStatus?.volumes.reduce((total, volume) => total + volume.activeWriters, 0) ?? 0} writers, ${resourceStatus?.queuedWorkers ?? 0} waiting`,
         `Volume bytes: ${resourceStatus?.volumes.reduce((total, volume) => total + volume.bytesRead, 0) ?? 0} read, ${resourceStatus?.volumes.reduce((total, volume) => total + volume.bytesWritten, 0) ?? 0} written`,
+        `Startup timings (ms): ${JSON.stringify(startupTimings.current)}`,
         `Playback timings (ms): ${JSON.stringify(viewerPlaybackMetrics)}`,
       ].join('\r\n'),
     );
@@ -3407,21 +3510,19 @@ export function App() {
     setProcessingJobs(nextJobs);
     setAnalysisResults(nextResults);
   };
-  const queueProcessing = async (mediaIds: string[]) => {
+  const queueProcessing = async (
+    mediaIds: string[],
+    configuration: import('./bridge').ProcessingConfiguration,
+  ) => {
     setProcessingBusy(true);
     setError('');
     try {
       for (const mediaId of mediaIds) {
-        await desktopBridge.enqueueProcessingJob(mediaId, {
-          schemaVersion: 1,
-          transcript: true,
-          visualObservations: true,
-          execution: 'local-only',
-        });
+        await desktopBridge.enqueueProcessingJob(mediaId, configuration);
       }
       await refreshProcessing();
       setMessage(
-        `${mediaIds.length} recording${mediaIds.length === 1 ? '' : 's'} queued. PIMP Light will not run inference until a compatible local worker is installed in a future milestone.`,
+        `${mediaIds.length} recording${mediaIds.length === 1 ? '' : 's'} checked against saved jobs and results. New requests wait for a compatible worker. Light does not run inference.`,
       );
     } catch (reason) {
       setError(errorText(reason));
@@ -3695,6 +3796,21 @@ export function App() {
     'Diagnostics',
   ];
 
+  if (step)
+    return (
+      <StartupScreen
+        key={attempt}
+        step={step}
+        started={startupStart}
+        error={startupError}
+        onRetry={() => {
+          setStartupStart(performance.now());
+          setStartupError('');
+          setStep('settings');
+          setAttempt((n) => n + 1);
+        }}
+      />
+    );
   return (
     <div
       className={`app-shell ${settings.sidebarCollapsed ? 'sidebar-collapsed' : ''}`}
@@ -5646,17 +5762,21 @@ export function App() {
                     <div>
                       <dt>FFmpeg</dt>
                       <dd>
-                        {mediaTools?.ffmpegAvailable
-                          ? 'Available'
-                          : 'Unavailable'}
+                        {!mediaTools
+                          ? 'Checking…'
+                          : mediaTools.ffmpegAvailable
+                            ? 'Available'
+                            : 'Unavailable'}
                       </dd>
                     </div>
                     <div>
                       <dt>FFprobe</dt>
                       <dd>
-                        {mediaTools?.ffprobeAvailable
-                          ? 'Available'
-                          : 'Unavailable'}
+                        {!mediaTools
+                          ? 'Checking…'
+                          : mediaTools.ffprobeAvailable
+                            ? 'Available'
+                            : 'Unavailable'}
                       </dd>
                     </div>
                     <div>
@@ -5882,6 +6002,10 @@ export function App() {
               )}
             </div>
           </section>
+        ) : view === 'Processing' && processingError ? (
+          <p className="error" role="alert">
+            {processingError}
+          </p>
         ) : view === 'Processing' ? (
           <ProcessingWorkspace
             media={catalogue.media}
@@ -6617,331 +6741,381 @@ export function App() {
                     </button>
                   </div>
                 ) : (
-                  <div
-                    className="cards"
-                    style={
-                      {
-                        '--library-thumbnail-width': `${settings.libraryThumbnailWidth}px`,
-                      } as CSSProperties
-                    }
-                    role="listbox"
-                    aria-label="Media library"
-                    aria-multiselectable="true"
-                  >
-                    {filtered.map((item) => (
-                      <article
-                        className={`${selected.includes(item.id) ? 'selected' : ''} ${libraryLocateId === item.id ? 'located' : ''}`.trim()}
-                        key={item.id}
-                        ref={(element) => {
-                          if (element)
-                            libraryCardRefs.current.set(item.id, element);
-                          else libraryCardRefs.current.delete(item.id);
-                        }}
-                        role="option"
-                        data-media-id={item.id}
-                        data-native-drag={
-                          native && item.available ? 'true' : undefined
-                        }
-                        draggable={false}
-                        title={
-                          item.available
-                            ? 'Drag the original file to another Windows application'
-                            : undefined
-                        }
-                        tabIndex={0}
-                        aria-selected={selected.includes(item.id)}
-                        onDragStart={(event) => event.preventDefault()}
-                        onPointerDown={(event) => {
-                          if (item.available)
-                            beginNativeDrag(event, mediaDrag(item));
-                        }}
-                        onPointerMove={continueNativeDrag}
-                        onPointerUp={cancelPendingNativeDrag}
-                        onPointerCancel={cancelPendingNativeDrag}
-                        onLostPointerCapture={cancelPendingNativeDrag}
-                        onMouseDown={(event) => {
-                          const target = event.target as HTMLElement;
-                          if (
-                            event.shiftKey &&
-                            !target.closest(
-                              'input, textarea, [contenteditable="true"]',
-                            )
-                          )
-                            event.preventDefault();
-                        }}
-                        onClick={(event) => {
-                          if (
-                            suppressClickAfterNativeDrag(`media:${item.id}`)
-                          ) {
-                            event.preventDefault();
-                            return;
-                          }
-                          setContextMenu(undefined);
-                          selectRecording(item.id, {
-                            toggle: event.ctrlKey || event.metaKey,
-                            range: event.shiftKey,
-                          });
-                        }}
-                        onDoubleClick={() => openClipViewer(item.id)}
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === 'ContextMenu' ||
-                            (event.shiftKey && event.key === 'F10')
-                          ) {
-                            event.preventDefault();
-                            const bounds =
-                              event.currentTarget.getBoundingClientRect();
-                            setContextMenu({
-                              mediaId: item.id,
-                              x: Math.max(
-                                8,
-                                Math.min(
-                                  bounds.left + 24,
-                                  window.innerWidth - 250,
-                                ),
-                              ),
-                              y: Math.max(
-                                8,
-                                Math.min(
-                                  bounds.top + 24,
-                                  window.innerHeight - 300,
-                                ),
-                              ),
-                            });
-                            return;
-                          }
-                          if (
-                            [
-                              'ArrowLeft',
-                              'ArrowUp',
-                              'ArrowRight',
-                              'ArrowDown',
-                            ].includes(event.key)
-                          ) {
-                            event.preventDefault();
-                            const offset =
-                              event.key === 'ArrowLeft' ||
-                              event.key === 'ArrowUp'
-                                ? -1
-                                : 1;
-                            const index = filtered.findIndex(
-                              (candidate) => candidate.id === item.id,
-                            );
-                            const target = filtered[index + offset];
-                            if (!target) return;
-                            libraryCardRefs.current.get(target.id)?.focus();
-                            if (event.shiftKey)
-                              selectRecording(target.id, {
-                                toggle: true,
-                                range: true,
+                  <>
+                    <div
+                      className="cards"
+                      style={
+                        {
+                          '--library-thumbnail-width': `${settings.libraryThumbnailWidth}px`,
+                        } as CSSProperties
+                      }
+                      role="listbox"
+                      aria-label="Media library"
+                      aria-multiselectable="true"
+                    >
+                      {filtered
+                        .slice(0, mountedCount)
+                        .map((item, indexInList) => (
+                          <article
+                            className={`${selected.includes(item.id) ? 'selected' : ''} ${libraryLocateId === item.id ? 'located' : ''}`.trim()}
+                            key={item.id}
+                            ref={(element) => {
+                              if (element)
+                                libraryCardRefs.current.set(item.id, element);
+                              else libraryCardRefs.current.delete(item.id);
+                            }}
+                            role="option"
+                            aria-setsize={filtered.length}
+                            aria-posinset={indexInList + 1}
+                            data-media-id={item.id}
+                            data-native-drag={
+                              native && item.available ? 'true' : undefined
+                            }
+                            draggable={false}
+                            title={
+                              item.available
+                                ? 'Drag the original file to another Windows application'
+                                : undefined
+                            }
+                            tabIndex={0}
+                            aria-selected={selected.includes(item.id)}
+                            onDragStart={(event) => event.preventDefault()}
+                            onPointerDown={(event) => {
+                              if (item.available)
+                                beginNativeDrag(event, mediaDrag(item));
+                            }}
+                            onPointerMove={continueNativeDrag}
+                            onPointerUp={cancelPendingNativeDrag}
+                            onPointerCancel={cancelPendingNativeDrag}
+                            onLostPointerCapture={cancelPendingNativeDrag}
+                            onMouseDown={(event) => {
+                              const target = event.target as HTMLElement;
+                              if (
+                                event.shiftKey &&
+                                !target.closest(
+                                  'input, textarea, [contenteditable="true"]',
+                                )
+                              )
+                                event.preventDefault();
+                            }}
+                            onClick={(event) => {
+                              if (
+                                suppressClickAfterNativeDrag(`media:${item.id}`)
+                              ) {
+                                event.preventDefault();
+                                return;
+                              }
+                              setContextMenu(undefined);
+                              selectRecording(item.id, {
+                                toggle: event.ctrlKey || event.metaKey,
+                                range: event.shiftKey,
                               });
-                            return;
-                          }
-                          if (event.key === 'Enter') {
-                            event.preventDefault();
-                            openClipViewer(item.id);
-                            return;
-                          }
-                          if (event.key.toLowerCase() === 'k') {
-                            event.preventDefault();
-                            openClipViewer(item.id);
-                            window.requestAnimationFrame(
-                              () => void viewerVideoRef.current?.play(),
-                            );
-                            return;
-                          }
-                          if (event.key === ' ') {
-                            event.preventDefault();
-                            selectRecording(item.id, {
-                              toggle: true,
-                              range: event.shiftKey,
-                            });
-                          }
-                        }}
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          if (!selected.includes(item.id)) {
-                            selectRecording(item.id, {
-                              toggle: false,
-                              range: false,
-                            });
-                          }
-                          setContextMenu({
-                            mediaId: item.id,
-                            x: Math.max(
-                              8,
-                              Math.min(event.clientX, window.innerWidth - 250),
-                            ),
-                            y: Math.max(
-                              8,
-                              Math.min(event.clientY, window.innerHeight - 300),
-                            ),
-                          });
-                        }}
-                      >
-                        <div
-                          className={`thumb ${!item.available ? 'unavailable' : ''}`}
-                        >
-                          <MediaThumbnail
-                            mediaId={item.id}
-                            fileType={item.fileType}
-                            thumbnailSource={thumbnailSources[item.id]}
-                            sourceAvailable={item.available}
-                            previewStored={previewStoredIds.has(item.id)}
-                            onPreviewPrepared={receivePreparedPreview}
-                            onThumbnailPrepared={receivePreparedThumbnail}
-                            previewKey={`${item.id}:${item.sha256}:${item.observedSize ?? ''}:${item.observedModifiedMillis ?? ''}`}
-                            previewCacheEpoch={previewCacheEpoch}
-                            enableHoverPreview={
-                              (settings.hoverPreviewsEnabled ?? true) &&
-                              settings.previewPreloading !== 'off' &&
-                              !clearingPreviewCache
-                            }
-                            holdFrame={settings.thumbnailHoldFrame ?? 'first'}
-                            preloading={
-                              settings.previewPreloading ?? 'visible-nearby'
-                            }
-                            allowBackgroundPreparation={activeJobs.length === 0}
-                          />
-                        </div>
-                        <div className="card-body">
-                          <div className="media-card-heading">
-                            <input
-                              className="media-select"
-                              type="checkbox"
-                              draggable={false}
-                              checked={selected.includes(item.id)}
-                              aria-label={`Select ${item.originalFilename}`}
-                              onPointerDown={(event) => event.stopPropagation()}
-                              onMouseDown={(event) => event.stopPropagation()}
-                              onClick={(event) => event.stopPropagation()}
-                              onKeyDown={(event) => event.stopPropagation()}
-                              onChange={() => {
-                                setContextMenu(undefined);
+                            }}
+                            onDoubleClick={() => openClipViewer(item.id)}
+                            onKeyDown={(event) => {
+                              if (
+                                event.key === 'ContextMenu' ||
+                                (event.shiftKey && event.key === 'F10')
+                              ) {
+                                event.preventDefault();
+                                const bounds =
+                                  event.currentTarget.getBoundingClientRect();
+                                setContextMenu({
+                                  mediaId: item.id,
+                                  x: Math.max(
+                                    8,
+                                    Math.min(
+                                      bounds.left + 24,
+                                      window.innerWidth - 250,
+                                    ),
+                                  ),
+                                  y: Math.max(
+                                    8,
+                                    Math.min(
+                                      bounds.top + 24,
+                                      window.innerHeight - 300,
+                                    ),
+                                  ),
+                                });
+                                return;
+                              }
+                              if (
+                                [
+                                  'ArrowLeft',
+                                  'ArrowUp',
+                                  'ArrowRight',
+                                  'ArrowDown',
+                                ].includes(event.key)
+                              ) {
+                                event.preventDefault();
+                                const offset =
+                                  event.key === 'ArrowLeft' ||
+                                  event.key === 'ArrowUp'
+                                    ? -1
+                                    : 1;
+                                const index = filtered.findIndex(
+                                  (candidate) => candidate.id === item.id,
+                                );
+                                const target = filtered[index + offset];
+                                if (!target) return;
+                                const targetCard = libraryCardRefs.current.get(
+                                  target.id,
+                                );
+                                if (targetCard) targetCard.focus();
+                                else {
+                                  focusAfterMount.current = target.id;
+                                  showMoreCards();
+                                }
+                                if (event.shiftKey)
+                                  selectRecording(target.id, {
+                                    toggle: true,
+                                    range: true,
+                                  });
+                                return;
+                              }
+                              if (event.key === 'Enter') {
+                                event.preventDefault();
+                                openClipViewer(item.id);
+                                return;
+                              }
+                              if (event.key.toLowerCase() === 'k') {
+                                event.preventDefault();
+                                openClipViewer(item.id);
+                                window.requestAnimationFrame(
+                                  () => void viewerVideoRef.current?.play(),
+                                );
+                                return;
+                              }
+                              if (event.key === ' ') {
+                                event.preventDefault();
                                 selectRecording(item.id, {
                                   toggle: true,
+                                  range: event.shiftKey,
+                                });
+                              }
+                            }}
+                            onContextMenu={(event) => {
+                              event.preventDefault();
+                              if (!selected.includes(item.id)) {
+                                selectRecording(item.id, {
+                                  toggle: false,
                                   range: false,
                                 });
-                              }}
-                            />
-                            <strong title={item.originalFilename}>
-                              {item.originalFilename}
-                            </strong>
-                            <small>
-                              {duration(item.technical.durationSeconds)}
-                            </small>
-                          </div>
-                          {item.favourite && (
-                            <span className="favourite" aria-label="Favourite">
-                              <Star size={13} fill="currentColor" /> Favourite
-                            </span>
-                          )}
-                          {temporaryStorageIds.has(item.id) && (
-                            <span
-                              className="temporary-storage"
-                              aria-label={
-                                item.available
-                                  ? 'Marked for temporary external storage; currently available'
-                                  : 'Intentionally stored elsewhere; unavailable on this device'
                               }
+                              setContextMenu({
+                                mediaId: item.id,
+                                x: Math.max(
+                                  8,
+                                  Math.min(
+                                    event.clientX,
+                                    window.innerWidth - 250,
+                                  ),
+                                ),
+                                y: Math.max(
+                                  8,
+                                  Math.min(
+                                    event.clientY,
+                                    window.innerHeight - 300,
+                                  ),
+                                ),
+                              });
+                            }}
+                          >
+                            <div
+                              className={`thumb ${!item.available ? 'unavailable' : ''}`}
                             >
-                              {item.available
-                                ? 'Temporary storage marked'
-                                : 'Stored elsewhere'}
-                            </span>
-                          )}
-                          <small title={item.relativePath}>
-                            {item.relativePath
-                              .split('/')
-                              .slice(0, -1)
-                              .join(' / ') || 'Master Bin'}
-                          </small>
-                          <div className="pills">
-                            {logicalTags(item, catalogue.media).map((tag) => (
-                              <span className="tag-chip" key={tag}>
-                                <button
-                                  type="button"
-                                  title={`Filter Library by ${tag}`}
+                              <MediaThumbnail
+                                mediaId={item.id}
+                                fileType={item.fileType}
+                                thumbnailSource={thumbnailSources[item.id]}
+                                sourceAvailable={item.available}
+                                previewStored={previewStoredIds.has(item.id)}
+                                onPreviewPrepared={receivePreparedPreview}
+                                onThumbnailPrepared={receivePreparedThumbnail}
+                                previewKey={`${item.id}:${item.sha256}:${item.observedSize ?? ''}:${item.observedModifiedMillis ?? ''}`}
+                                previewCacheEpoch={previewCacheEpoch}
+                                enableHoverPreview={
+                                  (settings.hoverPreviewsEnabled ?? true) &&
+                                  settings.previewPreloading !== 'off' &&
+                                  !clearingPreviewCache
+                                }
+                                holdFrame={
+                                  settings.thumbnailHoldFrame ?? 'first'
+                                }
+                                preloading={
+                                  settings.previewPreloading ?? 'visible-nearby'
+                                }
+                                allowBackgroundPreparation={
+                                  activeJobs.length === 0
+                                }
+                              />
+                            </div>
+                            <div className="card-body">
+                              <div className="media-card-heading">
+                                <input
+                                  className="media-select"
+                                  type="checkbox"
+                                  draggable={false}
+                                  checked={selected.includes(item.id)}
+                                  aria-label={`Select ${item.originalFilename}`}
+                                  onPointerDown={(event) =>
+                                    event.stopPropagation()
+                                  }
+                                  onMouseDown={(event) =>
+                                    event.stopPropagation()
+                                  }
                                   onClick={(event) => event.stopPropagation()}
-                                  onContextMenu={(event) => {
-                                    event.preventDefault();
-                                    event.stopPropagation();
-                                    setTagFilters((current) =>
-                                      current.includes(tag)
-                                        ? current
-                                        : [...current, tag],
-                                    );
-                                  }}
-                                >
-                                  {tag}
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`Remove tag ${tag} from ${item.originalFilename}`}
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    void updateRecording(item.id, {
-                                      removeTags: [tag],
+                                  onKeyDown={(event) => event.stopPropagation()}
+                                  onChange={() => {
+                                    setContextMenu(undefined);
+                                    selectRecording(item.id, {
+                                      toggle: true,
+                                      range: false,
                                     });
                                   }}
+                                />
+                                <strong title={item.originalFilename}>
+                                  {item.originalFilename}
+                                </strong>
+                                <small>
+                                  {duration(item.technical.durationSeconds)}
+                                </small>
+                              </div>
+                              {item.favourite && (
+                                <span
+                                  className="favourite"
+                                  aria-label="Favourite"
                                 >
-                                  ×
-                                </button>
-                              </span>
-                            ))}
-                          </div>
-                          <div className="projects">
-                            {logicalProjectIds(item, catalogue.media).map(
-                              (id) => {
-                                const project = catalogue.projects.find(
-                                  (candidate) => candidate.id === id,
-                                );
-                                return (
-                                  <button
-                                    type="button"
-                                    key={id}
-                                    onMouseDown={(event) =>
-                                      event.stopPropagation()
-                                    }
-                                    onClick={(event) => {
-                                      event.stopPropagation();
-                                      if (project) {
-                                        setView('Projects');
-                                        openProject(project);
-                                      }
-                                    }}
-                                  >
-                                    {project?.name ?? id}
-                                  </button>
-                                );
-                              },
-                            )}
-                          </div>
-                          <footer>
-                            <span>
-                              <Clock3 size={12} />
-                              {item.captureDate?.slice(0, 10) ?? 'Date unknown'}
-                            </span>
-                            <span>
-                              {item.attachedAudioId ? (
-                                <>
-                                  <Volume2 size={12} /> 2 associated files
-                                </>
-                              ) : item.technical.hasAudio === false ? (
-                                <VolumeX size={12} />
-                              ) : null}
-                            </span>
-                            <span>{size(item.technical.sizeBytes)}</span>
-                            <span>
-                              {item.available
-                                ? 'Available locally'
-                                : 'Synchronizing / unavailable locally'}
-                            </span>
-                          </footer>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
+                                  <Star size={13} fill="currentColor" />{' '}
+                                  Favourite
+                                </span>
+                              )}
+                              {temporaryStorageIds.has(item.id) && (
+                                <span
+                                  className="temporary-storage"
+                                  aria-label={
+                                    item.available
+                                      ? 'Marked for temporary external storage; currently available'
+                                      : 'Intentionally stored elsewhere; unavailable on this device'
+                                  }
+                                >
+                                  {item.available
+                                    ? 'Temporary storage marked'
+                                    : 'Stored elsewhere'}
+                                </span>
+                              )}
+                              <small title={item.relativePath}>
+                                {item.relativePath
+                                  .split('/')
+                                  .slice(0, -1)
+                                  .join(' / ') || 'Master Bin'}
+                              </small>
+                              <div className="pills">
+                                {logicalTags(item, catalogue.media).map(
+                                  (tag) => (
+                                    <span className="tag-chip" key={tag}>
+                                      <button
+                                        type="button"
+                                        title={`Filter Library by ${tag}`}
+                                        onClick={(event) =>
+                                          event.stopPropagation()
+                                        }
+                                        onContextMenu={(event) => {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          setTagFilters((current) =>
+                                            current.includes(tag)
+                                              ? current
+                                              : [...current, tag],
+                                          );
+                                        }}
+                                      >
+                                        {tag}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove tag ${tag} from ${item.originalFilename}`}
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          void updateRecording(item.id, {
+                                            removeTags: [tag],
+                                          });
+                                        }}
+                                      >
+                                        ×
+                                      </button>
+                                    </span>
+                                  ),
+                                )}
+                              </div>
+                              <div className="projects">
+                                {logicalProjectIds(item, catalogue.media).map(
+                                  (id) => {
+                                    const project = catalogue.projects.find(
+                                      (candidate) => candidate.id === id,
+                                    );
+                                    return (
+                                      <button
+                                        type="button"
+                                        key={id}
+                                        onMouseDown={(event) =>
+                                          event.stopPropagation()
+                                        }
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          if (project) {
+                                            setView('Projects');
+                                            openProject(project);
+                                          }
+                                        }}
+                                      >
+                                        {project?.name ?? id}
+                                      </button>
+                                    );
+                                  },
+                                )}
+                              </div>
+                              <footer>
+                                <span>
+                                  <Clock3 size={12} />
+                                  {item.captureDate?.slice(0, 10) ??
+                                    'Date unknown'}
+                                </span>
+                                <span>
+                                  {item.attachedAudioId ? (
+                                    <>
+                                      <Volume2 size={12} /> 2 associated files
+                                    </>
+                                  ) : item.technical.hasAudio === false ? (
+                                    <VolumeX size={12} />
+                                  ) : null}
+                                </span>
+                                <span>{size(item.technical.sizeBytes)}</span>
+                                <span>
+                                  {item.available
+                                    ? 'Available locally'
+                                    : 'Synchronizing / unavailable locally'}
+                                </span>
+                              </footer>
+                            </div>
+                          </article>
+                        ))}
+                    </div>
+                    {mountedCount < filtered.length && (
+                      <button
+                        type="button"
+                        className="library-more"
+                        ref={moreCards}
+                        onClick={() => {
+                          focusAfterMount.current = filtered[mountedCount]?.id;
+                          showMoreCards();
+                        }}
+                      >
+                        Show more recordings ({mountedCount} of{' '}
+                        {filtered.length})
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </section>

@@ -88,6 +88,42 @@ pub struct AnalysisResult {
     pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
+/// Persist only the local request supported by Light. No command strings,
+/// paths, provider credentials or model parameters are accepted here.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessingConfiguration {
+    schema_version: u32,
+    transcript: bool,
+    visual_observations: bool,
+    execution: String,
+}
+
+impl ProcessingConfiguration {
+    fn hash(&self) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        if self.schema_version != 1
+            || self.execution != "local-only"
+            || !(self.transcript || self.visual_observations)
+        {
+            return Err("Select a supported local processing request.".into());
+        }
+        // Hash the same JSON Value representation used for the original queue.
+        let value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn original_request() -> Self {
+        Self {
+            schema_version: 1,
+            transcript: true,
+            visual_observations: true,
+            execution: "local-only".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessingJob {
@@ -96,6 +132,8 @@ pub struct ProcessingJob {
     pub media_id: String,
     pub content_sha256: String,
     pub configuration_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<ProcessingConfiguration>,
     pub state: String,
     pub stage: String,
     pub progress: f64,
@@ -121,6 +159,7 @@ impl ProcessingJob {
             media_id: media_id.into(),
             content_sha256: content_sha256.to_ascii_lowercase(),
             configuration_hash: configuration_hash.to_ascii_lowercase(),
+            configuration: None,
             state: "queued".into(),
             stage: "Awaiting a compatible local analysis worker".into(),
             progress: 0.0,
@@ -224,6 +263,11 @@ pub fn validate_job(job: &ProcessingJob) -> Result<(), String> {
             job.id
         ));
     }
+    if let Some(config) = &job.configuration {
+        if !config.hash()?.eq_ignore_ascii_case(&job.configuration_hash) {
+            return Err("Processing settings do not match their recorded hash".into());
+        }
+    }
     if job.state == "completed" && job.result_id.as_deref().is_none_or(str::is_empty) {
         return Err(format!(
             "Completed processing job {} has no result evidence",
@@ -238,40 +282,43 @@ pub fn enqueue(
     results: &[AnalysisResult],
     media_id: &str,
     content_sha256: &str,
-    configuration_hash: &str,
+    configuration: ProcessingConfiguration,
 ) -> Result<ProcessingJob, String> {
-    if media_id.trim().is_empty() || !valid_hash(content_sha256) || !valid_hash(configuration_hash)
-    {
-        return Err(
-            "A stable media ID and SHA-256 content/configuration hashes are required".into(),
-        );
+    if media_id.trim().is_empty() || !valid_hash(content_sha256) {
+        return Err("A stable media ID and SHA-256 content hash are required".into());
     }
-    if let Some(existing) = jobs.iter().find(|job| {
-        job.media_id == media_id
-            && job.content_sha256.eq_ignore_ascii_case(content_sha256)
-            && job
-                .configuration_hash
-                .eq_ignore_ascii_case(configuration_hash)
+    let hash = configuration.hash()?;
+    let mut job = ProcessingJob::new(media_id, content_sha256, &hash);
+    job.configuration = Some(configuration);
+    let mut matches = results.iter().filter(|result| compatible(&job, result));
+    let candidate = matches.next();
+    if matches.next().is_some() {
+        return Err("Multiple compatible results require review".into());
+    }
+    if let Some(existing) = jobs.iter_mut().find(|item| {
+        item.media_id == media_id
+            && item.content_sha256.eq_ignore_ascii_case(content_sha256)
+            && item.configuration_hash.eq_ignore_ascii_case(&hash)
             && matches!(
-                job.state.as_str(),
+                item.state.as_str(),
                 "queued" | "running" | "paused" | "completed"
             )
     }) {
+        existing.configuration = job.configuration;
+        if existing.state == "completed"
+            && existing.result_id.as_deref() != candidate.map(|r| r.id.as_str())
+        {
+            return Err("Completed job has no matching saved result".into());
+        }
+        if let Some(result) =
+            candidate.filter(|_| matches!(existing.state.as_str(), "queued" | "running"))
+        {
+            complete(existing, result, "Recovered saved result");
+        }
         return Ok(existing.clone());
     }
-    let mut job = ProcessingJob::new(media_id, content_sha256, configuration_hash);
-    if let Some(result) = results.iter().find(|result| {
-        result.media_id == media_id
-            && result.content_sha256.eq_ignore_ascii_case(content_sha256)
-            && result
-                .configuration_hash
-                .eq_ignore_ascii_case(configuration_hash)
-    }) {
-        job.state = "completed".into();
-        job.stage = "Reused verified compatible result".into();
-        job.progress = 1.0;
-        job.completed_at = Some(Utc::now().to_rfc3339());
-        job.result_id = Some(result.id.clone());
+    if let Some(result) = candidate {
+        complete(&mut job, result, "Reused compatible result");
     }
     jobs.push(job.clone());
     Ok(job)
@@ -283,38 +330,20 @@ pub fn register_result(
     result: AnalysisResult,
 ) -> Result<AnalysisResult, String> {
     validate_result(&result)?;
-    if let Some(existing) = results.iter().find(|item| item.id == result.id) {
-        return if existing == &result {
-            Ok(existing.clone())
-        } else {
-            Err("Analysis result ID already exists with different evidence".into())
-        };
+    let stored = results.iter().find(|item| item.id == result.id);
+    if stored.is_some_and(|previous| previous != &result) {
+        return Err("Analysis result ID already exists with different evidence".into());
     }
-    let mut matched = false;
     for job in jobs.iter_mut().filter(|job| {
-        job.media_id == result.media_id
-            && job
-                .content_sha256
-                .eq_ignore_ascii_case(&result.content_sha256)
-            && job
-                .configuration_hash
-                .eq_ignore_ascii_case(&result.configuration_hash)
-            && !matches!(job.state.as_str(), "cancelled" | "completed")
+        compatible(job, &result)
+            && !matches!(job.state.as_str(), "cancelled" | "completed" | "paused")
+            && job.result_id.as_ref().is_none_or(|id| id == &result.id)
     }) {
-        job.state = "completed".into();
-        job.stage = "Compatible result registered".into();
-        job.progress = 1.0;
-        job.updated_at = Utc::now().to_rfc3339();
-        job.completed_at = Some(job.updated_at.clone());
-        job.result_id = Some(result.id.clone());
-        job.error = None;
-        matched = true;
+        complete(job, &result, "Compatible result registered");
     }
-    if !matched {
-        // Results may arrive before a device-local queue is reconstructed.
-        // Their stable identity still makes later enqueueing reusable.
+    if stored.is_none() {
+        results.push(result.clone());
     }
-    results.push(result.clone());
     Ok(result)
 }
 
@@ -358,6 +387,10 @@ pub fn retry(jobs: &mut [ProcessingJob], id: &str) -> Result<ProcessingJob, Stri
     ) {
         return Err("This processing job is not retryable".into());
     }
+    if job.configuration.is_none() {
+        return Err("Missing processing settings. Queue the recording again.".into());
+    }
+    job.result_id = None;
     job.state = "queued".into();
     job.stage = "Awaiting a compatible local analysis worker".into();
     job.progress = 0.0;
@@ -369,16 +402,107 @@ pub fn retry(jobs: &mut [ProcessingJob], id: &str) -> Result<ProcessingJob, Stri
     Ok(job.clone())
 }
 
-pub fn recover_interrupted(jobs: &mut [ProcessingJob]) -> bool {
-    let mut changed = false;
-    for job in jobs.iter_mut().filter(|job| job.state == "running") {
-        job.state = "interrupted".into();
-        job.stage = "Interrupted before a durable result was committed".into();
-        job.updated_at = Utc::now().to_rfc3339();
-        job.error = Some("The application stopped while processing; retry is safe".into());
-        changed = true;
+fn compatible(job: &ProcessingJob, result: &AnalysisResult) -> bool {
+    job.media_id == result.media_id
+        && job
+            .content_sha256
+            .eq_ignore_ascii_case(&result.content_sha256)
+        && job
+            .configuration_hash
+            .eq_ignore_ascii_case(&result.configuration_hash)
+}
+
+fn complete(job: &mut ProcessingJob, result: &AnalysisResult, stage: &str) {
+    job.state = "completed".into();
+    job.stage = stage.into();
+    job.progress = 1.0;
+    job.updated_at = Utc::now().to_rfc3339();
+    job.completed_at = Some(job.updated_at.clone());
+    job.result_id = Some(result.id.clone());
+    job.error = None;
+}
+
+// The result store is committed first. Recover that exact evidence after a
+// crash between writes, without rerunning work or cancelling a user's pause.
+pub fn reconcile(jobs: &mut [ProcessingJob], results: &[AnalysisResult]) -> Result<bool, String> {
+    let mut by_id = BTreeMap::new();
+    let mut by_request = BTreeMap::new();
+    for result in results {
+        if by_id.insert(&result.id, result).is_some() {
+            return Err("Duplicate analysis result identity. Review saved results.".into());
+        }
+        let key = (
+            &result.media_id,
+            result.content_sha256.to_ascii_lowercase(),
+            result.configuration_hash.to_ascii_lowercase(),
+        );
+        by_request
+            .entry(key)
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(result));
     }
-    changed
+    let original = ProcessingConfiguration::original_request();
+    let original_hash = original.hash()?;
+    let mut changed = false;
+    for job in jobs {
+        if job.configuration.is_none()
+            && job.configuration_hash.eq_ignore_ascii_case(&original_hash)
+        {
+            job.configuration = Some(original.clone());
+            changed = true;
+        }
+        if job.state == "completed" {
+            if job
+                .result_id
+                .as_ref()
+                .and_then(|id| by_id.get(id))
+                .is_some_and(|result| compatible(job, result))
+            {
+                continue;
+            }
+            job.state = "interrupted".into();
+            job.stage = "Saved result is missing or incompatible".into();
+            job.error = Some("Review the saved result before retrying.".into());
+            job.progress = 0.0;
+            job.completed_at = None;
+            job.updated_at = Utc::now().to_rfc3339();
+            changed = true;
+            continue;
+        }
+        if !matches!(job.state.as_str(), "running" | "queued" | "interrupted") {
+            continue;
+        }
+        let key = (
+            &job.media_id,
+            job.content_sha256.to_ascii_lowercase(),
+            job.configuration_hash.to_ascii_lowercase(),
+        );
+        let candidate = match &job.result_id {
+            Some(id) => by_id
+                .get(id)
+                .copied()
+                .filter(|result| compatible(job, result)),
+            None => by_request.get(&key).copied().flatten(),
+        };
+        if let Some(result) = candidate {
+            complete(job, result, "Recovered saved result");
+            changed = true;
+        } else if job.state == "running" || (job.state == "queued" && job.configuration.is_none()) {
+            job.state = "interrupted".into();
+            job.stage = "Interrupted before a result could be confirmed".into();
+            job.updated_at = Utc::now().to_rfc3339();
+            job.error = Some(
+                if job.configuration.is_none() {
+                    "Settings unavailable. Queue the recording again with explicit settings."
+                } else {
+                    "No unique matching result was found. Review before retrying."
+                }
+                .into(),
+            );
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 pub fn merge_portable_extension(
@@ -438,7 +562,7 @@ mod tests {
             id: id.into(),
             media_id: "media-a".into(),
             content_sha256: "a".repeat(64),
-            configuration_hash: "b".repeat(64),
+            configuration_hash: ProcessingConfiguration::original_request().hash().unwrap(),
             started_at: "2026-01-01T00:00:00Z".into(),
             completed_at: "2026-01-01T00:00:01Z".into(),
             provenance: ModelProvenance {
@@ -485,7 +609,14 @@ mod tests {
     #[test]
     fn durable_job_validation_rejects_unsupported_or_impossible_state() {
         let mut jobs = vec![];
-        let mut job = enqueue(&mut jobs, &[], "media-a", &"a".repeat(64), &"b".repeat(64)).unwrap();
+        let mut job = enqueue(
+            &mut jobs,
+            &[],
+            "media-a",
+            &"a".repeat(64),
+            ProcessingConfiguration::original_request(),
+        )
+        .unwrap();
         assert!(validate_job(&job).is_ok());
         job.schema_version = 99;
         assert!(validate_job(&job).is_err());
@@ -503,7 +634,7 @@ mod tests {
             &[stored.clone()],
             "media-a",
             &"a".repeat(64),
-            &"b".repeat(64),
+            ProcessingConfiguration::original_request(),
         )
         .unwrap();
         assert_eq!(job.state, "completed");
@@ -514,7 +645,7 @@ mod tests {
                 &[stored],
                 "media-a",
                 &"a".repeat(64),
-                &"b".repeat(64)
+                ProcessingConfiguration::original_request()
             )
             .unwrap()
             .id,
@@ -525,11 +656,18 @@ mod tests {
     #[test]
     fn cancellation_pause_recovery_and_retry_are_durable_states() {
         let mut jobs = vec![];
-        let first = enqueue(&mut jobs, &[], "media-a", &"a".repeat(64), &"b".repeat(64)).unwrap();
+        let first = enqueue(
+            &mut jobs,
+            &[],
+            "media-a",
+            &"a".repeat(64),
+            ProcessingConfiguration::original_request(),
+        )
+        .unwrap();
         assert_eq!(pause(&mut jobs, &first.id).unwrap().state, "paused");
         assert_eq!(retry(&mut jobs, &first.id).unwrap().state, "queued");
         jobs[0].state = "running".into();
-        assert!(recover_interrupted(&mut jobs));
+        assert!(reconcile(&mut jobs, &[]).unwrap());
         assert_eq!(jobs[0].state, "interrupted");
         assert_eq!(retry(&mut jobs, &first.id).unwrap().attempt, 3);
         assert_eq!(cancel(&mut jobs, &first.id).unwrap().state, "cancelled");
@@ -538,7 +676,14 @@ mod tests {
     #[test]
     fn result_registration_is_idempotent_and_completes_matching_work() {
         let mut jobs = vec![];
-        enqueue(&mut jobs, &[], "media-a", &"a".repeat(64), &"b".repeat(64)).unwrap();
+        enqueue(
+            &mut jobs,
+            &[],
+            "media-a",
+            &"a".repeat(64),
+            ProcessingConfiguration::original_request(),
+        )
+        .unwrap();
         let mut results = vec![];
         register_result(&mut jobs, &mut results, result("result-a")).unwrap();
         assert_eq!(jobs[0].state, "completed");
@@ -547,6 +692,123 @@ mod tests {
         let mut conflict = result("result-a");
         conflict.summary = "different".into();
         assert!(register_result(&mut jobs, &mut results, conflict).is_err());
+    }
+
+    #[test]
+    fn request_round_trip_preserves_legacy_digest_and_rejects_tampering() {
+        use sha2::{Digest, Sha256};
+        let request = ProcessingConfiguration::original_request();
+        let previous = serde_json::json!({"schemaVersion":1,"transcript":true,"visualObservations":true,"execution":"local-only"});
+        assert_eq!(
+            request.hash().unwrap(),
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&previous).unwrap())
+            )
+        );
+        let mut jobs = vec![];
+        let queued = enqueue(&mut jobs, &[], "media-a", &"a".repeat(64), request.clone()).unwrap();
+        let mut json = serde_json::to_value(&queued).unwrap();
+        let restored: ProcessingJob = serde_json::from_value(json.clone()).unwrap();
+        validate_job(&restored).unwrap();
+        assert_eq!(restored.configuration, Some(request));
+        json["configuration"]["transcript"] = false.into();
+        assert!(validate_job(&serde_json::from_value(json.clone()).unwrap()).is_err());
+        json["configuration"]["path"] = "private".into();
+        assert!(serde_json::from_value::<ProcessingJob>(json).is_err());
+        let mut bad = ProcessingConfiguration::original_request();
+        bad.execution = "remote".into();
+        assert!(bad.hash().is_err());
+        bad.execution = "local-only".into();
+        bad.transcript = false;
+        bad.visual_observations = false;
+        assert!(bad.hash().is_err());
+    }
+
+    #[test]
+    fn legacy_jobs_only_recover_exact_settings_and_never_guess() {
+        let mut jobs = vec![];
+        enqueue(
+            &mut jobs,
+            &[],
+            "media-a",
+            &"a".repeat(64),
+            ProcessingConfiguration::original_request(),
+        )
+        .unwrap();
+        jobs[0].configuration = None;
+        let mut unknown = ProcessingJob::new("media-b", &"a".repeat(64), &"b".repeat(64));
+        let id = unknown.id.clone();
+        unknown.attempt = 4;
+        jobs.push(unknown);
+        assert!(reconcile(&mut jobs, &[]).unwrap());
+        assert!(jobs[0].configuration.is_some());
+        assert_eq!(jobs[1].state, "interrupted");
+        assert!(retry(&mut jobs, &id).is_err());
+        assert_eq!(jobs[1].attempt, 4);
+        assert!(!reconcile(&mut jobs, &[]).unwrap());
+    }
+
+    #[test]
+    fn restart_links_durable_results_after_partial_commit_once() {
+        let mut jobs = vec![];
+        let queued = enqueue(
+            &mut jobs,
+            &[],
+            "media-a",
+            &"a".repeat(64),
+            ProcessingConfiguration::original_request(),
+        )
+        .unwrap();
+        let mut results = vec![];
+        register_result(&mut jobs, &mut results, result("stored")).unwrap();
+        // Only the result write reached disk.
+        for state in ["queued", "running", "interrupted", "paused", "cancelled"] {
+            let mut copy = vec![queued.clone()];
+            copy[0].state = state.into();
+            let preserved = matches!(state, "paused" | "cancelled");
+            assert_eq!(reconcile(&mut copy, &results).unwrap(), !preserved);
+            if preserved {
+                assert_eq!(copy[0].state, state);
+            } else {
+                assert_eq!(copy[0].state, "completed");
+                assert_eq!(copy[0].result_id.as_deref(), Some("stored"));
+                assert_eq!(copy[0].attempt, 1);
+            }
+            assert!(!reconcile(&mut copy, &results).unwrap());
+        }
+        let mut copy = vec![queued.clone()];
+        register_result(&mut copy, &mut results, result("stored")).unwrap();
+        assert_eq!(copy[0].state, "completed");
+        assert_eq!(results.len(), 1);
+        assert!(reconcile(&mut copy, &[]).unwrap());
+        assert_eq!(copy[0].state, "interrupted");
+        assert!(!reconcile(&mut copy, &[result("different-id")]).unwrap());
+        assert!(reconcile(&mut copy, &results).unwrap());
+        assert_eq!(copy[0].state, "completed");
+    }
+
+    #[test]
+    fn recovery_rejects_wrong_content_settings_and_ambiguous_results() {
+        let mut jobs = vec![];
+        enqueue(
+            &mut jobs,
+            &[],
+            "media-a",
+            &"a".repeat(64),
+            ProcessingConfiguration::original_request(),
+        )
+        .unwrap();
+        jobs[0].state = "running".into();
+        let mut content = result("content");
+        content.content_sha256 = "c".repeat(64);
+        let mut config = result("other");
+        config.configuration_hash = "f".repeat(64);
+        assert!(reconcile(&mut jobs, &[content, config]).unwrap());
+        assert_eq!(jobs[0].state, "interrupted");
+        assert!(!reconcile(&mut jobs, &[result("one"), result("two")]).unwrap());
+        assert!(reconcile(&mut jobs, &[result("one"), result("one")]).is_err());
+        assert!(jobs[0].result_id.is_none());
     }
 
     #[test]

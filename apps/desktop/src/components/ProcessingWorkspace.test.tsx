@@ -73,7 +73,7 @@ const results: AnalysisResult[] = [
   },
 ];
 
-const renderWorkspace = () => {
+const renderWorkspace = (recordings = media) => {
   const handlers = {
     onQueue: vi.fn().mockResolvedValue(undefined),
     onPauseJob: vi.fn().mockResolvedValue(undefined),
@@ -84,7 +84,7 @@ const renderWorkspace = () => {
   };
   render(
     <ProcessingWorkspace
-      media={media}
+      media={recordings}
       selectedMediaIds={['media-a']}
       jobs={jobs}
       results={results}
@@ -103,11 +103,43 @@ describe('ProcessingWorkspace', () => {
     await user.click(
       screen.getByRole('button', { name: 'Queue selected (1)' }),
     );
-    expect(handlers.onQueue).toHaveBeenCalledWith(['media-a']);
+    expect(handlers.onQueue).toHaveBeenCalledWith(['media-a'], {
+      schemaVersion: 1,
+      execution: 'local-only',
+      transcript: true,
+      visualObservations: true,
+    });
     await user.click(screen.getByRole('button', { name: 'Pause' }));
     expect(handlers.onPauseJob).toHaveBeenCalledWith('job-a');
     await user.tab();
     expect(document.activeElement).toBeInstanceOf(HTMLElement);
+  });
+
+  it('queues explicit local settings and blocks empty requests', async () => {
+    const handlers = renderWorkspace();
+    const user = userEvent.setup();
+    const queue = screen.getByRole('button', { name: 'Queue selected (1)' });
+    const visual = screen.getByRole('checkbox', {
+      name: 'Visual observations',
+    });
+    visual.focus();
+    await user.keyboard(' ');
+    await user.click(queue);
+    expect(handlers.onQueue).toHaveBeenCalledWith(
+      ['media-a'],
+      expect.objectContaining({ transcript: true, visualObservations: false }),
+    );
+    await user.click(screen.getByRole('checkbox', { name: 'Transcript' }));
+    expect(queue).toBeDisabled();
+  });
+
+  it('keeps historical evidence searchable without navigating changed content', async () => {
+    const handlers = renderWorkspace([{ ...media[0], sha256: 'c'.repeat(64) }]);
+    expect(screen.getByText(/Historical result ·/)).toBeVisible();
+    const jump = screen.getByRole('button', { name: /Synthetic dialogue/ });
+    expect(jump).toBeDisabled();
+    await userEvent.click(jump);
+    expect(handlers.onOpenTimecode).not.toHaveBeenCalled();
   });
 
   it('searches observations and navigates to their Clip Viewer timecode', async () => {

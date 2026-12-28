@@ -106,3 +106,7 @@ A schema-2 finalization report may include `coverage`. It records the main proje
 ## Duplicate comparisons
 
 `DuplicateSelection` carries a common SHA-256 and size plus the expected media IDs and relative paths. Native code resolves only matching catalogue records. `DuplicateReport` contains the selected IDs, digest, bytes checked and completion time. Results are transient and never enter the Syncthing event streams, device integrity records, portable manifests or cleanup decisions.
+
+## Local processing requests
+
+Schema-1 jobs may include a validated `configuration` with `schemaVersion` 1, `execution` set to `local-only` and boolean `transcript` and `visualObservations` flags. At least one output is required. The hash covers the serialized JSON value used by the existing queue. Older hash-only jobs recover the previous default request only on an exact digest match. Unknown settings cannot be retried. The job store stays device-local and the portable analysis extension is unchanged.

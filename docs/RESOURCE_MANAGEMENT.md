@@ -83,3 +83,7 @@ Compute pending bytes during existing snapshot enumeration. Report estimates sep
 ## Duplicate comparisons
 
 Opening or filtering the review uses loaded metadata. Admit one comparison at a time, covering 2–64 selected copies. Read one file at a time with explicit-scan priority, checking cancellation during volume waits and between 1 MiB chunks. Count partial reads, throttle progress to about five updates per second plus file boundaries and hold the checked handles through final identity validation.
+
+## Startup workload
+
+Start automatic discovery, availability, enrichment and catalogue polling after recovery. Skip empty thumbnail batches. The Library initially mounts up to 60 cards and adds 60 near the scroll boundary. Direct location may mount through the required card. This limits initial work but does not evict previously mounted cards. Stage timings measure frontend waits before the first workspace render and exclude background tools and thumbnail completion.

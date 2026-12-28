@@ -742,3 +742,9 @@ A pending total cannot distinguish a missing device observation from failed veri
 ## 2026-12-28 — Review duplicate copies independently of cleanup
 
 Identical bytes can have distinct project references, notes, acquisition histories and paired audio. Use catalogue evidence to find candidates cheaply, preserve all stable IDs and verify selected copies explicitly. Keep this comparison separate from ingest duplicate skipping and Library integrity evidence. No choice of a preferred copy, storage saving or permission to remove files can be inferred from a match.
+
+## Startup readiness and interrupted analysis
+
+Keep the native event loop free during recovery. Publish the workspace after initial recovery and catalogue load so the first click cannot act on placeholder state. Keep media tool checks independent. Render Library cards incrementally without truncating search or selection.
+
+Keep typed local analysis options with the job. Recover an interrupted result write from a unique compatible record or the exact referenced result. Preserve paused and cancelled jobs. Display older observations as historical evidence without jumping to a different version of the recording.
