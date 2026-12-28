@@ -98,3 +98,7 @@ A schema-2 finalization report may include `coverage`. It records the main proje
 ## Restore test results
 
 `RestoreTestResult` is a transient command response keyed by backup ID. It contains the local test directory, verified counts, completion timestamp, total eligible project count and bounded per-project findings. A partial or failed dependency inspection leaves file integrity evidence distinct. The report is never written to the synchronized catalogue, backup manifest or project metadata. Schema-1 full copies and schema-2 object generations keep their existing layouts.
+
+## Device-local scan breakdown
+
+`pendingDetails.reasons` partitions the existing stable count into missing local evidence, other registered checks, stale snapshots, mismatches, unregistered candidates, unresolved relocation checks and deferred work. Estimated bytes exclude active stabilization and are hidden when counts are incomplete or deferred. Older scan summaries keep their totals until refreshed. No catalogue events, device settings or portable manifest schemas change.

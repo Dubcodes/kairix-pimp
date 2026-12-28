@@ -216,3 +216,7 @@ The explicit archive option on `review_project_finalization` takes a stable proj
 ## Restore test reports
 
 The existing backup restore command shares the exclusive archive restore worker and volume admission with other recovery work. Recheck the registered generation against its on-disk manifest and retained volume identity before restoring. Verify each staged file and independently hash the promoted files. Check recognized dependencies against the resulting relative paths and identities. Recheck destination snapshots and the manifest before returning the report. The live project, its index, its device-local path mapping and catalogue are never used to fill gaps. A test cannot register a restore, change project completion or authorize cleanup.
+
+## Recovery lookup and history
+
+The Archive view joins stable marked IDs, current catalogue availability and device registrations matched to verified jobs by backup ID, project, volume and generation path. Navigation only focuses the job. Compare complete manifests on demand by exact relative path, byte length and digest. Require a single matching verified parent under the same project, volume and destination root. Display unavailable evidence explicitly. The native verifier checks the bounded generation manifest and volume before and after checking files. External registration uses that same verified digest. Registered restore independently checks the saved digest and project before using eligible IDs.

@@ -1,4 +1,11 @@
-# Kairix PIMP Light 0.6.6 — Development
+# Kairix PIMP Light 0.6.7 — Development
+
+## Changes since 0.6.6
+
+- **Library → Review pending** explains the latest scan, estimates stable file bytes and opens the file list without hashing. Copied diagnostics include aggregate reasons. Run **Rescan** to refresh counts from older builds.
+- **Archive → Temporary storage** finds saved backup registrations for marked files. Filter offline files and jump to the backup job. Restore still applies to the registered generation.
+- Compare each verified incremental generation with its recorded parent, including paths only present in the older backup. A renamed file appears under both paths.
+- Re-verification checks the on-disk manifest before and after file hashes. Missing or substituted manifests require attention. Recovery leaves original media and cleanup permissions unchanged.
 
 ## Changes since 0.6.5
 

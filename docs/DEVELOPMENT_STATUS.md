@@ -4,7 +4,9 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Source `0.6.6` Development adds a cancellable restore test with a report for the restored folder. It checks the registered manifest, independently verifies destination bytes and uses the restored file identities for saved path checks. Synthetic tests exercise offline originals, multiple project files, substitution, cancellation and collisions. Physical recovery, an installed upgrade and Premiere playback remain outstanding.
+Source `0.6.7` Development adds pending reason counts and read estimates, separates absent discovery paths, and links temporary storage marks to registered backup jobs. Incremental history compares stored manifests on demand. Published-generation checks require the matching on-disk manifest before and after hashing. Physical drive exercises, installed upgrades and offline Premiere playback remain open.
+
+Published `0.6.6` Development adds a cancellable restore test with a report for the restored folder. It checks the registered manifest, independently verifies destination bytes and uses the restored file identities for saved path checks. Synthetic tests exercise offline originals, multiple project files, substitution, cancellation and collisions. Physical recovery, an installed upgrade and Premiere playback remain outstanding.
 
 Published `0.6.5` Development adds a read-only archive dependency check. It distinguishes matching relative copies from absolute links within the project and references outside it. Eligible media are rehashed independently of saved matches. Results are temporary. Installed restoration with source media disconnected and real Premiere acceptance remain open.
 
@@ -72,7 +74,7 @@ Completed checkpoints in this milestone:
 - Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.
 - The future inference milestone must persist executable processing configuration, not only its hash; reconcile interrupted job commits against durable compatible results; distinguish current analysis from historical evidence for changed content; recover portable analysis results into the local result store when archived projects return; and implement actual resource-governed worker scheduling with cooperative cancellation. These requirements are intentionally deferred from the ingest-correction checkpoint.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
-- The public 0.6.5 installers and signed Development channel were verified after publication. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
+- The public 0.6.6 installers and signed Development channel were verified after publication. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
 
 ## Remaining owner decisions

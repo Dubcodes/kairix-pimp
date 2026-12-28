@@ -70,3 +70,7 @@ Offer **Check archive dependencies** beside the regular review. Explain rereadin
 ## Restore test report
 
 Explain the empty-folder requirement and retention of partial files before starting a test. Keep progress and cancellation beside the backup job. The latest report identifies its restore directory and separates verified file counts from per-project dependency findings. Show missing, skipped and unreadable coverage explicitly. Use native disclosure controls for path lists and retain the offline playback reminder.
+
+## Pending and recovery navigation
+
+Review pending focuses the verification panel without starting a scan. Keep past unregistered paths separately available. Show unavailable marked IDs and unknown catalogue identities explicitly. A backup link focuses the corresponding job. Keep recovery a separate action with generation-wide scope. List path differences in keyboard-accessible disclosures with search for longer groups.

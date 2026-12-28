@@ -1,5 +1,6 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -8,7 +9,10 @@ use std::{
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::{fs_safe, sha256};
+use crate::{
+    archive_check, backup_discovery, file_continuity::open_protected_read, fs_safe, sha256,
+};
+use std::collections::HashSet;
 
 pub const BACKUP_SCHEMA_VERSION: u32 = 2;
 pub const BACKUP_MANIFEST_NAME: &str = "kairix-pimp-backup-manifest.json";
@@ -365,7 +369,8 @@ pub fn execute_backup(
             );
         }
     }
-    verify_backup(job)?;
+    // Initial publication has no on-disk manifest yet.
+    verify_backup_cancellable(job, || false, |_| {})?;
     let manifest_path = generation.join(BACKUP_MANIFEST_NAME);
     if manifest_path.exists() {
         return fail_job(
@@ -382,8 +387,75 @@ pub fn execute_backup(
     checkpoint(job)
 }
 
-pub fn verify_backup(job: &BackupJob) -> Result<(), String> {
-    verify_backup_cancellable(job, || false, |_| {})
+pub(crate) fn confirm_manifest(job: &BackupJob, generation: &Path) -> Result<String, String> {
+    if verify_backup_location(job)? != generation {
+        return Err("Backup generation changed during verification".into());
+    }
+    let path = archive_check::local_path(generation, BACKUP_MANIFEST_NAME)?
+        .ok_or("The backup manifest is missing")?;
+    let mut bytes = Vec::new();
+    open_protected_read(&path)?
+        .take(backup_discovery::MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > backup_discovery::MAX_MANIFEST_BYTES {
+        return Err("Backup manifest exceeds the supported size".into());
+    }
+    let manifest: BackupManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read backup manifest: {e}"))?;
+    if manifest != job.manifest
+        || manifest.backup_id != job.id
+        || manifest.project_id != job.project_id
+        || manifest.schema_version != job.schema_version
+    {
+        return Err("The backup manifest no longer matches this verified generation".into());
+    }
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+pub(crate) fn validate_generation(job: &BackupJob) -> Result<(), String> {
+    backup_discovery::validate_manifest(&job.manifest)?;
+    let mut names = HashSet::new();
+    for asset in &job.manifest.assets {
+        let path = fs_safe::validate_relative(&asset.relative_path)?;
+        let key = path.to_string_lossy().replace('\\', "/").to_lowercase();
+        if !names.insert(key) {
+            return Err("Duplicate restore paths in the manifest".into());
+        }
+        if let Some(object) = &asset.object_relative_path {
+            let expected = format!(
+                "{}/{}/{}",
+                crate::incremental_backup::OBJECT_ROOT,
+                &asset.sha256[..2],
+                asset.sha256
+            );
+            if job.schema_version != 2 || object != &expected {
+                return Err("Unexpected backup object path in the manifest".into());
+            }
+        }
+    }
+    for name in &names {
+        if Path::new(name)
+            .ancestors()
+            .skip(1)
+            .any(|parent| names.contains(parent.to_string_lossy().as_ref()))
+        {
+            return Err("A restore path conflicts with a parent file in the manifest".into());
+        }
+    }
+    Ok(())
+}
+
+/// Return the digest of the exact manifest parsed and verified.
+pub fn verify_backup(job: &BackupJob) -> Result<String, String> {
+    let generation = verify_backup_location(job)?;
+    let digest = confirm_manifest(job, &generation)?;
+    validate_generation(job)?;
+    verify_backup_cancellable(job, || false, |_| {})?;
+    if confirm_manifest(job, &generation)? != digest {
+        return Err("Backup manifest bytes changed during verification".into());
+    }
+    Ok(digest)
 }
 
 pub(crate) fn verify_backup_cancellable(

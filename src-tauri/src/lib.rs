@@ -1155,12 +1155,59 @@ struct RescanResult {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct PendingDiscoveryCounts {
+    #[serde(default)]
+    reasons: PendingReasons,
     stabilizing: usize,
     needs_full_verification: usize,
     changed_during_scan: usize,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct PendingReasons {
+    #[serde(default)]
+    estimated_bytes: u64,
+    #[serde(default)]
+    no_local_evidence: usize,
+    registered: usize,
+    stale: usize,
+    mismatched: usize,
+    discovered: usize,
+    unresolved: usize,
+    deferred: usize,
+}
+
 impl PendingDiscoveryCounts {
+    fn awaiting(
+        &mut self,
+        item: Option<&MediaItem>,
+        device: &str,
+        snapshot: &fs_safe::FileSnapshot,
+    ) {
+        self.needs_full_verification += 1;
+        self.reasons.estimated_bytes = self.reasons.estimated_bytes.saturating_add(snapshot.length);
+        if let Some(item) = item {
+            if !item.integrity_by_device.contains_key(device) {
+                self.reasons.no_local_evidence += 1;
+                return;
+            }
+            match classify_pending_media(item, Some(snapshot), item.integrity_by_device.get(device))
+                .0
+            {
+                "failed-verification" => self.reasons.mismatched += 1,
+                "snapshot-changed" => self.reasons.stale += 1,
+                _ => self.reasons.registered += 1,
+            }
+        } else {
+            self.reasons.discovered += 1;
+        }
+    }
+
+    fn defer(&mut self, count: usize) {
+        self.needs_full_verification += count;
+        self.reasons.deferred += count;
+    }
+
     fn total(&self) -> usize {
         self.stabilizing + self.needs_full_verification + self.changed_during_scan
     }
@@ -2590,7 +2637,7 @@ async fn verify_project_backup(
             || false,
         )?;
         match backup::verify_backup(&job) {
-            Ok(()) => {
+            Ok(_) => {
                 job.state = "verified".into();
                 job.error = None;
             }
@@ -2632,22 +2679,28 @@ async fn register_verified_external_storage(
     }
     let worker_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        backup::verify_backup(&job)?;
-        let generation = PathBuf::from(&job.generation_path)
-            .canonicalize()
-            .map_err(|error| format!("Cannot resolve verified backup generation: {error}"))?;
+        let state = worker_app.state::<NativeState>();
+        let _operation =
+            begin_critical_operation(&state.operations, "external storage registration")?;
+        configure_volume_governor(&state, &load_settings_file(&worker_app)?);
+        let volume = volume_resource_id(Path::new(&job.destination_root))?;
+        let mut permit = state.volume_governor.acquire(
+            resource_governor::Request::new(
+                "Register external storage",
+                resource_governor::PRIORITY_RECOVERY,
+                false,
+                vec![resource_governor::VolumeNeed::read(volume.clone())],
+            ),
+            || false,
+        )?;
+        let manifest_sha256 = backup::verify_backup(&job)?;
+        permit.add_bytes_for(&volume, job.manifest.source_bytes, 0);
+        let generation = backup::verify_backup_location(&job)?;
         let portable = load_portable_project_metadata(&generation)?;
         if portable.project.id != job.project_id {
             return Err("Backup portable metadata belongs to a different project".into());
         }
-        let manifest_path = generation.join(backup::BACKUP_MANIFEST_NAME);
-        let stored_manifest: backup::BackupManifest = read_json(&manifest_path)?;
-        if stored_manifest != job.manifest {
-            return Err("Stored backup manifest does not match the verified job evidence".into());
-        }
-        let manifest_sha256 = sha256(&manifest_path)?;
-        let media_ids =
-            project_finalization::verified_external_media_ids(&portable, &stored_manifest);
+        let media_ids = project_finalization::verified_external_media_ids(&portable, &job.manifest);
         if media_ids.is_empty() {
             return Err(
                 "The verified generation contains no content-verified collected recordings".into(),
@@ -2662,7 +2715,7 @@ async fn register_verified_external_storage(
             verified_at: Utc::now().to_rfc3339(),
             media_ids: media_ids.clone(),
         };
-        let state = worker_app.state::<NativeState>();
+        drop(permit);
         let _guard = state.project_manifest_write.lock().unwrap();
         let mut settings = load_settings_file(&worker_app)?;
         settings
@@ -2832,10 +2885,12 @@ fn resolve_archive_restore_source(
                 return Err("Backup verification evidence is no longer current".into());
             }
             let generation = backup::verify_backup_location(&backup_job)?;
+            backup::validate_generation(&backup_job)?;
             let registered_generation = PathBuf::from(&registration.generation_path)
                 .canonicalize()
                 .map_err(|error| format!("Registered generation is unavailable: {error}"))?;
             if generation != registered_generation
+                || backup_job.project_id != registration.project_id
                 || backup_job.destination_volume_id != registration.destination_volume_id
             {
                 return Err(
@@ -2843,7 +2898,6 @@ fn resolve_archive_restore_source(
                 );
             }
             let manifest_path = generation.join(backup::BACKUP_MANIFEST_NAME);
-            let stored_manifest: backup::BackupManifest = read_json(&manifest_path)?;
             let manifest_volume = volume_resource_id(&manifest_path)?;
             let manifest_size = fs_safe::snapshot(&manifest_path)?.length;
             let mut manifest_permit = state.volume_governor.acquire(
@@ -2855,13 +2909,12 @@ fn resolve_archive_restore_source(
                 ),
                 || operation.cancelled.load(Ordering::Acquire),
             )?;
-            let manifest_sha256 = sha256_cancellable(&manifest_path, || {
-                operation.cancelled.load(Ordering::Acquire)
-            })?;
+            if operation.cancelled.load(Ordering::Acquire) {
+                return Err("Archive restore cancelled".into());
+            }
+            let manifest_sha256 = backup::confirm_manifest(&backup_job, &generation)?;
             manifest_permit.add_bytes_for(&manifest_volume, manifest_size, 0);
-            if stored_manifest != backup_job.manifest
-                || manifest_sha256 != registration.manifest_sha256
-            {
+            if manifest_sha256 != registration.manifest_sha256 {
                 return Err("Registered backup manifest evidence no longer matches".into());
             }
             let portable = load_portable_project_metadata(&generation)?;
@@ -2869,7 +2922,7 @@ fn resolve_archive_restore_source(
                 return Err("Portable project identity does not match the registration".into());
             }
             let verified_ids =
-                project_finalization::verified_external_media_ids(&portable, &stored_manifest);
+                project_finalization::verified_external_media_ids(&portable, &backup_job.manifest);
             let issues = registration
                 .media_ids
                 .iter()
@@ -12830,7 +12883,10 @@ fn has_verified_snapshot(
             evidence.observed_size == snapshot.length
                 && evidence.observed_modified_millis
                     == snapshot.modified_millis.map(|value| value as u64)
-                && evidence.observed_sha256.as_deref() == Some(item.sha256.as_str())
+                && evidence
+                    .observed_sha256
+                    .as_deref()
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(&item.sha256))
                 && !evidence.needs_review
                 && matches!(
                     evidence.verification_method.as_deref(),
@@ -12856,7 +12912,7 @@ fn evidence_observation_event_with_method(
     verification_method: &str,
 ) -> Option<CatalogueEvent> {
     let observed_modified_millis = snapshot.modified_millis.map(|value| value as u64);
-    let needs_review = observed_sha256 != item.sha256;
+    let needs_review = !observed_sha256.eq_ignore_ascii_case(&item.sha256);
     (!evidence_matches(
         item,
         device_id,
@@ -13143,7 +13199,7 @@ fn run_rescan(
             && known.contains_key(&path_key)
             && pending_reads.len() >= MAX_AUTOMATIC_RELOCATION_CANDIDATES
         {
-            result.pending_details.needs_full_verification += 1;
+            result.pending_details.defer(1);
             result.pending = result.pending_details.total();
             continue;
         }
@@ -13153,8 +13209,14 @@ fn run_rescan(
         {
             if explicit || targeted_relocation {
                 relocation_search_scope_complete = false;
+                result.pending_details.defer(1);
+            } else {
+                result.pending_details.awaiting(
+                    known.get(&path_key),
+                    &settings.device_id,
+                    &snapshot,
+                );
             }
-            result.pending_details.needs_full_verification += 1;
             result.pending = result.pending_details.total();
             status.pending = result.pending;
             status.pending_details = result.pending_details.clone();
@@ -13242,6 +13304,12 @@ fn run_rescan(
         if let Some(item) = known.get(&path_key) {
             if !hash.eq_ignore_ascii_case(&item.sha256) {
                 result.pending_details.needs_full_verification += 1;
+                result.pending_details.reasons.mismatched += 1;
+                result.pending_details.reasons.estimated_bytes = result
+                    .pending_details
+                    .reasons
+                    .estimated_bytes
+                    .saturating_add(snapshot.length);
             }
             if let Some(event) =
                 evidence_observation_event(item, &settings.device_id, &snapshot, hash.clone())
@@ -13257,7 +13325,7 @@ fn run_rescan(
                     Ok(path) => path,
                     Err(_) => {
                         relocation_search_scope_complete = false;
-                        result.pending_details.needs_full_verification += 1;
+                        result.pending_details.defer(1);
                         result.pending = result.pending_details.total();
                         continue;
                     }
@@ -13271,7 +13339,7 @@ fn run_rescan(
                 });
             } else {
                 relocation_search_scope_complete = false;
-                result.pending_details.needs_full_verification += 1;
+                result.pending_details.defer(1);
                 result.pending = result.pending_details.total();
                 continue;
             }
@@ -13357,6 +13425,12 @@ fn run_rescan(
             }
             if !explicit {
                 result.pending_details.needs_full_verification += 1;
+                result.pending_details.reasons.discovered += 1;
+                result.pending_details.reasons.estimated_bytes = result
+                    .pending_details
+                    .reasons
+                    .estimated_bytes
+                    .saturating_add(candidate.continuity.length);
                 result.pending = result.pending_details.total();
                 continue;
             }
@@ -13396,7 +13470,7 @@ fn run_rescan(
     let search_scope_unchanged = verified_candidates.is_empty()
         || discovery_search_inventory(&master).as_ref().ok() == Some(&relocation_search_paths);
     if !relocation_settings_unchanged(&settings, &append_settings) || !search_scope_unchanged {
-        result.pending_details.needs_full_verification += verified_candidates.len();
+        result.pending_details.defer(verified_candidates.len());
         result.pending = result.pending_details.total();
         status.pending = result.pending;
         status.pending_details = result.pending_details.clone();
@@ -13424,7 +13498,7 @@ fn run_rescan(
         || append_plan.resolution.pending_paths != preliminary_plan.resolution.pending_paths
         || append_plan.resolution.project_ids != preliminary_plan.resolution.project_ids
     {
-        result.pending_details.needs_full_verification += verified_candidates.len();
+        result.pending_details.defer(verified_candidates.len());
         result.pending = result.pending_details.total();
         status.pending = result.pending;
         status.pending_details = result.pending_details.clone();
@@ -13461,6 +13535,7 @@ fn run_rescan(
     }
     result.relocated = resolution.relocated_paths.len();
     result.pending_details.needs_full_verification += resolution.pending_paths.len();
+    result.pending_details.reasons.unresolved += resolution.pending_paths.len();
     result.pending = result.pending_details.total();
     events.extend(resolution.events.clone());
     events.retain(|event| match event {
@@ -13609,10 +13684,7 @@ fn classify_pending_media(
             )
         }
         (Some(_), Some(evidence))
-            if evidence
-                .observed_sha256
-                .as_ref()
-                .is_some_and(|hash| hash.eq_ignore_ascii_case(&item.sha256)) =>
+            if matches!(evidence.verification_method.as_deref(), None | Some("deep") | Some("selective-deep")) && evidence.observed_sha256.as_ref().is_some_and(|hash| hash.eq_ignore_ascii_case(&item.sha256)) =>
         {
             (
                 "verified",
@@ -13657,7 +13729,7 @@ fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationIt
         .parent()
         .ok_or("Settings path has no parent")?
         .join("discovery-observations.json");
-    let observations = discovery::load(&discovery_path).unwrap_or_default();
+    let observations = discovery::load(&discovery_path)?;
     let known_paths = catalogue
         .media
         .iter()
@@ -13693,7 +13765,13 @@ fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationIt
         .iter()
         .filter(|(path, _)| !known_paths.contains(&path.to_ascii_lowercase()))
     {
-        let available = fs_safe::resolve_existing(&master, relative_path).is_ok();
+        let snapshot = fs_safe::resolve_existing(&master, relative_path)
+            .and_then(|path| fs_safe::snapshot(&path))
+            .ok();
+        let available = snapshot.is_some();
+        let stable = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| observation.stable_for(snapshot));
         let original_filename = Path::new(relative_path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -13704,14 +13782,17 @@ fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationIt
             original_filename,
             relative_path: relative_path.clone(),
             available,
-            classification: if available {
+            classification: if stable {
                 "discovered-awaiting-verification".into()
+            } else if available {
+                "stabilizing".into()
             } else {
                 "unavailable".into()
             },
-            reason: if available {
-                "A stable discovered file awaits explicit content verification before registration."
-                    .into()
+            reason: if stable {
+                "Use Verify pending to check this file for registration or a unique relocation. Ambiguous matches remain pending.".into()
+            } else if available {
+                "Wait for two matching observations at least 15 seconds apart.".into()
             } else {
                 "A previously observed unregistered file is no longer available locally.".into()
             },
@@ -13722,7 +13803,7 @@ fn list_pending_verification(app: AppHandle) -> Result<Vec<PendingVerificationIt
             .map(|value| value.to_rfc3339()),
             evidence_status: "discovery snapshot only; no hash evidence".into(),
             expected_size: None,
-            observed_size: Some(observation.length),
+            observed_size: snapshot.map(|value| value.length),
             selectable: false,
         });
     }
@@ -13764,21 +13845,22 @@ fn verify_media_integrity(
         || false,
     )?;
     let snapshot = fs_safe::snapshot(&path)?;
-    let observed_sha256 = match sha256_cancellable(&path, || {
-        operation_id
-            .as_ref()
-            .is_some_and(|id| state.integrity_cancelled.lock().unwrap().contains(id))
-    }) {
-        Ok(hash) => hash,
-        Err(error) => {
-            if !error.contains("cancelled safely") {
-                volume_permit.record_error(error.clone());
+    let (observed_sha256, evidence, handle) =
+        match hash_with_protected_evidence_cancellable(&path, || {
+            operation_id
+                .as_ref()
+                .is_some_and(|id| state.integrity_cancelled.lock().unwrap().contains(id))
+        }) {
+            Ok(hash) => hash,
+            Err(error) => {
+                if !error.contains("cancelled safely") {
+                    volume_permit.record_error(error.clone());
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     volume_permit.add_bytes_for(&volume_id, snapshot.length, 0);
-    let matches = observed_sha256 == item.sha256;
+    let matches = observed_sha256.eq_ignore_ascii_case(&item.sha256);
     if fs_safe::snapshot(&path)? != snapshot {
         return Err("Media changed while its integrity was being verified".into());
     }
@@ -13789,6 +13871,22 @@ fn verify_media_integrity(
         .iter()
         .find(|candidate| candidate.id == media_id)
         .ok_or("Media changed while its integrity was being verified")?;
+    let current_settings = load_settings_file(&app)?;
+    if !relocation_settings_unchanged(&settings, &current_settings)
+        || current_item.relative_path != item.relative_path
+        || current_item.sha256 != item.sha256
+        || evidence_for_handle(&handle)? != evidence
+        || evidence_for_handle(&open_protected_read(&fs_safe::resolve_existing(
+            Path::new(&settings.master_bin_path),
+            &item.relative_path,
+        )?)?)?
+            != evidence
+    {
+        return Err(
+            "File or catalogue changed before verification could be saved. Retry verification."
+                .into(),
+        );
+    }
     if let Some(event) = evidence_observation_event_with_method(
         current_item,
         &settings.device_id,
@@ -18674,6 +18772,53 @@ mod tests {
     }
 
     #[test]
+    fn pending_verification_clears_registered_backlog_after_replay() {
+        let master = temporary("pending-local-evidence");
+        let events = master.join(".pimp");
+        let mut registrations = Vec::new();
+        for i in 0..39 {
+            let name = format!("clip-{i}.{}", if i < 21 { "mp4" } else { "wav" });
+            let path = master.join(&name);
+            fs::write(&path, [i]).unwrap();
+            let media = new_media(
+                &path,
+                name,
+                None,
+                sha256(&path).unwrap(),
+                None,
+                "unknown".into(),
+                false,
+            )
+            .unwrap();
+            registrations.push(CatalogueEvent::MediaRegistered { media });
+        }
+        catalogue::append(&events, "local", registrations).unwrap();
+        let before = catalogue::load(&events).unwrap();
+        let mut counts = PendingDiscoveryCounts::default();
+        let mut updates = Vec::new();
+        for item in &before.media {
+            let path = master.join(&item.relative_path);
+            let snapshot = fs_safe::snapshot(&path).unwrap();
+            assert!(!ScanMode::Pending.skip_current(item, "local", &snapshot));
+            counts.awaiting(Some(item), "local", &snapshot);
+            let (hash, _, _handle) =
+                hash_with_protected_evidence_cancellable(&path, || false).unwrap();
+            updates.push(evidence_observation_event(item, "local", &snapshot, hash).unwrap());
+        }
+        assert_eq!(counts.reasons.no_local_evidence, 39);
+        assert_eq!(counts.reasons.estimated_bytes, 39);
+        catalogue::append(&events, "local", updates).unwrap();
+        let after = catalogue::load(&events).unwrap();
+        assert_eq!(after.media.len(), 39);
+        for item in after.media {
+            let snapshot = fs_safe::snapshot(&master.join(&item.relative_path)).unwrap();
+            assert!(ScanMode::Pending.skip_current(&item, "local", &snapshot));
+            assert!(!ScanMode::Pending.skip_current(&item, "other", &snapshot));
+        }
+        fs::remove_dir_all(master).unwrap();
+    }
+
+    #[test]
     fn pending_verification_skips_current_entries_and_registration_survives_replay() {
         let master = temporary("pending-registration");
         let path = master.join("clip.MP4");
@@ -18699,6 +18844,7 @@ mod tests {
                 .is_none()
         );
         let mut hashes = 0;
+        let mut counts = PendingDiscoveryCounts::default();
         for position in 0..1313 {
             let mut entry = item.clone();
             entry.id = format!("media-{position}");
@@ -18715,6 +18861,7 @@ mod tests {
                 continue;
             }
             hashes += 1;
+            counts.awaiting(Some(&entry), "device", &snapshot);
             assert!(position < 39);
             assert!(evidence_observation_event(
                 &entry,
@@ -18725,6 +18872,22 @@ mod tests {
             .is_some());
         }
         assert_eq!(hashes, 39);
+        assert_eq!(counts.total(), 39);
+        assert_eq!(counts.reasons.registered, 10);
+        assert_eq!(counts.reasons.no_local_evidence, 10);
+        assert_eq!(counts.reasons.estimated_bytes, 39 * snapshot.length);
+        assert_eq!(counts.reasons.stale, 10);
+        assert_eq!(counts.reasons.mismatched, 9);
+        counts.awaiting(None, "device", &snapshot);
+        counts.defer(2);
+        assert_eq!(counts.reasons.discovered, 1);
+        assert_eq!(counts.total(), 42);
+        let legacy: PendingDiscoveryCounts = serde_json::from_str(
+            r#"{"stabilizing":0,"needsFullVerification":39,"changedDuringScan":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.total(), 39);
+        assert_eq!(legacy.reasons, PendingReasons::default());
         drop(candidate);
         fs::remove_dir_all(master).unwrap();
     }

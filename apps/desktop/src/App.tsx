@@ -43,6 +43,10 @@ import {
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
 import { MediaThumbnail } from './components/MediaThumbnail';
+import {
+  TemporaryStorage,
+  GenerationHistory,
+} from './components/RecoveryHistory';
 import { RestoreTestReport } from './components/RestoreTestReport';
 import { ProjectFinalizationSummary } from './components/ProjectFinalizationSummary';
 import { ProcessingWorkspace } from './components/ProcessingWorkspace';
@@ -69,6 +73,7 @@ import {
   type IngestResult,
   type MediaToolsStatus,
   type PendingVerificationItem,
+  type PendingDiscoveryCounts,
   type RelocationReview,
   type ProjectInventory,
   type PremiereChoiceGroup,
@@ -433,6 +438,9 @@ export function App() {
   const [selectedVerificationIds, setSelectedVerificationIds] = useState<
     Set<string>
   >(() => new Set());
+  const pendingPanel = useRef<HTMLFieldSetElement>(null);
+  const focusPending = useRef(false);
+  const [showPastPaths, setShowPastPaths] = useState(false);
   const [showVerifiedEvidence, setShowVerifiedEvidence] = useState(false);
   const [verificationProgress, setVerificationProgress] = useState<{
     operationId: string;
@@ -672,10 +680,25 @@ export function App() {
       settingsSection !== 'Ingest & Discovery'
     )
       return;
+    if (focusPending.current) {
+      focusPending.current = false;
+      pendingPanel.current?.focus();
+    }
+    let active = true;
     void desktopBridge
       .listPendingVerification()
-      .then(setPendingVerificationItems)
-      .catch((reason) => setError(errorText(reason)));
+      .then((items) => {
+        if (active) setPendingVerificationItems(items);
+      })
+      .catch((reason) => {
+        if (active) {
+          setPendingVerificationItems([]);
+          setError(errorText(reason));
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, [native, settingsSection, view, discoveryStatus.lastCompletedAt]);
   useEffect(() => {
     const preservePendingSettings = (event: BeforeUnloadEvent) => {
@@ -2810,6 +2833,10 @@ export function App() {
           ),
     [filtered, settings.showAttachedAudioSeparately],
   );
+  const pastPaths = pendingVerificationItems.filter(
+    (item) => !item.mediaId && !item.available,
+  ).length;
+  const pendingSummary = describePending(discoveryStatus.pendingDetails);
   const pendingAction =
     discoveryStatus.running && discoveryStatus.pendingOnly ? (
       <button
@@ -2827,7 +2854,10 @@ export function App() {
         className="verify-pending"
         type="button"
         disabled={busy || verificationProgress != null}
-        title="Check file metadata and hash only stable files without current verification"
+        title={
+          pendingSummary.text ||
+          'Check file metadata and hash only stable files without current verification'
+        }
         onClick={async () => {
           setBusy(true);
           setError('');
@@ -2875,6 +2905,7 @@ export function App() {
         `Last scan: ${discoveryStatus.lastCompletedAt ?? 'never'}`,
         `Scan pending/errors: ${discoveryStatus.pending}/${discoveryStatus.errors}`,
         `Pending detail: ${discoveryStatus.pendingDetails.stabilizing} stabilizing, ${discoveryStatus.pendingDetails.needsFullVerification} await verification or review, ${discoveryStatus.pendingDetails.changedDuringScan} changed during scan`,
+        `Pending reasons: ${pendingSummary.text}`,
         `Jobs: ${JSON.stringify(jobCounts)}`,
         `FFmpeg: ${mediaTools?.ffmpegAvailable ? 'available' : 'unavailable'}`,
         `FFprobe: ${mediaTools?.ffprobeAvailable ? 'available' : 'unavailable'}`,
@@ -3458,6 +3489,7 @@ export function App() {
       const registration =
         await desktopBridge.registerVerifiedExternalStorage(jobId);
       const refreshed = await desktopBridge.loadSettings();
+      settingsRef.current = refreshed;
       setSettings(refreshed);
       setMessage(
         `Registered verified external storage for ${registration.mediaIds.length} catalogue identities. No files were moved or deleted.`,
@@ -4711,8 +4743,13 @@ export function App() {
                     SHA-256 verification. PIMP never replaces a destination on
                     collision and never modifies source media.
                   </div>
-                  <fieldset className="settings-subsection pending-verification">
+                  <fieldset
+                    className="settings-subsection pending-verification"
+                    tabIndex={-1}
+                    ref={pendingPanel}
+                  >
                     <legend>Pending Verification</legend>
+                    <p className="pending-summary">{pendingSummary.text}</p>
                     <p>
                       Verify pending checks file metadata and hashes only stable
                       files without current Deep verification, including newly
@@ -4722,6 +4759,18 @@ export function App() {
                     </p>
                     <div className="scan-actions">
                       {pendingAction}
+                      {pastPaths > 0 && (
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={showPastPaths}
+                            onChange={(event) =>
+                              setShowPastPaths(event.target.checked)
+                            }
+                          />{' '}
+                          Show previously seen paths now absent ({pastPaths})
+                        </label>
+                      )}
                       <label>
                         <input
                           type="checkbox"
@@ -4791,7 +4840,9 @@ export function App() {
                     <p role="status">
                       {
                         pendingVerificationItems.filter(
-                          (item) => item.classification !== 'verified',
+                          (item) =>
+                            item.classification !== 'verified' &&
+                            (item.available || item.mediaId),
                         ).length
                       }{' '}
                       require attention ·{' '}
@@ -4806,8 +4857,9 @@ export function App() {
                       {pendingVerificationItems
                         .filter(
                           (item) =>
-                            showVerifiedEvidence ||
-                            item.classification !== 'verified',
+                            (showVerifiedEvidence ||
+                              item.classification !== 'verified') &&
+                            (showPastPaths || item.mediaId || item.available),
                         )
                         .map((item) => (
                           <article key={item.id} className="verification-item">
@@ -4833,6 +4885,9 @@ export function App() {
                             </label>
                             <code>{item.relativePath}</code>
                             <span>
+                              {item.observedSize != null &&
+                                item.available &&
+                                size(item.observedSize) + ' · '}
                               {verificationClassificationLabel(
                                 item.classification,
                               )}{' '}
@@ -5617,6 +5672,8 @@ export function App() {
                         await verification or review,{' '}
                         {discoveryStatus.pendingDetails.changedDuringScan}{' '}
                         changed during scan) · {discoveryStatus.errors} errors
+                        <br />
+                        {pendingSummary.text}
                       </dd>
                     </div>
                     <div>
@@ -5951,6 +6008,20 @@ export function App() {
                 {(discoveryStatus.pending > 0 ||
                   (discoveryStatus.running && discoveryStatus.pendingOnly)) &&
                   pendingAction}
+                {discoveryStatus.pending > 0 && !discoveryStatus.running && (
+                  <button
+                    type="button"
+                    title={pendingSummary.text}
+                    onClick={() => {
+                      focusPending.current = true;
+                      setSettingsSection('Ingest & Discovery');
+                      setView('Settings');
+                    }}
+                  >
+                    Review pending
+                    {pendingSummary.estimate && ' · ' + pendingSummary.estimate}
+                  </button>
+                )}
               </div>
             </section>
             {viewerRecording && (
@@ -9153,6 +9224,11 @@ export function App() {
               </button>
             </section>
 
+            <TemporaryStorage
+              settings={settings}
+              media={catalogue.media}
+              jobs={backupJobs}
+            />
             <section className="backup-history">
               <h3>Backup jobs</h3>
               <p id="restore-test-help">
@@ -9168,13 +9244,19 @@ export function App() {
                   .slice()
                   .reverse()
                   .map((job) => (
-                    <article key={job.id} className="backup-job">
+                    <article
+                      key={job.id}
+                      id={'backup-job-' + job.id}
+                      tabIndex={-1}
+                      className="backup-job"
+                    >
                       <div>
                         <strong>{job.projectName}</strong>
                         <span className={`status ${job.state}`}>
                           {job.state}
                         </span>
                       </div>
+                      <GenerationHistory job={job} jobs={backupJobs} />
                       <small title={job.generationPath}>
                         {job.generationPath}
                       </small>
@@ -9406,11 +9488,55 @@ function jobIsClearableHistory(job: IngestJob) {
   );
 }
 
+function describePending(details: PendingDiscoveryCounts) {
+  const r = details.reasons;
+  const total = details.needsFullVerification;
+  if (!total)
+    return {
+      text: 'No stable files awaiting verification or review.',
+      estimate: '',
+    };
+  if (
+    !r ||
+    r.noLocalEvidence +
+      r.registered +
+      r.stale +
+      r.mismatched +
+      r.discovered +
+      r.unresolved +
+      r.deferred !==
+      total
+  )
+    return {
+      text: 'Run Rescan to see a breakdown of pending files.',
+      estimate: '',
+    };
+  const parts = [
+    [r.noLocalEvidence, 'registered without local evidence'],
+    [r.registered, 'awaiting Deep verification'],
+    [r.stale, 'changed snapshots'],
+    [r.mismatched, 'failed checks'],
+    [r.discovered, 'unregistered'],
+    [r.unresolved, 'unresolved relocation checks'],
+    [r.deferred, 'deferred'],
+  ] as const;
+  const estimate = r.unresolved || r.deferred ? '' : size(r.estimatedBytes);
+  const text = parts
+    .filter(([n]) => n)
+    .map(([n, label]) => n + ' ' + label)
+    .join(' · ');
+  return {
+    text: text + (estimate ? ' · Estimated read ' + estimate : ''),
+    estimate,
+  };
+}
+
 function verificationClassificationLabel(
   classification: PendingVerificationItem['classification'],
 ) {
   const labels: Record<PendingVerificationItem['classification'], string> = {
     verified: 'Registered and verified on this device',
+    stabilizing: 'Waiting for stable observations',
     'snapshot-changed': 'Registered snapshot changed',
     'awaiting-verification': 'Registered, awaiting device verification',
     'discovered-awaiting-verification':
