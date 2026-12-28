@@ -220,3 +220,7 @@ The existing backup restore command shares the exclusive archive restore worker 
 ## Recovery lookup and history
 
 The Archive view joins stable marked IDs, current catalogue availability and device registrations matched to verified jobs by backup ID, project, volume and generation path. Navigation only focuses the job. Compare complete manifests on demand by exact relative path, byte length and digest. Require a single matching verified parent under the same project, volume and destination root. Display unavailable evidence explicitly. The native verifier checks the bounded generation manifest and volume before and after checking files. External registration uses that same verified digest. Registered restore independently checks the saved digest and project before using eligible IDs.
+
+## Read-only duplicate review
+
+Archive groups the existing catalogue by non-empty file size and SHA-256, with different physical paths and separate stable IDs. Project links, historical evidence, pairings and availability are advisory. The native command validates each requested ID, path, digest and size against catalogue replay under the configured Master Bin. It rejects ambiguous paths and conflicting selected identities, checks canonical containment and refuses links. It hashes sequentially with volume admission, retains protected handles and rechecks the current catalogue, volume, path and precise file snapshots before returning a timestamped result. It has no event writer or file management actions.

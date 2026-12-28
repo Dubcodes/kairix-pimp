@@ -2,7 +2,9 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Choose the newest numbered Development release for Windows. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-**0.6.7 Development source.** In the Library, **Review pending** shows why files need attention and the estimated data to read. **Verify pending** rechecks the inventory and hashes only stable candidates without current local Deep evidence. Use **Show previously seen paths now absent** to inspect old discovery paths separately. An absent registered file still appears for review.
+**0.6.8 Development source.** Open **Archive → Review duplicate files** to see different Master Bin paths with matching recorded SHA-256 and size. Filter by path to find a group. Review project links and paired files, choose 2–64 available copies and use **Verify selected copies** for an independent content check. The result applies only to the selected files at the time shown. Originals, metadata and pending verification status stay unchanged. No cleanup is enabled.
+
+**Pending files.** In the Library, **Review pending** shows why files need attention and the estimated data to read. **Verify pending** rechecks the inventory and hashes only stable candidates without current local Deep evidence. Use **Show previously seen paths now absent** to inspect old discovery paths separately. An absent registered file still appears for review.
 
 **Recovery history.** In **Archive → Temporary storage**, filter marked files by availability and follow a saved registration to its backup job. Use **Compare with previous generation** to review added, changed and previous-only paths. These views use saved records. Connect the drive and use **Re-verify hashes** to check the actual manifest and files before recovery.
 

@@ -102,3 +102,7 @@ A schema-2 finalization report may include `coverage`. It records the main proje
 ## Device-local scan breakdown
 
 `pendingDetails.reasons` partitions the existing stable count into missing local evidence, other registered checks, stale snapshots, mismatches, unregistered candidates, unresolved relocation checks and deferred work. Estimated bytes exclude active stabilization and are hidden when counts are incomplete or deferred. Older scan summaries keep their totals until refreshed. No catalogue events, device settings or portable manifest schemas change.
+
+## Duplicate comparisons
+
+`DuplicateSelection` carries a common SHA-256 and size plus the expected media IDs and relative paths. Native code resolves only matching catalogue records. `DuplicateReport` contains the selected IDs, digest, bytes checked and completion time. Results are transient and never enter the Syncthing event streams, device integrity records, portable manifests or cleanup decisions.

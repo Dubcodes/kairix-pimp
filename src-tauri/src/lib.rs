@@ -3,6 +3,7 @@ mod backup;
 mod backup_discovery;
 mod catalogue;
 mod discovery;
+mod duplicate_review;
 mod file_continuity;
 mod fs_safe;
 mod incremental_backup;
@@ -178,6 +179,7 @@ struct NativeState {
     inventory_worker: Mutex<()>,
     inventory_cancelled: Mutex<HashSet<String>>,
     integrity_cancelled: Mutex<HashSet<String>>,
+    duplicate_review_status: Mutex<Option<BackgroundOperation>>,
     inventory_status: Mutex<Option<BackgroundOperation>>,
     project_inventory_status: Mutex<HashMap<String, BackgroundOperation>>,
     project_index_write: Mutex<()>,
@@ -5827,6 +5829,9 @@ fn list_background_operations(
     }
     if let Some(project_discovery) = state.project_discovery_status.lock().unwrap().clone() {
         operations.push(project_discovery);
+    }
+    if let Some(review) = state.duplicate_review_status.lock().unwrap().clone() {
+        operations.push(review);
     }
     if let Some(restore) = state.archive_restore_status.lock().unwrap().clone() {
         operations.push(restore);
@@ -16065,6 +16070,8 @@ fn cancel_background_operation(
             operation.cancellable = false;
         }
         Ok(())
+    } else if operation_id.starts_with("duplicate-review:") {
+        duplicate_review::cancel(&state, &operation_id)
     } else if operation_id.starts_with("integrity-verification:") {
         state
             .integrity_cancelled
@@ -17821,6 +17828,7 @@ pub fn run() {
             cancel_inventory,
             cancel_background_operation,
             finish_integrity_verification,
+            duplicate_review::verify_duplicate_group,
             list_background_operations,
             reapprove_ingest_destinations,
             replan_ingest_destinations,

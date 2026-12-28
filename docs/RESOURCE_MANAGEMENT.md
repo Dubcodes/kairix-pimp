@@ -79,3 +79,7 @@ Acquire a recovery read permit for backup storage and a write permit for the des
 ## Recovery lookup and pending estimates
 
 Compute pending bytes during existing snapshot enumeration. Report estimates separately from measured volume reads. The next scan re-evaluates stability and eligibility. Archive history and temporary storage lookup use already loaded records. External registration takes a recovery read permit. Published generation checks read the bounded manifest twice around file verification.
+
+## Duplicate comparisons
+
+Opening or filtering the review uses loaded metadata. Admit one comparison at a time, covering 2–64 selected copies. Read one file at a time with explicit-scan priority, checking cancellation during volume waits and between 1 MiB chunks. Count partial reads, throttle progress to about five updates per second plus file boundaries and hold the checked handles through final identity validation.

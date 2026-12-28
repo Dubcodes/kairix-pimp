@@ -164,7 +164,16 @@ pub(crate) fn hash_with_evidence(path: &Path) -> Result<(String, ContinuityEvide
 
 pub(crate) fn hash_with_protected_evidence_cancellable(
     path: &Path,
+    cancelled: impl FnMut() -> bool,
+) -> Result<(String, ContinuityEvidence, File), String> {
+    hash_protected_with_progress(path, cancelled, |_| {})
+}
+
+/// Report the bytes read in each chunk, including work before cancellation.
+pub(crate) fn hash_protected_with_progress(
+    path: &Path,
     mut cancelled: impl FnMut() -> bool,
+    mut on_chunk: impl FnMut(u64),
 ) -> Result<(String, ContinuityEvidence, File), String> {
     let mut file = open_protected_read(path)?;
     let before = evidence_for_handle(&file)?;
@@ -179,6 +188,7 @@ pub(crate) fn hash_with_protected_evidence_cancellable(
             break;
         }
         hasher.update(&buffer[..read]);
+        on_chunk(read as u64);
     }
     if evidence_for_handle(&file)? != before {
         return Err("File identity or snapshot changed while hashing".into());

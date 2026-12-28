@@ -106,6 +106,7 @@ const mocks = vi.hoisted(() => ({
   logUiError: vi.fn(),
   logPlaybackEvent: vi.fn(),
   listPendingVerification: vi.fn(),
+  verifyDuplicateGroup: vi.fn(),
   verifyMediaIntegrity: vi.fn(),
   finishIntegrityVerification: vi.fn(),
   reapproveIngestDestinations: vi.fn(),
@@ -289,6 +290,7 @@ vi.mock('./bridge', () => ({
     rescan: mocks.rescan,
     enrichMedia: vi.fn(async () => 0),
     listPendingVerification: mocks.listPendingVerification,
+    verifyDuplicateGroup: mocks.verifyDuplicateGroup,
     verifyMediaIntegrity: mocks.verifyMediaIntegrity,
     finishIntegrityVerification: mocks.finishIntegrityVerification,
     reviewMediaRelocation: mocks.reviewMediaRelocation,
@@ -462,6 +464,201 @@ describe('native application integration', () => {
     expect(
       await screen.findByText(/registered 1 verified generations/),
     ).toBeVisible();
+  });
+
+  const hash = 'a'.repeat(64);
+  async function openDuplicates() {
+    mocks.catalogue.media = [
+      'one',
+      'two',
+      'offline',
+      'paired',
+      'unrelated',
+    ].map((id) => ({
+      id,
+      originalFilename: id === 'paired' ? 'two.mp4' : id + '.wav',
+      relativePath: id === 'paired' ? 'Day/two.mp4' : 'Day/' + id + '.wav',
+      sha256:
+        id === 'unrelated'
+          ? 'b'.repeat(64)
+          : id === 'paired'
+            ? 'c'.repeat(64)
+            : hash,
+      captureDateProvenance: 'filesystem',
+      ingestDate: '2026-12-01',
+      fileType: id === 'paired' ? 'mp4' : 'wav',
+      tags: [],
+      projectIds: id === 'one' ? ['p'] : [],
+      notes: '',
+      technical: { sizeBytes: 4 },
+      attachedAudioId: id === 'paired' ? 'two' : undefined,
+      available: id !== 'offline',
+      needsReview: false,
+    }));
+    mocks.catalogue.projects = [
+      {
+        id: 'p',
+        name: 'Survey',
+        mediaIds: ['one'],
+        workingDirectory: 'Survey',
+        notes: '',
+        tags: [],
+        createdAt: '2026-12-01',
+      },
+    ];
+    mocks.listProjectUsageEvidence.mockResolvedValue([
+      {
+        mediaId: 'paired',
+        projectId: 'p',
+        category: 'timeline',
+        historical: false,
+        uncertain: false,
+      },
+    ]);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Archive' }));
+    const toggle = await screen.findByRole('button', {
+      name: 'Review duplicate files · 1 group',
+    });
+    toggle.focus();
+    await user.keyboard('{Enter}');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    return {
+      user,
+      review: within(screen.getByRole('region', { name: 'Duplicate files' })),
+    };
+  }
+  const matchingReport = {
+    mediaIds: ['one', 'two'],
+    sha256: hash,
+    bytesChecked: 8,
+    checkedAt: '2026-12-28T00:00:00Z',
+  };
+  it('reviews duplicate files by keyboard without reading content and checks only selected local copies', async () => {
+    mocks.verifyDuplicateGroup.mockResolvedValue(matchingReport);
+    const { review, user } = await openDuplicates();
+    expect(review.getByText('Survey · Assigned')).toBeVisible();
+    expect(
+      await review.findByText('Paired file · Survey · Timeline'),
+    ).toBeVisible();
+    expect(review.queryByText('Day/unrelated.wav')).toBeNull();
+    expect(
+      review.getByRole('checkbox', { name: 'Compare Day/offline.wav' }),
+    ).toBeDisabled();
+    const search = review.getByRole('searchbox', {
+      name: 'Filter duplicate groups by path',
+    });
+    await user.type(search, 'missing');
+    expect(review.getByText(/No groups match/)).toBeVisible();
+    await user.clear(search);
+    await user.type(search, 'one.wav');
+    expect(review.getByText('Day/two.wav')).toBeVisible();
+    expect(mocks.verifyDuplicateGroup).not.toHaveBeenCalled();
+    const start = review.getByRole('button', {
+      name: 'Verify selected copies',
+    });
+    start.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.verifyDuplicateGroup).toHaveBeenCalledWith(
+      expect.stringMatching(/^duplicate-review:/),
+      {
+        sha256: hash,
+        sizeBytes: 4,
+        files: [
+          { mediaId: 'one', relativePath: 'Day/one.wav' },
+          { mediaId: 'two', relativePath: 'Day/two.wav' },
+        ],
+      },
+    );
+    expect(
+      await review.findByText(/Content matched for 2 selected files/),
+    ).toBeVisible();
+    const first = review.getByRole('checkbox', { name: 'Compare Day/one.wav' });
+    first.focus();
+    await user.keyboard(' ');
+    expect(start).toBeDisabled();
+    expect(review.queryByText(/Content matched/)).toBeNull();
+    expect(mocks.verifyMediaIntegrity).not.toHaveBeenCalled();
+  });
+  it('rejects a mismatched duplicate result and clears a previous successful check on retry', async () => {
+    mocks.verifyDuplicateGroup
+      .mockResolvedValueOnce(matchingReport)
+      .mockResolvedValueOnce({ ...matchingReport, mediaIds: ['one', 'wrong'] })
+      .mockRejectedValueOnce(new Error('Source changed'));
+    const { review, user } = await openDuplicates();
+    const verify = () =>
+      user.click(
+        review.getByRole('button', { name: 'Verify selected copies' }),
+      );
+    await verify();
+    expect(await review.findByText(/Content matched/)).toBeVisible();
+    await verify();
+    expect(await review.findByRole('alert')).toHaveTextContent(
+      /does not match/,
+    );
+    expect(review.queryByText(/Content matched/)).toBeNull();
+    await verify();
+    expect(await review.findByRole('alert')).toHaveTextContent(
+      'Source changed',
+    );
+  });
+  it('cancels a duplicate check by operation ID without confirming files', async () => {
+    const worker = deferred<typeof matchingReport>();
+    mocks.verifyDuplicateGroup.mockReturnValue(worker.promise);
+    const { review, user } = await openDuplicates();
+    await user.click(
+      review.getByRole('button', { name: 'Verify selected copies' }),
+    );
+    const cancel = review.getByRole('button', {
+      name: 'Cancel duplicate check',
+    });
+    cancel.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.cancelBackgroundOperation).toHaveBeenCalledWith(
+      mocks.verifyDuplicateGroup.mock.calls[0][0],
+    );
+    await act(async () =>
+      worker.reject(new Error('Duplicate check cancelled safely.')),
+    );
+    expect(await review.findByRole('alert')).toHaveTextContent(
+      'cancelled safely',
+    );
+    expect(review.queryByText(/Content matched/)).toBeNull();
+    expect(
+      review.getByRole('button', { name: 'Verify selected copies' }),
+    ).toBeEnabled();
+  });
+  it('stops the active duplicate check on leaving Archive and discards late results', async () => {
+    const worker = deferred<typeof matchingReport>();
+    mocks.verifyDuplicateGroup.mockReturnValue(worker.promise);
+    const { review, user } = await openDuplicates();
+    await user.click(
+      review.getByRole('button', { name: 'Verify selected copies' }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Library' }));
+    expect(mocks.cancelBackgroundOperation).toHaveBeenCalledWith(
+      mocks.verifyDuplicateGroup.mock.calls[0][0],
+    );
+    await act(async () => worker.resolve(matchingReport));
+    await user.click(screen.getByRole('button', { name: 'Archive' }));
+    await user.click(
+      screen.getByRole('button', { name: /Review duplicate files/ }),
+    );
+    expect(screen.queryByText(/Content matched/)).toBeNull();
+  });
+
+  it('locates a duplicate in the Library by its stable ID', async () => {
+    const { review, user } = await openDuplicates();
+    const locate = review.getByRole('button', {
+      name: 'Show Day/one.wav in Library',
+    });
+    locate.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      await screen.findByRole('option', { name: /one.wav/ }),
+    ).toHaveAttribute('aria-selected', 'true');
+    expect(mocks.verifyDuplicateGroup).not.toHaveBeenCalled();
   });
 
   const verifiedJob = () => {
@@ -1079,6 +1276,7 @@ describe('native application integration', () => {
         reason: 'Waiting for the configured input-idle period',
       },
     });
+    mocks.verifyDuplicateGroup.mockReset();
     mocks.verifyMediaIntegrity.mockReset();
     mocks.verifyMediaIntegrity.mockResolvedValue(true);
     mocks.listPendingVerification.mockReset();

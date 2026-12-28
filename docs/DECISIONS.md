@@ -738,3 +738,7 @@ A restored project can still refer to original media even when every copied byte
 ## 2026-12-28 — Explain pending reads and recovery history
 
 A pending total cannot distinguish a missing device observation from failed verification. Accumulate reasons and estimated bytes during the existing inventory, and keep absent discovery observations accessible without counting them as active checks. Use device-local backup records to inspect recovery options offline. Compare only the declared parent, never chronological neighbors. Require bounded manifest validation for published backup checks and use the digest of the exact bytes parsed during verification.
+
+## 2026-12-28 — Review duplicate copies independently of cleanup
+
+Identical bytes can have distinct project references, notes, acquisition histories and paired audio. Use catalogue evidence to find candidates cheaply, preserve all stable IDs and verify selected copies explicitly. Keep this comparison separate from ingest duplicate skipping and Library integrity evidence. No choice of a preferred copy, storage saving or permission to remove files can be inferred from a match.
