@@ -1,3 +1,4 @@
+mod analysis_recovery;
 mod archive_check;
 mod backup;
 mod backup_discovery;
@@ -251,6 +252,16 @@ struct DerivativePermit<'a> {
 }
 
 impl DerivativeAdmission {
+    /// Optional work must yield rather than hold drive permits behind playback.
+    fn try_background(&self) -> Option<DerivativePermit<'_>> {
+        let mut state = self.state.lock().unwrap();
+        if state.active || state.waiting.iter().any(|count| *count > 0) {
+            return None;
+        }
+        state.active = true;
+        Some(DerivativePermit { admission: self })
+    }
+
     fn acquire(&self, priority: usize) -> DerivativePermit<'_> {
         let priority = priority.min(3);
         let mut state = self.state.lock().unwrap();
@@ -2096,34 +2107,40 @@ fn list_analysis_results_blocking(
 }
 
 #[tauri::command]
-async fn enqueue_processing_job(
+async fn enqueue_processing_jobs(
     app: AppHandle,
-    media_id: String,
-    configuration: processing::ProcessingConfiguration,
-) -> Result<processing::ProcessingJob, String> {
-    desktop_io(move || enqueue_processing_job_blocking(app, media_id, configuration)).await
-}
-
-fn enqueue_processing_job_blocking(
-    app: AppHandle,
-    media_id: String,
-    configuration: processing::ProcessingConfiguration,
-) -> Result<processing::ProcessingJob, String> {
-    let state = app.state::<NativeState>();
-    let settings = load_settings_file(&app)?;
-    let catalogue = load_catalogue_file(&settings)?;
-    let media = catalogue
-        .media
-        .iter()
-        .find(|media| media.id == media_id)
-        .ok_or("The selected media identity is no longer in the catalogue")?;
-    let _guard = state.processing_store.lock().unwrap();
-    let mut jobs = load_processing_jobs(&app)?;
-    let results = load_analysis_results(&app)?;
-    let job = processing::enqueue(&mut jobs, &results, &media.id, &media.sha256, configuration)?;
-    write_json(&processing_jobs_path(&app)?, &jobs)?;
-    let _ = app.emit("processing-state-changed", &jobs);
-    Ok(job)
+    requests: Vec<processing::inputs::Request>,
+) -> Result<(), String> {
+    desktop_io(move || {
+        let state = app.state::<NativeState>();
+        let _permit = begin_critical_operation(&state.operations, "queue local processing")?;
+        let settings = load_settings_file(&app)?;
+        let root = catalogue_dir(&settings)?;
+        let signature = catalogue::event_signature(&root)?;
+        let catalogue = catalogue::load(&root)?;
+        processing::inputs::validate(&requests, &catalogue, &settings)?;
+        let _guard = state.processing_store.lock().unwrap();
+        let mut jobs = load_processing_jobs(&app)?;
+        let results = load_analysis_results(&app)?;
+        for request in requests {
+            processing::enqueue(
+                &mut jobs,
+                &results,
+                &request.media_id,
+                &request.content_sha256,
+                request.configuration,
+            )?;
+        }
+        if !relocation_settings_unchanged(&settings, &load_settings_file(&app)?)
+            || signature != catalogue::event_signature(&root)?
+        {
+            return Err("The catalogue changed. Review the selection again.".into());
+        }
+        write_json(&processing_jobs_path(&app)?, &jobs)?;
+        let _ = app.emit("processing-state-changed", &jobs);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2200,18 +2217,32 @@ async fn retry_processing_job(
     job_id: String,
 ) -> Result<processing::ProcessingJob, String> {
     desktop_io(move || {
-        let catalogue = load_catalogue_file(&load_settings_file(&app)?)?;
+        let state = app.state::<NativeState>();
+        let _permit = begin_critical_operation(&state.operations, "retry local processing")?;
+        let settings = load_settings_file(&app)?;
+        let root = catalogue_dir(&settings)?;
+        let signature = catalogue::event_signature(&root)?;
+        let catalogue = catalogue::load(&root)?;
+        let original = {
+            let _guard = state.processing_store.lock().unwrap();
+            load_processing_jobs(&app)?
+                .into_iter()
+                .find(|j| j.id == job_id)
+                .ok_or("Processing job was not found")?
+        };
+        processing::inputs::validate(
+            &[processing::inputs::Request::for_retry(&original)?],
+            &catalogue,
+            &settings,
+        )?;
         update_processing_job(&app, &job_id, |jobs, id| {
-            let job = processing::retry(jobs, id)?;
-            if !catalogue.media.iter().any(|item| {
-                item.id == job.media_id && item.sha256.eq_ignore_ascii_case(&job.content_sha256)
-            }) {
-                return Err(
-                    "The recording changed or is missing. Queue the current version instead."
-                        .into(),
-                );
+            if jobs.iter().find(|j| j.id == id) != Some(&original)
+                || !relocation_settings_unchanged(&settings, &load_settings_file(&app)?)
+                || catalogue::event_signature(&root)? != signature
+            {
+                return Err("Processing inputs changed. Review the job again.".into());
             }
-            Ok(job)
+            processing::retry(jobs, id)
         })
     })
     .await
@@ -11710,6 +11741,11 @@ fn project_dependency_report(
 }
 
 fn load_portable_project_metadata(directory: &Path) -> Result<PortableProjectMetadata, String> {
+    read_portable_metadata(directory).map(|(metadata, _)| metadata)
+}
+
+// Compute the review fingerprint from the same bounded bytes that were decoded.
+fn read_portable_metadata(directory: &Path) -> Result<(PortableProjectMetadata, Vec<u8>), String> {
     let path = directory.join(project_finalization::PORTABLE_METADATA_FILENAME);
     let metadata = fs::symlink_metadata(&path)
         .map_err(|error| format!("Cannot inspect portable project metadata: {error}"))?;
@@ -11736,7 +11772,7 @@ fn load_portable_project_metadata(directory: &Path) -> Result<PortableProjectMet
             value.schema_version
         ));
     }
-    Ok(value)
+    Ok((value, bytes))
 }
 
 fn load_optional_portable_project_metadata(
@@ -17988,10 +18024,12 @@ pub fn run() {
             recover_project_archive,
             initialize_backup_jobs,
             initialize_archive_restore_jobs,
+            analysis_recovery::review_project_analysis,
+            analysis_recovery::recover_project_analysis,
             initialize_processing_jobs,
             list_processing_jobs,
             list_analysis_results,
-            enqueue_processing_job,
+            enqueue_processing_jobs,
             register_analysis_result,
             cancel_processing_job,
             pause_processing_job,

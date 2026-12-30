@@ -3,33 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
-use crate::resource_governor;
+pub(crate) mod inputs;
+mod transcription;
 
 pub const RESULT_SCHEMA_VERSION: u32 = 1;
 pub const JOB_SCHEMA_VERSION: u32 = 1;
 pub const PORTABLE_EXTENSION_KEY: &str = "kairix.analysis.v1";
-
-/// Runs a future local worker inside the same low-priority admission lifetime.
-/// Keeping the permit around the closure prevents an inference adapter from
-/// accidentally escaping resource governance. No worker is connected in Light.
-#[allow(dead_code)] // Called by the future inference adapter; tested now to lock the safety boundary.
-pub fn with_resource_admission<T>(
-    governor: &resource_governor::VolumeGovernor,
-    volume_id: String,
-    cancelled: impl Fn() -> bool,
-    work: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let _permit = governor.acquire(
-        resource_governor::Request::new(
-            "Local analysis processing",
-            resource_governor::PRIORITY_MAINTENANCE,
-            true,
-            vec![resource_governor::VolumeNeed::read(volume_id)],
-        ),
-        cancelled,
-    )?;
-    work()
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +76,8 @@ pub struct ProcessingConfiguration {
     transcript: bool,
     visual_observations: bool,
     execution: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_input: Option<inputs::Input>,
 }
 
 impl ProcessingConfiguration {
@@ -104,6 +85,10 @@ impl ProcessingConfiguration {
         use sha2::{Digest, Sha256};
         if self.schema_version != 1
             || self.execution != "local-only"
+            || self
+                .audio_input
+                .as_ref()
+                .is_some_and(|input| !self.transcript || !input.valid())
             || !(self.transcript || self.visual_observations)
         {
             return Err("Select a supported local processing request.".into());
@@ -120,6 +105,7 @@ impl ProcessingConfiguration {
             transcript: true,
             visual_observations: true,
             execution: "local-only".into(),
+            audio_input: None,
         }
     }
 }
@@ -182,6 +168,19 @@ fn valid_timestamp(value: &str) -> bool {
     DateTime::parse_from_rfc3339(value).is_ok()
 }
 
+impl TranscriptObservation {
+    fn valid(&self) -> bool {
+        self.start_seconds.is_finite()
+            && self.end_seconds.is_finite()
+            && self.start_seconds >= 0.0
+            && self.end_seconds >= self.start_seconds
+            && !self.text.trim().is_empty()
+            && self
+                .confidence
+                .is_none_or(|value| (0.0..=1.0).contains(&value))
+    }
+}
+
 pub fn validate_result(result: &AnalysisResult) -> Result<(), String> {
     if result.schema_version != RESULT_SCHEMA_VERSION {
         return Err(format!(
@@ -211,16 +210,7 @@ pub fn validate_result(result: &AnalysisResult) -> Result<(), String> {
     {
         return Err("Complete analysis model provenance is required".into());
     }
-    if result.transcript.iter().any(|segment| {
-        !segment.start_seconds.is_finite()
-            || !segment.end_seconds.is_finite()
-            || segment.start_seconds < 0.0
-            || segment.end_seconds < segment.start_seconds
-            || segment.text.trim().is_empty()
-            || segment
-                .confidence
-                .is_some_and(|value| !(0.0..=1.0).contains(&value))
-    }) {
+    if result.transcript.iter().any(|segment| !segment.valid()) {
         return Err("Analysis transcript contains an invalid observation".into());
     }
     if result.visual_observations.iter().any(|observation| {
@@ -412,7 +402,7 @@ fn compatible(job: &ProcessingJob, result: &AnalysisResult) -> bool {
             .eq_ignore_ascii_case(&result.configuration_hash)
 }
 
-fn complete(job: &mut ProcessingJob, result: &AnalysisResult, stage: &str) {
+pub(crate) fn complete(job: &mut ProcessingJob, result: &AnalysisResult, stage: &str) {
     job.state = "completed".into();
     job.stage = stage.into();
     job.progress = 1.0;
@@ -505,11 +495,9 @@ pub fn reconcile(jobs: &mut [ProcessingJob], results: &[AnalysisResult]) -> Resu
     Ok(changed)
 }
 
-pub fn merge_portable_extension(
+pub(crate) fn portable_results(
     existing: Option<&serde_json::Value>,
-    local_results: &[AnalysisResult],
-    media_ids: &HashSet<String>,
-) -> Result<Option<serde_json::Value>, String> {
+) -> Result<Vec<AnalysisResult>, String> {
     let mut merged = Vec::<AnalysisResult>::new();
     if let Some(existing) = existing {
         if existing
@@ -530,6 +518,15 @@ pub fn merge_portable_extension(
             validate_result(result)?;
         }
     }
+    Ok(merged)
+}
+
+pub fn merge_portable_extension(
+    existing: Option<&serde_json::Value>,
+    local_results: &[AnalysisResult],
+    media_ids: &HashSet<String>,
+) -> Result<Option<serde_json::Value>, String> {
+    let mut merged = portable_results(existing)?;
     for result in local_results
         .iter()
         .filter(|result| media_ids.contains(&result.media_id))
@@ -554,7 +551,6 @@ pub fn merge_portable_extension(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn result(id: &str) -> AnalysisResult {
         AnalysisResult {
@@ -838,24 +834,5 @@ mod tests {
         let mut conflict = result("result-a");
         conflict.summary = "conflicting".into();
         assert!(merge_portable_extension(Some(&existing), &[conflict], &ids).is_err());
-    }
-
-    #[test]
-    fn worker_admission_uses_the_paused_background_lane() {
-        let governor = Arc::new(resource_governor::VolumeGovernor::default());
-        governor.configure(resource_governor::Profile::Balanced, false, true, false);
-        let worker_governor = governor.clone();
-        let worker = std::thread::spawn(move || {
-            with_resource_admission(&worker_governor, "master".into(), || false, || Ok(()))
-        });
-        while governor.snapshot().queued_workers == 0 {
-            std::thread::yield_now();
-        }
-        assert_eq!(
-            governor.snapshot().waiting[0].priority,
-            resource_governor::PRIORITY_MAINTENANCE
-        );
-        governor.shutdown();
-        assert!(worker.join().unwrap().is_err());
     }
 }

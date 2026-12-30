@@ -87,3 +87,11 @@ Opening or filtering the review uses loaded metadata. Admit one comparison at a 
 ## Startup workload
 
 Start automatic discovery, availability, enrichment and catalogue polling after recovery. Skip empty thumbnail batches. The Library initially mounts up to 60 cards and adds 60 near the scroll boundary. Direct location may mount through the required card. This limits initial work but does not evict previously mounted cards. Stage timings measure frontend waits before the first workspace render and exclude background tools and thumbnail completion.
+
+## Reviewing returned analysis
+
+Review one selected project on demand. Read bounded project metadata and catalogue and processing records on a native blocking worker. Recheck at confirmation. This operation does not queue media decoding, full verification or inference and adds no discovery or startup scan.
+
+## Synthetic transcription scheduling
+
+One step requests a source read and cache write together at optional priority 7 under the background profile. Yield if the shared decoder is active or has waiters. Release permits after each window of at most 30 seconds. The worker receives a stop callback. Recheck input identity around the call and discard interrupted output. The synthetic adapter checks window-relative segments and adds the window offset. This does not measure CPU, RAM, VRAM or real decode latency.

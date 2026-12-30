@@ -230,3 +230,11 @@ Archive groups the existing catalogue by non-empty file size and SHA-256, with d
 The native desktop opens an accessible startup view until device settings, recovery and the initial catalogue snapshot are ready. Storage reads, process probes and thumbnail lookups use blocking workers off the event thread. The media tool probe can finish after the workspace opens. After failure, listeners detach before a user retry. Optional processing-store errors stay within Processing. Catalogue signatures bracket the first load and a change can request a second read.
 
 Processing writes immutable results before job completion. Startup matches saved evidence by media ID, content digest and configuration digest under the device store lock. A missing or incompatible referenced result interrupts the job. No worker starts during reconciliation.
+
+## Returned analysis recovery
+
+Processing passes a known project ID to `review_project_analysis`, then the ID and review token to `recover_project_analysis`. Native work runs off the UI thread under the critical operation gate. Resolve the registered directory inside Working Projects, protect both metadata files and recheck file snapshots, settings and catalogue event signatures. Plan against the local processing store under its lock. Recompute the plan on confirmation and reject a changed token. Save results before job references so retry can finish a partial save.
+
+## Transcript requests
+
+The UI submits one selection to `enqueue_processing_jobs`. Native validation checks the requested IDs, catalogue digests, WAV pairing and local file metadata. Compute job changes in memory, recheck the catalogue signature and settings, then persist once under the processing lock. Retry validates the original request before changing queue state. The scheduling contract accepts an input check and a bounded worker callback. Light never connects an inference implementation.

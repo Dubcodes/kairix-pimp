@@ -2,7 +2,11 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Choose the newest numbered Development release for Windows. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-**0.6.9 Development source.** PIMP shows the current startup step, elapsed time and a retry action on failure. The Library opens in batches of 60 cards. Search and selection still use the full filtered list. Diagnostics include startup timings. Processing saves the requested local analysis options and checks for matching saved results after an interruption. Light does not run inference.
+**0.6.11 Development source.** Select recordings in the Library and open **Processing**. **Prefer paired WAV** uses a known paired WAV when present and the recording’s own audio otherwise. Choose **Recording audio** to override it. Check the source counts before queueing. A missing paired WAV blocks submission until you reconnect it or choose another option. Light saves requests and reads compatible results. New transcription requires a future Full worker.
+
+**Recover saved analysis.** In **Processing → Recover saved analysis**, choose a returned project and select **Review saved results**. Check how many results match and why others were skipped. Choose **Recover compatible results** to save transcripts and visual observations on this device. If results were saved before an interruption, **Reconnect matching jobs** can finish the queue update. Offline recordings remain searchable with timecode jumps disabled.
+
+**Startup.** PIMP shows the current startup step, elapsed time and a retry action on failure. The Library opens in batches of 60 cards. Search and selection still use the full filtered list. Diagnostics include startup timings. Processing saves the requested local analysis options and checks for matching saved results after an interruption. Light does not run inference.
 
 **Duplicate review.** Open **Archive → Review duplicate files** to see different Master Bin paths with matching recorded SHA-256 and size. Filter by path to find a group. Review project links and paired files, choose 2–64 available copies and use **Verify selected copies** for an independent content check. The result applies only to the selected files at the time shown. Originals, metadata and pending verification status stay unchanged. No cleanup is enabled.
 
