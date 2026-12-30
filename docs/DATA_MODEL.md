@@ -110,3 +110,11 @@ A schema-2 finalization report may include `coverage`. It records the main proje
 ## Local processing requests
 
 Schema-1 jobs may include a validated `configuration` with `schemaVersion` 1, `execution` set to `local-only` and boolean `transcript` and `visualObservations` flags. At least one output is required. The hash covers the serialized JSON value used by the existing queue. Older hash-only jobs recover the previous default request only on an exact digest match. Unknown settings cannot be retried. The job store stays device-local and the portable analysis extension is unchanged.
+
+## Returned analysis identity
+
+The existing `kairix.analysis.v1` extension in `.pimp-project-metadata.json` supplies immutable analysis records. The project manifest, embedded project and finalization report must identify the selected catalogue project. Match each recording by stable ID, equal nonzero size and SHA-256 across collection, portable snapshot and catalogue. The result must name the same content digest. An exact repeated result counts once. Conflicting result IDs or multiple result IDs for a recording, digest and configuration hash are skipped. No extension means no results. Recovery writes only device-local result and job records.
+
+## Audio identity
+
+New transcript configurations include `audioInput` with `mediaId` and `contentSha256`. The recording remains the job identity and timecode target. A different audio ID must be its current unambiguous WAV pair. The configuration digest includes this input. Visual-only requests omit it. The existing serializer omits absent inputs so legacy hashes remain readable. Older transcript requests without an explicit source can match existing evidence but require a new selection to run.

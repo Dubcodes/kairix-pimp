@@ -3,20 +3,19 @@ import type {
   AnalysisResult,
   MediaItem,
   ProcessingConfiguration,
+  ProcessingRequest,
   ProcessingJob,
 } from '../bridge';
 
 interface Props {
+  recovery?: import('react').ReactNode;
   media: MediaItem[];
   selectedMediaIds: string[];
   jobs: ProcessingJob[];
   results: AnalysisResult[];
   backgroundPaused: boolean;
   busy: boolean;
-  onQueue: (
-    mediaIds: string[],
-    configuration: ProcessingConfiguration,
-  ) => Promise<void>;
+  onQueue: (requests: ProcessingRequest[]) => Promise<void>;
   onPauseJob: (jobId: string) => Promise<void>;
   onRetryJob: (jobId: string) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
@@ -30,6 +29,7 @@ const timecode = (seconds: number) => {
 };
 
 export function ProcessingWorkspace({
+  recovery,
   media,
   selectedMediaIds,
   jobs,
@@ -53,6 +53,8 @@ export function ProcessingWorkspace({
   const currentContent = (item: ProcessingJob | AnalysisResult) =>
     mediaById.get(item.mediaId)?.sha256.toLowerCase() ===
     item.contentSha256.toLowerCase();
+  const canPlay = (result: AnalysisResult) =>
+    currentContent(result) && mediaById.get(result.mediaId)?.available;
   const currentCount = results.filter(currentContent).length;
   const searchable = query.trim().toLocaleLowerCase();
   const visibleResults = useMemo(
@@ -74,9 +76,81 @@ export function ProcessingWorkspace({
       }),
     [mediaById, results, searchable],
   );
-  const selectedAvailable = selectedMediaIds.filter(
-    (id) => mediaById.get(id)?.available,
-  );
+  const [preferWav, setPreferWav] = useState(true);
+  const { requests, issues, paired, unconfirmed } = useMemo(() => {
+    const requests: ProcessingRequest[] = [];
+    const issues: string[] = [];
+    let paired = 0;
+    let unconfirmed = 0;
+    for (const id of selectedMediaIds) {
+      const item = mediaById.get(id);
+      if (!item?.available || item.needsReview) {
+        issues.push(
+          (item?.originalFilename ?? id) +
+            ' needs review or is offline. Check the Library selection.',
+        );
+        continue;
+      }
+      const configuration: ProcessingConfiguration = {
+        schemaVersion: 1,
+        execution: 'local-only',
+        transcript,
+        visualObservations: visual,
+      };
+      if (transcript) {
+        const usePair = preferWav && !!item.attachedAudioId;
+        const audio = usePair ? mediaById.get(item.attachedAudioId!) : item;
+        if (
+          !audio?.available ||
+          audio.needsReview ||
+          audio.technical.hasAudio === false ||
+          (usePair && audio.fileType.toLowerCase() !== 'wav')
+        ) {
+          issues.push(
+            item.originalFilename +
+              (usePair
+                ? ' needs its paired WAV. Reconnect it or choose recording audio.'
+                : ' has no usable audio. Choose a paired WAV or turn off Transcript.'),
+          );
+          continue;
+        }
+        if (usePair) paired++;
+        if (audio.technical.hasAudio == null) unconfirmed++;
+        configuration.audioInput = {
+          mediaId: audio.id,
+          contentSha256: audio.sha256.toLowerCase(),
+        };
+      }
+      requests.push({
+        mediaId: id,
+        contentSha256: item.sha256.toLowerCase(),
+        configuration,
+      });
+    }
+    return { requests, issues, paired, unconfirmed };
+  }, [selectedMediaIds, mediaById, transcript, visual, preferWav]);
+
+  const inputIssue = (job: ProcessingJob) => {
+    const item = mediaById.get(job.mediaId);
+    if (!item?.available || item.needsReview)
+      return 'Check recording availability in the Library.';
+    if (!job.configuration?.transcript) return;
+    const input = job.configuration.audioInput;
+    if (!input) return 'Choose the transcript audio by queueing a new request.';
+    const audio = mediaById.get(input.mediaId);
+    if (
+      !audio ||
+      (audio.id !== item.id && item.attachedAudioId !== audio.id) ||
+      audio.sha256.toLowerCase() !== input.contentSha256.toLowerCase()
+    )
+      return 'Audio changed or unpaired. Queue a new request.';
+    if (
+      !audio.available ||
+      audio.needsReview ||
+      audio.technical.hasAudio === false
+    )
+      return 'Check the saved audio source in the Library.';
+  };
 
   return (
     <section className="processing-workspace" aria-label="Local processing">
@@ -107,21 +181,32 @@ export function ProcessingWorkspace({
             />{' '}
             Visual observations
           </label>
+          {transcript && (
+            <label>
+              Transcript audio
+              <select
+                value={preferWav ? 'paired' : 'recording'}
+                disabled={busy}
+                onChange={(event) =>
+                  setPreferWav(event.target.value === 'paired')
+                }
+              >
+                <option value="paired">Prefer paired WAV</option>
+                <option value="recording">Recording audio</option>
+              </select>
+            </label>
+          )}
           <button
             type="button"
             disabled={
-              busy || selectedAvailable.length === 0 || (!transcript && !visual)
+              busy ||
+              requests.length === 0 ||
+              issues.length > 0 ||
+              (!transcript && !visual)
             }
-            onClick={() =>
-              void onQueue(selectedAvailable, {
-                schemaVersion: 1,
-                execution: 'local-only',
-                transcript,
-                visualObservations: visual,
-              })
-            }
+            onClick={() => void onQueue(requests)}
           >
-            Queue selected ({selectedAvailable.length})
+            Queue selected ({selectedMediaIds.length})
           </button>
           <button
             type="button"
@@ -136,6 +221,30 @@ export function ProcessingWorkspace({
         </div>
       </div>
 
+      {selectedMediaIds.length > 0 && (transcript || issues.length > 0) && (
+        <div role="status" className="processing-inputs">
+          {transcript && requests.length > 0 && (
+            <span>
+              {paired} paired WAV · {requests.length - paired} recording audio
+              {requests.length === 1 &&
+                ' · ' +
+                  mediaById.get(requests[0].configuration.audioInput!.mediaId)
+                    ?.originalFilename}
+              {unconfirmed > 0 &&
+                ' · Audio stream unconfirmed for ' + unconfirmed}
+            </span>
+          )}
+          {issues.length > 0 && (
+            <span>
+              {issues[0]}
+              {issues.length > 1 &&
+                ' And ' + (issues.length - 1) + ' more.'}{' '}
+              Nothing will be queued until resolved.
+            </span>
+          )}
+        </div>
+      )}
+
       <div className="processing-summary" role="status">
         <span>
           {jobs.filter((job) => job.state === 'queued').length} queued
@@ -149,6 +258,7 @@ export function ProcessingWorkspace({
         )}
       </div>
 
+      {recovery}
       <section
         className="panel processing-panel"
         aria-labelledby="processing-jobs-title"
@@ -163,9 +273,8 @@ export function ProcessingWorkspace({
         </div>
         {jobs.length === 0 ? (
           <p className="empty-state">
-            Select recordings in Library, then queue them here. Jobs wait for a
-            separately compatible local worker; this milestone performs no
-            inference.
+            Select recordings in Library to queue them here. New jobs wait for a
+            compatible local worker.
           </p>
         ) : (
           <div className="processing-list">
@@ -193,6 +302,20 @@ export function ProcessingWorkspace({
                   ) : (
                     <small>Original settings unavailable</small>
                   )}
+                  {job.configuration?.audioInput && (
+                    <small>
+                      {job.configuration.audioInput.mediaId === job.mediaId
+                        ? 'Recording audio'
+                        : 'Paired WAV'}{' '}
+                      ·{' '}
+                      {mediaById.get(job.configuration.audioInput.mediaId)
+                        ?.originalFilename ??
+                        job.configuration.audioInput.mediaId}
+                    </small>
+                  )}
+                  {job.state !== 'completed' && currentContent(job) && (
+                    <small>{inputIssue(job)}</small>
+                  )}
                   {!currentContent(job) && (
                     <small>Historical job · Recording changed or missing</small>
                   )}
@@ -219,7 +342,10 @@ export function ProcessingWorkspace({
                     <button
                       type="button"
                       disabled={
-                        busy || !job.configuration || !currentContent(job)
+                        busy ||
+                        !job.configuration ||
+                        !currentContent(job) ||
+                        !!inputIssue(job)
                       }
                       onClick={() => void onRetryJob(job.id)}
                     >
@@ -294,6 +420,12 @@ export function ProcessingWorkspace({
                     navigation is unavailable.
                   </p>
                 )}
+                {currentContent(result) && !canPlay(result) && (
+                  <p>
+                    Recording offline · Reconnect the recording to jump to a
+                    timecode.
+                  </p>
+                )}
                 {result.summary && <p>{result.summary}</p>}
                 {[...result.transcript]
                   .sort((a, b) => a.startSeconds - b.startSeconds)
@@ -301,7 +433,7 @@ export function ProcessingWorkspace({
                     <button
                       type="button"
                       className="analysis-observation"
-                      disabled={!currentContent(result)}
+                      disabled={!canPlay(result)}
                       key={`${segment.startSeconds}-${index}`}
                       onClick={() =>
                         onOpenTimecode(result.mediaId, segment.startSeconds)
@@ -317,7 +449,7 @@ export function ProcessingWorkspace({
                     <button
                       type="button"
                       className="analysis-observation"
-                      disabled={!currentContent(result)}
+                      disabled={!canPlay(result)}
                       key={`${observation.timestampSeconds}-${index}`}
                       onClick={() =>
                         onOpenTimecode(

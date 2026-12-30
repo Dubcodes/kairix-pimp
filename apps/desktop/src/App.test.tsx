@@ -151,10 +151,12 @@ const mocks = vi.hoisted(() => ({
   testProjectBackupRestore: vi.fn(),
   processingJobs: [] as import('./bridge').ProcessingJob[],
   analysisResults: [] as import('./bridge').AnalysisResult[],
+  reviewProjectAnalysis: vi.fn(),
+  recoverProjectAnalysis: vi.fn(),
   initializeProcessingJobs: vi.fn(),
   listProcessingJobs: vi.fn(),
   listAnalysisResults: vi.fn(),
-  enqueueProcessingJob: vi.fn(),
+  enqueueProcessingJobs: vi.fn(),
   cancelProcessingJob: vi.fn(),
   pauseProcessingJob: vi.fn(),
   retryProcessingJob: vi.fn(),
@@ -271,10 +273,12 @@ vi.mock('./bridge', () => ({
     verifyProjectBackup: mocks.verifyProjectBackup,
     registerVerifiedExternalStorage: mocks.registerVerifiedExternalStorage,
     testProjectBackupRestore: mocks.testProjectBackupRestore,
+    reviewProjectAnalysis: mocks.reviewProjectAnalysis,
+    recoverProjectAnalysis: mocks.recoverProjectAnalysis,
     initializeProcessingJobs: mocks.initializeProcessingJobs,
     listProcessingJobs: mocks.listProcessingJobs,
     listAnalysisResults: mocks.listAnalysisResults,
-    enqueueProcessingJob: mocks.enqueueProcessingJob,
+    enqueueProcessingJobs: mocks.enqueueProcessingJobs,
     cancelProcessingJob: mocks.cancelProcessingJob,
     pauseProcessingJob: mocks.pauseProcessingJob,
     retryProcessingJob: mocks.retryProcessingJob,
@@ -373,6 +377,206 @@ const testJob = (id: string, state: IngestJob['state']): IngestJob => ({
 });
 
 describe('native application integration', () => {
+  const analysisReview = {
+    projectId: 'project-a',
+    token: 'review-1',
+    recoverable: 1,
+    alreadyLocal: 2,
+    missing: 3,
+    changed: 4,
+    uncollected: 5,
+    conflicts: 6,
+    matchingJobs: 1,
+  };
+  async function openRecovery() {
+    mocks.catalogue.projects = [
+      {
+        id: 'project-a',
+        name: 'Survey',
+        workingDirectory: 'Survey',
+        mediaIds: [],
+        tags: [],
+        notes: '',
+        createdAt: '2026-01-01',
+      },
+    ];
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: 'Processing' }));
+    const panel = within(
+      screen.getByRole('region', { name: 'Recover saved analysis' }),
+    );
+    const check = panel.getByRole('button', { name: 'Review saved results' });
+    expect(check).toBeDisabled();
+    expect(mocks.reviewProjectAnalysis).not.toHaveBeenCalled();
+    await user.type(
+      panel.getByRole('combobox', { name: 'Returned project' }),
+      'Surv',
+    );
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(check).toBeEnabled();
+    expect(
+      panel.getByRole('combobox', { name: 'Returned project' }),
+    ).toHaveAttribute('aria-expanded', 'false');
+    check.focus();
+    await user.keyboard('{Enter}');
+    return { panel, user, check };
+  }
+
+  it('reviews project analysis by keyboard and saves only the approved project and token', async () => {
+    mocks.reviewProjectAnalysis.mockResolvedValue(analysisReview);
+    const saving = deferred<typeof analysisReview>();
+    mocks.recoverProjectAnalysis.mockReturnValueOnce(saving.promise);
+    const { panel, user, check } = await openRecovery();
+    expect(mocks.reviewProjectAnalysis).toHaveBeenCalledWith('project-a');
+    expect(panel.getByText('1 ready to recover')).toBeVisible();
+    expect(panel.getByText('2 already local')).toBeVisible();
+    expect(panel.getByText(/3 skipped · Recording missing/)).toBeVisible();
+    expect(panel.getByText(/4 skipped · Recording size/)).toBeVisible();
+    expect(panel.getByText(/5 skipped · No matching/)).toBeVisible();
+    expect(panel.getByText(/6 skipped · Conflicting/)).toBeVisible();
+    expect(mocks.recoverProjectAnalysis).not.toHaveBeenCalled();
+    const save = panel.getByRole('button', {
+      name: 'Recover compatible results',
+    });
+    save.focus();
+    await user.keyboard('{Enter}');
+    expect(mocks.recoverProjectAnalysis).toHaveBeenCalledWith(
+      'project-a',
+      'review-1',
+    );
+    expect(check).toBeDisabled();
+    expect(panel.getByRole('status')).toHaveTextContent('Rechecking');
+    mocks.analysisResults = [
+      {
+        schemaVersion: 1,
+        id: 'result',
+        mediaId: 'offline',
+        contentSha256: 'a'.repeat(64),
+        configurationHash: 'b'.repeat(64),
+        startedAt: '2026-01-01T00:00:00Z',
+        completedAt: '2026-01-01T00:00:01Z',
+        provenance: {
+          pipeline: 'fixture',
+          pipelineVersion: '1',
+          modelId: 'demo',
+          modelVersion: '1',
+          runtime: 'none',
+          configuration: {},
+        },
+        summary: 'Recovered project summary',
+        transcript: [],
+        visualObservations: [],
+        extensions: {},
+      },
+    ];
+    await act(async () => {
+      mocks.onProcessingStateChanged.mock.calls[0][0]([]);
+      saving.resolve(analysisReview);
+    });
+    expect(await screen.findByText('Recovered project summary')).toBeVisible();
+    expect(panel.getByText('1 recovered')).toBeVisible();
+    expect(
+      panel.queryByRole('button', { name: 'Recover compatible results' }),
+    ).toBeNull();
+    expect(mocks.enqueueProcessingJobs).not.toHaveBeenCalled();
+  });
+
+  it('discards stale project analysis reviews and requires another check', async () => {
+    mocks.reviewProjectAnalysis
+      .mockResolvedValueOnce(analysisReview)
+      .mockResolvedValueOnce({ ...analysisReview, projectId: 'another' });
+    mocks.recoverProjectAnalysis.mockRejectedValueOnce(
+      'Project changed. Review again.',
+    );
+    const { panel, user, check } = await openRecovery();
+    await user.click(
+      panel.getByRole('button', { name: 'Recover compatible results' }),
+    );
+    expect(panel.getByRole('alert')).toHaveTextContent('Project changed');
+    expect(
+      panel.queryByRole('button', { name: 'Recover compatible results' }),
+    ).toBeNull();
+    await user.click(check);
+    expect(panel.getByRole('alert')).toHaveTextContent('did not match');
+    expect(mocks.recoverProjectAnalysis).toHaveBeenCalledTimes(1);
+  });
+
+  it('never offers a second import for identical project analysis and clears the review on deselection', async () => {
+    mocks.reviewProjectAnalysis.mockResolvedValue({
+      ...analysisReview,
+      recoverable: 0,
+      matchingJobs: 0,
+    });
+    const { panel, user, check } = await openRecovery();
+    expect(panel.getByText('2 already local')).toBeVisible();
+    expect(
+      panel.queryByRole('button', { name: 'Recover compatible results' }),
+    ).toBeNull();
+    await user.click(
+      panel.getByRole('button', { name: 'Clear Returned project' }),
+    );
+    expect(panel.queryByText('2 already local')).toBeNull();
+    expect(check).toBeDisabled();
+    expect(mocks.recoverProjectAnalysis).not.toHaveBeenCalled();
+  });
+
+  it('reconnects matching jobs when results were saved before an interruption', async () => {
+    const report = { ...analysisReview, recoverable: 0 };
+    mocks.reviewProjectAnalysis.mockResolvedValue(report);
+    mocks.recoverProjectAnalysis.mockResolvedValue(report);
+    const { panel, user } = await openRecovery();
+    await user.click(
+      panel.getByRole('button', { name: 'Reconnect matching jobs' }),
+    );
+    expect(mocks.recoverProjectAnalysis).toHaveBeenCalledWith(
+      'project-a',
+      'review-1',
+    );
+    expect(panel.getByText('1 job completed')).toBeVisible();
+    expect(
+      panel.queryByRole('button', { name: 'Reconnect matching jobs' }),
+    ).toBeNull();
+  });
+
+  it('accepts the first Settings click after delayed startup with a large Library', async () => {
+    const catalogue = deferred<Catalogue>();
+    mocks.loadCatalogue.mockReturnValueOnce(catalogue.promise);
+    const user = userEvent.setup();
+    render(<App />);
+    expect(
+      await screen.findByText(/Opening the media catalogue/),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull();
+    mocks.catalogue.media = Array.from({ length: 1313 }, (_, i) => ({
+      id: String(i),
+      originalFilename: 'clip' + i + '.mp4',
+      relativePath: 'Day/clip' + i + '.mp4',
+      sha256: 'a'.repeat(64),
+      fileType: 'mp4',
+      captureDateProvenance: 'unknown' as const,
+      ingestDate: '2026-01-01',
+      technical: { sizeBytes: 120 },
+      tags: [],
+      notes: '',
+      projectIds: [],
+      available: true,
+      needsReview: false,
+    }));
+    await act(async () => catalogue.resolve(mocks.catalogue));
+    expect(document.querySelectorAll('.cards [role=option]')).toHaveLength(60);
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(screen.getByRole('button', { name: 'Diagnostics' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Diagnostics' }));
+    await user.click(
+      screen.getByRole('button', { name: 'Copy diagnostic summary' }),
+    );
+    const summary = await navigator.clipboard.readText();
+    expect(summary).toContain('Catalogue items: 1313');
+    expect(summary).toMatch(/Startup timings \(ms\): .*"catalogue":\d+/);
+    expect(summary).not.toContain('clip0.mp4');
+  });
+
   it('keeps controls and background reads behind startup recovery and catalogue loading', async () => {
     const ingest = deferred<IngestJob[]>();
     const catalogue = deferred<Catalogue>();
@@ -1164,6 +1368,8 @@ describe('native application integration', () => {
     mocks.testProjectBackupRestore.mockReset();
     mocks.processingJobs = [];
     mocks.analysisResults = [];
+    mocks.reviewProjectAnalysis.mockReset();
+    mocks.recoverProjectAnalysis.mockReset();
     mocks.initializeProcessingJobs.mockReset();
     mocks.initializeProcessingJobs.mockImplementation(
       async () => mocks.processingJobs,
@@ -1176,7 +1382,7 @@ describe('native application integration', () => {
     mocks.listAnalysisResults.mockImplementation(
       async () => mocks.analysisResults,
     );
-    mocks.enqueueProcessingJob.mockReset();
+    mocks.enqueueProcessingJobs.mockReset();
     mocks.cancelProcessingJob.mockReset();
     mocks.pauseProcessingJob.mockReset();
     mocks.retryProcessingJob.mockReset();
@@ -4819,6 +5025,58 @@ describe('native application integration', () => {
     );
     expect(screen.getByText('unused.mp4')).toBeVisible();
     expect(screen.queryByText('unverified.mp4')).not.toBeInTheDocument();
+  });
+
+  it('queues one reviewed batch from Library with the paired and recording audio identities', async () => {
+    mocks.catalogue.media = ['one.mp4', 'one.wav', 'two.mp4'].map(
+      (filename, index) => ({
+        id: String(index),
+        originalFilename: filename,
+        relativePath: 'Day/' + filename,
+        sha256: String(index).repeat(64),
+        captureDateProvenance: 'unknown' as const,
+        ingestDate: '2026-10-24',
+        fileType: index === 1 ? 'wav' : 'mp4',
+        attachedAudioId: index === 0 ? '1' : undefined,
+        tags: [],
+        projectIds: [],
+        notes: '',
+        technical: { sizeBytes: 10, hasAudio: true },
+        available: true,
+        needsReview: false,
+      }),
+    );
+    const user = userEvent.setup();
+    render(<App />);
+    for (const name of ['Select one.mp4', 'Select two.mp4']) {
+      await user.click(await screen.findByRole('checkbox', { name }));
+    }
+    await user.click(screen.getByRole('button', { name: 'Processing' }));
+    expect(screen.getByText(/1 paired WAV · 1 recording audio/)).toBeVisible();
+    await user.click(
+      screen.getByRole('button', { name: 'Queue selected (2)' }),
+    );
+    expect(mocks.enqueueProcessingJobs).toHaveBeenCalledTimes(1);
+    const requests = mocks.enqueueProcessingJobs.mock.calls[0][0];
+    expect(requests).toEqual(
+      ['0', '2'].map((id, index) => ({
+        mediaId: id,
+        contentSha256: id.repeat(64),
+        configuration: {
+          schemaVersion: 1,
+          execution: 'local-only',
+          transcript: true,
+          visualObservations: true,
+          audioInput: {
+            mediaId: String(index + 1),
+            contentSha256: String(index + 1).repeat(64),
+          },
+        },
+      })),
+    );
+    expect(
+      await screen.findByText(/2 recordings checked against saved jobs/),
+    ).toBeVisible();
   });
 
   it('toggles independent Library checkboxes without collapsing multiselection', async () => {

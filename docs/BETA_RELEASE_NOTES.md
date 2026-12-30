@@ -1,4 +1,18 @@
-# Kairix PIMP Light 0.6.9 — Development
+# Kairix PIMP Light 0.6.11 — Development
+
+## Transcript audio
+
+- In **Processing**, choose **Prefer paired WAV** or **Recording audio**. Check the source counts and, for a single selection, the audio filename.
+- PIMP checks the whole selection before saving requests. If a paired WAV is unavailable, reconnect it, choose recording audio or turn off Transcript.
+- Retry checks the saved audio identity. Queue a new request for a changed input or an older transcript job without an audio choice.
+- Light can queue work and read compatible results. The scheduling tests use synthetic segments. No transcription engine ships in this build.
+
+## Changes since 0.6.9
+
+- Open **Processing → Recover saved analysis**. Select a returned project and choose **Review saved results** to see which transcripts and visual observations match your catalogue.
+- Choose **Recover compatible results** to save matches locally. Already saved results are counted once. If a queue update was interrupted, use **Reconnect matching jobs**. Paused and cancelled jobs keep their state.
+- Search recovered observations even when a recording is offline. Reconnect the recording to use timecode jumps.
+- Recovery reads project metadata only. Original recordings, project files and pending verification are unchanged. Light does not generate new analysis.
 
 ## Changes since 0.6.8
 

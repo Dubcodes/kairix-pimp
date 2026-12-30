@@ -82,3 +82,11 @@ Show one candidate group at a time, with path search preserving group context. D
 ## Startup and processing
 
 Announce startup steps through a live status and show elapsed time without announcing every tick. Avoid invented percentages and respect reduced motion. Provide a keyboard retry on failure. Keep a manual Show more recordings button for the Library and support focus across batches. Label historical processing results and keep their timecode controls disabled.
+
+## Recovering saved analysis
+
+Use the shared searchable project picker in Processing. Separate review from confirmation, announce activity and counts, list skipped reasons and clear the review on selection changes or errors. Show a reconnect action when only matching jobs need updating. Keep offline observations searchable and explain why jumps are disabled.
+
+## Transcript audio
+
+Use a native fixed-choice selector while Transcript is enabled. Show source counts, the selected filename for one recording, and any unconfirmed audio streams. Explain why a batch or retry is blocked and how to proceed. Keep visual-only requests independent of audio availability.

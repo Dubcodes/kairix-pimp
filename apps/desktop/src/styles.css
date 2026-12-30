@@ -1689,6 +1689,10 @@ article footer span {
   width: 15px;
   animation: combo-spin 0.9s linear infinite;
 }
+/* A closed portal may stay mounted briefly while focus moves away. */
+.combo-popover[inert] {
+  visibility: hidden;
+}
 .combo-popover {
   z-index: 1000;
   max-height: min(280px, var(--popover-available-height));
@@ -3581,4 +3585,130 @@ main.startup-screen {
 .library-more {
   display: block;
   margin: 18px auto;
+}
+
+.analysis-recovery {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  min-width: 0;
+}
+.analysis-recovery :is(h3, p, ul) {
+  margin: 0;
+}
+.analysis-recovery :is(p, li) {
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.analysis-recovery [role='alert'] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.analysis-recovery [role='status']:empty {
+  display: none;
+}
+.analysis-recovery [role='status'] {
+  display: grid;
+  gap: 10px;
+}
+.analysis-recovery-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+  width: 100%;
+}
+.analysis-recovery-controls .combo-field {
+  width: min(100%, 380px);
+  min-width: 0;
+}
+.analysis-recovery .processing-summary span {
+  color: var(--text);
+}
+
+.processing-workspace .processing-panel {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 18px;
+}
+.processing-panel :is(h3, .empty-state) {
+  margin: 0;
+}
+.processing-panel :is(.empty-state, .section-head span),
+.processing-head > div:first-child > span {
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.processing-workspace
+  :is(.processing-actions, .processing-row-actions, .analysis-recovery-controls)
+  > button,
+.processing-workspace .processing-results-head input {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  min-height: 38px;
+  padding: 7px 12px;
+  font-size: 14px;
+  background: var(--bg-control);
+  color: var(--text);
+}
+.processing-workspace
+  :is(.processing-actions, .processing-row-actions, .analysis-recovery-controls)
+  > button:disabled {
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+.processing-workspace
+  :is(.processing-actions, .processing-row-actions, .analysis-recovery-controls)
+  > button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.processing-actions {
+  align-items: center;
+  gap: 12px;
+}
+.processing-actions label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+}
+.processing-actions input {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+}
+.analysis-recovery ul {
+  padding-inline-start: 20px;
+}
+.analysis-recovery li::marker {
+  color: var(--accent-strong);
+}
+.analysis-recovery [role='status'] {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.processing-actions select {
+  min-height: 36px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-control);
+  color: var(--text);
+}
+.processing-inputs {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.processing-actions label {
+  flex-wrap: wrap;
 }

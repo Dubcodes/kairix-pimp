@@ -748,3 +748,11 @@ Identical bytes can have distinct project references, notes, acquisition histori
 Keep the native event loop free during recovery. Publish the workspace after initial recovery and catalogue load so the first click cannot act on placeholder state. Keep media tool checks independent. Render Library cards incrementally without truncating search or selection.
 
 Keep typed local analysis options with the job. Recover an interrupted result write from a unique compatible record or the exact referenced result. Preserve paused and cancelled jobs. Display older observations as historical evidence without jumping to a different version of the recording.
+
+## Review returned analysis on demand
+
+Returned projects can arrive in stages. Keep recovery out of startup and discovery. Let users review a single project before importing compatible metadata. Allow an exact catalogue match while originals are offline so users can search saved transcripts immediately. Require local availability for playback and leave verification evidence unchanged.
+
+## Bind transcript audio before queueing
+
+Prefer the established WAV pairing and allow a recording-audio override. Show counts before saving the selection. Unknown stream evidence can wait for worker preflight. A known silent source or unavailable pair blocks submission. A new audio digest creates a distinct request even if the corresponding video is unchanged. Keep tests synthetic until stream timing and worker isolation are verified.

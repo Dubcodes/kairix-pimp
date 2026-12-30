@@ -4,7 +4,11 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Source `0.6.9` Development adds startup feedback, delayed activation of controls, off-thread recovery and cache reads, batched Library rendering and stage timings. A user reported a brief freeze immediately after reopening 0.6.8. The cause and installed timing improvement still need confirmation. Local processing jobs retain typed requests and reconcile durable results. Historical observations remain searchable with timecode jumps disabled.
+Source `0.6.11` Development saves explicit transcript audio identities, checks selected inputs as one batch and rechecks them on retry. Synthetic tests exercise resource admission, timecode offsets, pause, shutdown and cancellation. No transcription worker runs in Light.
+
+The unpublished `0.6.10` Development adds review and recovery of saved analysis from a registered returned project. Only compatible records enter the local result store. Users can review skipped counts and reconnect matching jobs after an interrupted save. Synthetic tests cover offline recordings, stale reviews, keyboard operation and the first Settings click after delayed startup with 1,313 catalogue items. Installed testing on slow storage remains open.
+
+Published `0.6.9` Development adds startup feedback, delayed activation of controls, off-thread recovery and cache reads, batched Library rendering and stage timings. A user reported a brief freeze immediately after reopening 0.6.8. The cause and installed timing improvement still need confirmation. Local processing jobs retain typed requests and reconcile durable results. Historical observations remain searchable with timecode jumps disabled.
 
 Published `0.6.8` Development adds read-only duplicate review under Archive. It compares selected physical files with protected SHA-256 reads and checks the file and catalogue identities again before reporting a match. Tests use synthetic files and UI fixtures. Installed verification on removable storage and multi-device acceptance remain open. No duplicate cleanup is enabled.
 
@@ -76,9 +80,9 @@ Completed checkpoints in this milestone:
 - Future targeted UI work includes stable-ID workspace restoration, multi-selection preservation, focus restoration, clearer availability presentation, compact card metadata, anchored contextual menus and optional shared-element Clip Viewer transitions. These improvements must retain the compact Ingest layout, unobstructed thumbnail scrubbing, existing motion tokens and reduced-motion behavior rather than triggering a visual overhaul.
 - Backup-root discovery is explicit and bounded; automatic drive watching, retention, pruning and generation repair remain unimplemented.
 - Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.
-- The next processing milestone should recover compatible portable results from returned projects into the local result store. Full still needs model-specific configuration and resource-governed worker scheduling with cooperative cancellation.
+- Next, exercise audio stream probing and time alignment on synthetic MP4/WAV pairs before integrating a Full worker. Full still needs model selection, measured resource budgets and process cancellation. Light ships without inference.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
-- The public 0.6.8 installers and signed Development channel were verified after publication. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
+- The public 0.6.9 installers and signed Development channel were verified after publication. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
 
 ## Remaining owner decisions

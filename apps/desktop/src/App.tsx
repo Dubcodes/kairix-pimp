@@ -42,6 +42,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { SearchableComboBox } from './components/SearchableComboBox';
+import { ProjectAnalysisRecovery } from './components/ProjectAnalysisRecovery';
 import { StartupScreen, type StartupStep } from './components/StartupScreen';
 import { DuplicateReview } from './components/DuplicateReview';
 import { MediaThumbnail } from './components/MediaThumbnail';
@@ -1069,18 +1070,35 @@ export function App() {
   useEffect(() => {
     if (!native) return;
     let stop: (() => void) | undefined;
+    let active = true;
+    let revision = 0;
     void desktopBridge
       .onProcessingStateChanged((nextJobs) => {
+        if (!active) return;
+        const generation = ++revision;
         setProcessingJobs(nextJobs);
         void desktopBridge
           .listAnalysisResults()
-          .then(setAnalysisResults)
-          .catch(() => undefined);
+          .then((results) => {
+            if (active && revision === generation) setAnalysisResults(results);
+          })
+          .catch((reason) => {
+            if (active && revision === generation)
+              setError('Could not refresh saved results. ' + errorText(reason));
+          });
       })
       .then((unlisten) => {
-        stop = unlisten;
+        if (active) stop = unlisten;
+        else unlisten();
+      })
+      .catch((reason) => {
+        if (active)
+          setError('Processing updates are unavailable. ' + errorText(reason));
       });
-    return () => stop?.();
+    return () => {
+      active = false;
+      stop?.();
+    };
   }, [native]);
   useEffect(() => {
     if (!native) return;
@@ -3511,18 +3529,15 @@ export function App() {
     setAnalysisResults(nextResults);
   };
   const queueProcessing = async (
-    mediaIds: string[],
-    configuration: import('./bridge').ProcessingConfiguration,
+    requests: import('./bridge').ProcessingRequest[],
   ) => {
     setProcessingBusy(true);
     setError('');
     try {
-      for (const mediaId of mediaIds) {
-        await desktopBridge.enqueueProcessingJob(mediaId, configuration);
-      }
+      await desktopBridge.enqueueProcessingJobs(requests);
       await refreshProcessing();
       setMessage(
-        `${mediaIds.length} recording${mediaIds.length === 1 ? '' : 's'} checked against saved jobs and results. New requests wait for a compatible worker. Light does not run inference.`,
+        `${requests.length} recording${requests.length === 1 ? '' : 's'} checked against saved jobs and results. New requests wait for a compatible worker. Light does not run inference.`,
       );
     } catch (reason) {
       setError(errorText(reason));
@@ -6010,6 +6025,24 @@ export function App() {
           <ProcessingWorkspace
             media={catalogue.media}
             selectedMediaIds={selected}
+            recovery={
+              <ProjectAnalysisRecovery
+                projects={catalogue.projects}
+                disabled={processingBusy}
+                onReview={desktopBridge.reviewProjectAnalysis}
+                onRecover={async (id, token) => {
+                  setProcessingBusy(true);
+                  try {
+                    return await desktopBridge.recoverProjectAnalysis(
+                      id,
+                      token,
+                    );
+                  } finally {
+                    setProcessingBusy(false);
+                  }
+                }}
+              />
+            }
             jobs={processingJobs}
             results={analysisResults}
             backgroundPaused={settings.backgroundProcessingPaused}

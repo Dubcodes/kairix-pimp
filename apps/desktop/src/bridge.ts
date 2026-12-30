@@ -376,6 +376,18 @@ export interface BackupDiscoveryResult {
   alreadyRegistered: number;
   issues: string[];
 }
+export interface ProjectAnalysisReview {
+  projectId: string;
+  token: string;
+  recoverable: number;
+  alreadyLocal: number;
+  missing: number;
+  changed: number;
+  uncollected: number;
+  conflicts: number;
+  matchingJobs: number;
+}
+
 export interface AnalysisResult {
   schemaVersion: 1;
   id: string;
@@ -409,7 +421,13 @@ export interface AnalysisResult {
   }>;
   extensions: Record<string, unknown>;
 }
+export interface ProcessingRequest {
+  mediaId: string;
+  contentSha256: string;
+  configuration: ProcessingConfiguration;
+}
 export interface ProcessingConfiguration {
+  audioInput?: { mediaId: string; contentSha256: string };
   schemaVersion: 1;
   execution: 'local-only';
   transcript: boolean;
@@ -1120,18 +1138,19 @@ export const desktopBridge = {
   listArchiveRestoreJobs: () =>
     invoke<ArchiveRestoreJob[]>('list_archive_restore_jobs'),
   listBackupJobs: () => invoke<BackupJob[]>('list_backup_jobs'),
+  reviewProjectAnalysis: (projectId: string) =>
+    invoke<ProjectAnalysisReview>('review_project_analysis', { projectId }),
+  recoverProjectAnalysis: (projectId: string, token: string) =>
+    invoke<ProjectAnalysisReview>('recover_project_analysis', {
+      projectId,
+      token,
+    }),
   initializeProcessingJobs: () =>
     invoke<ProcessingJob[]>('initialize_processing_jobs'),
   listProcessingJobs: () => invoke<ProcessingJob[]>('list_processing_jobs'),
   listAnalysisResults: () => invoke<AnalysisResult[]>('list_analysis_results'),
-  enqueueProcessingJob: (
-    mediaId: string,
-    configuration: ProcessingConfiguration,
-  ) =>
-    invoke<ProcessingJob>('enqueue_processing_job', {
-      mediaId,
-      configuration,
-    }),
+  enqueueProcessingJobs: (requests: ProcessingRequest[]) =>
+    invoke<void>('enqueue_processing_jobs', { requests }),
   registerAnalysisResult: (result: AnalysisResult) =>
     invoke<AnalysisResult>('register_analysis_result', { result }),
   cancelProcessingJob: (jobId: string) =>
