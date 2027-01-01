@@ -421,13 +421,29 @@ export interface AnalysisResult {
   }>;
   extensions: Record<string, unknown>;
 }
+export interface AudioTimingReport {
+  timeline: {
+    streamIndex: number;
+    recordingMs: number;
+    audioMs: number;
+    offsetMs: number;
+    recordingStartMs: number;
+    audioStartMs: number;
+    overlapMs: number;
+  };
+  codec: string;
+  channels: number;
+  sampleRate: number;
+  basis: 'assumed' | 'manual' | 'embedded' | 'audio';
+}
+
 export interface ProcessingRequest {
   mediaId: string;
   contentSha256: string;
   configuration: ProcessingConfiguration;
 }
 export interface ProcessingConfiguration {
-  audioInput?: { mediaId: string; contentSha256: string };
+  audioInput?: { mediaId: string; contentSha256: string; offsetMs?: number };
   schemaVersion: 1;
   execution: 'local-only';
   transcript: boolean;
@@ -1149,6 +1165,10 @@ export const desktopBridge = {
     invoke<ProcessingJob[]>('initialize_processing_jobs'),
   listProcessingJobs: () => invoke<ProcessingJob[]>('list_processing_jobs'),
   listAnalysisResults: () => invoke<AnalysisResult[]>('list_analysis_results'),
+  checkAudioTiming: (request: ProcessingRequest, operationId: string) =>
+    invoke<AudioTimingReport>('check_audio_timing', { request, operationId }),
+  cancelAudioTiming: (operationId: string) =>
+    invoke<void>('cancel_audio_timing', { operationId }),
   enqueueProcessingJobs: (requests: ProcessingRequest[]) =>
     invoke<void>('enqueue_processing_jobs', { requests }),
   registerAnalysisResult: (result: AnalysisResult) =>

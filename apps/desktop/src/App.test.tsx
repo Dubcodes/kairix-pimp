@@ -156,6 +156,8 @@ const mocks = vi.hoisted(() => ({
   initializeProcessingJobs: vi.fn(),
   listProcessingJobs: vi.fn(),
   listAnalysisResults: vi.fn(),
+  checkAudioTiming: vi.fn(),
+  cancelAudioTiming: vi.fn(),
   enqueueProcessingJobs: vi.fn(),
   cancelProcessingJob: vi.fn(),
   pauseProcessingJob: vi.fn(),
@@ -278,6 +280,8 @@ vi.mock('./bridge', () => ({
     initializeProcessingJobs: mocks.initializeProcessingJobs,
     listProcessingJobs: mocks.listProcessingJobs,
     listAnalysisResults: mocks.listAnalysisResults,
+    checkAudioTiming: mocks.checkAudioTiming,
+    cancelAudioTiming: mocks.cancelAudioTiming,
     enqueueProcessingJobs: mocks.enqueueProcessingJobs,
     cancelProcessingJob: mocks.cancelProcessingJob,
     pauseProcessingJob: mocks.pauseProcessingJob,
@@ -1382,6 +1386,8 @@ describe('native application integration', () => {
     mocks.listAnalysisResults.mockImplementation(
       async () => mocks.analysisResults,
     );
+    mocks.checkAudioTiming.mockReset();
+    mocks.cancelAudioTiming.mockReset();
     mocks.enqueueProcessingJobs.mockReset();
     mocks.cancelProcessingJob.mockReset();
     mocks.pauseProcessingJob.mockReset();

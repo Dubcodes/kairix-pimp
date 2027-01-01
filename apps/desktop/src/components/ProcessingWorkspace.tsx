@@ -7,7 +7,9 @@ import type {
   ProcessingJob,
 } from '../bridge';
 
-interface Props {
+import { useAudioTiming, type TimingActions } from './AudioTiming';
+
+interface Props extends TimingActions {
   recovery?: import('react').ReactNode;
   media: MediaItem[];
   selectedMediaIds: string[];
@@ -36,6 +38,8 @@ export function ProcessingWorkspace({
   results,
   backgroundPaused,
   busy,
+  onCheckAudioTiming,
+  onCancelAudioTiming,
   onQueue,
   onPauseJob,
   onRetryJob,
@@ -130,6 +134,12 @@ export function ProcessingWorkspace({
     return { requests, issues, paired, unconfirmed };
   }, [selectedMediaIds, mediaById, transcript, visual, preferWav]);
 
+  const timing = useAudioTiming(
+    transcript && selectedMediaIds.length === 1 ? requests[0] : undefined,
+    busy,
+    onCheckAudioTiming,
+    onCancelAudioTiming,
+  );
   const inputIssue = (job: ProcessingJob) => {
     const item = mediaById.get(job.mediaId);
     if (!item?.available || item.needsReview)
@@ -200,11 +210,14 @@ export function ProcessingWorkspace({
             type="button"
             disabled={
               busy ||
+              timing.blocked ||
               requests.length === 0 ||
               issues.length > 0 ||
               (!transcript && !visual)
             }
-            onClick={() => void onQueue(requests)}
+            onClick={() =>
+              void onQueue(timing.configured ? [timing.configured] : requests)
+            }
           >
             Queue selected ({selectedMediaIds.length})
           </button>
@@ -245,6 +258,7 @@ export function ProcessingWorkspace({
         </div>
       )}
 
+      {timing.panel}
       <div className="processing-summary" role="status">
         <span>
           {jobs.filter((job) => job.state === 'queued').length} queued
@@ -311,6 +325,10 @@ export function ProcessingWorkspace({
                       {mediaById.get(job.configuration.audioInput.mediaId)
                         ?.originalFilename ??
                         job.configuration.audioInput.mediaId}
+                      {job.configuration.audioInput.offsetMs != null &&
+                        ' · WAV offset ' +
+                          job.configuration.audioInput.offsetMs +
+                          ' ms'}
                     </small>
                   )}
                   {job.state !== 'completed' && currentContent(job) && (

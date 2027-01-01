@@ -756,3 +756,7 @@ Returned projects can arrive in stages. Keep recovery out of startup and discove
 ## Bind transcript audio before queueing
 
 Prefer the established WAV pairing and allow a recording-audio override. Show counts before saving the selection. Unknown stream evidence can wait for worker preflight. A known silent source or unavailable pair blocks submission. A new audio digest creates a distinct request even if the corresponding video is unchanged. Keep tests synthetic until stream timing and worker isolation are verified.
+
+## Show the audio overlap and label uncertainty
+
+Matching filenames do not establish synchronization. Use reported video and audio stream starts within one file. For paired recordings show an explicit common-start assumption and accept a user-supplied correction. Intersect the two durations without seeking outside either stream or stretching the audio. Keep the check optional for ordinary queueing and off the startup path. A checked request binds the chosen offset to the audio identity.

@@ -195,6 +195,7 @@ struct NativeState {
     archive_restore_status: Mutex<Option<BackgroundOperation>>,
     archive_restore_active: Mutex<Option<ActiveArchiveRestore>>,
     processing_store: Mutex<()>,
+    audio_timing: Mutex<Option<(String, Arc<AtomicBool>)>>,
     volume_governor: resource_governor::VolumeGovernor,
     system_load_sample: Mutex<Option<SystemLoadSample>>,
 }
@@ -18029,6 +18030,8 @@ pub fn run() {
             initialize_processing_jobs,
             list_processing_jobs,
             list_analysis_results,
+            processing::timing::check_audio_timing,
+            processing::timing::cancel_audio_timing,
             enqueue_processing_jobs,
             register_analysis_result,
             cancel_processing_job,

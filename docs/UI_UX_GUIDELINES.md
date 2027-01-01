@@ -90,3 +90,7 @@ Use the shared searchable project picker in Processing. Separate review from con
 ## Transcript audio
 
 Use a native fixed-choice selector while Transcript is enabled. Show source counts, the selected filename for one recording, and any unconfirmed audio streams. Explain why a batch or retry is blocked and how to proceed. Keep visual-only requests independent of audio availability.
+
+## Checking audio timing
+
+Offer the check for one valid transcript selection. Pair the coverage bar with readable times for the overlap, uncovered ends and any unused audio. Differentiate assumed and manual WAV offsets from embedded timestamps. Announce progress, cancellation and errors. Clear stale timing when the selection or audio identity changes.

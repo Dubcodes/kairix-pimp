@@ -1,4 +1,13 @@
-# Kairix PIMP Light 0.6.11 — Development
+# Kairix PIMP Light 0.6.12 — Development
+
+## Changes since 0.6.11
+
+- In **Processing**, select **Check audio timing** for a single Library recording. See the stream, codec, sample rate, channels and coverage on the recording timeline.
+- Embedded audio uses the start times in the file. Paired WAVs assume both recordings start together. Enter a known offset in milliseconds to adjust that assumption. For example, use `-500` if the WAV starts half a second earlier.
+- Review any gaps and audio outside the recording. Cancel a running check or clear the check to discard the adjustment. Queueing saves a checked manual offset with the local request.
+- Timing checks require FFprobe. They cannot confirm sync by listening to the files. Light includes no inference engine and leaves originals unchanged.
+
+## 0.6.11
 
 ## Transcript audio
 

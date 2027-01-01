@@ -118,3 +118,7 @@ The existing `kairix.analysis.v1` extension in `.pimp-project-metadata.json` sup
 ## Audio identity
 
 New transcript configurations include `audioInput` with `mediaId` and `contentSha256`. The recording remains the job identity and timecode target. A different audio ID must be its current unambiguous WAV pair. The configuration digest includes this input. Visual-only requests omit it. The existing serializer omits absent inputs so legacy hashes remain readable. Older transcript requests without an explicit source can match existing evidence but require a new selection to run.
+
+## Transcript timing
+
+An optional signed integer `configuration.audioInput.offsetMs` records when a separate WAV starts relative to the first video frame, within ±24 hours. Earlier starts are negative. Explicit zero and absent offsets have distinct configuration hashes. Absent offsets preserve previous request serialization. The UI requires a successful timing check before submitting an explicit offset. Probe reports are transient. Embedded streams use the audio start minus the video start. A separate WAV has an independent clock.

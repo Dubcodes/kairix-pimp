@@ -95,3 +95,7 @@ Review one selected project on demand. Read bounded project metadata and catalog
 ## Synthetic transcription scheduling
 
 One step requests a source read and cache write together at optional priority 7 under the background profile. Yield if the shared decoder is active or has waiters. Release permits after each window of at most 30 seconds. The worker receives a stop callback. Recheck input identity around the call and discard interrupted output. The synthetic adapter checks window-relative segments and adds the window offset. This does not measure CPU, RAM, VRAM or real decode latency.
+
+## On-demand audio timing
+
+Allow one check at a time. Acquire explicit scan admission for all input volumes together. Yield to existing or waiting decoder work and show a retry message. Use a local-file protocol allowlist, restricted demuxers, a 5 MiB probe setting, five seconds of analysis duration, a 64 MiB single-allocation limit, up to 256 KiB of JSON and a 15-second process timeout per file. These settings do not measure actual file bytes read. Cancellation covers permit waits and active child processes. No derivative is saved.

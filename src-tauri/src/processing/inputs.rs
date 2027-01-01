@@ -15,11 +15,17 @@ use std::{
 pub(crate) struct Input {
     pub media_id: String,
     pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_ms: Option<i64>,
 }
 
 impl Input {
     pub(super) fn valid(&self) -> bool {
-        !self.media_id.trim().is_empty() && valid_hash(&self.content_sha256)
+        !self.media_id.trim().is_empty()
+            && valid_hash(&self.content_sha256)
+            && self
+                .offset_ms
+                .is_none_or(|ms| ms.unsigned_abs() <= 86_400_000)
     }
 }
 
@@ -121,6 +127,9 @@ pub(crate) fn validate(
             .as_ref()
             .ok_or("Queue the recording again to choose the transcript audio.")?;
         let audio = if input.media_id == video.id {
+            if input.offset_ms.is_some() {
+                return Err("A manual offset requires a paired WAV.".into());
+            }
             if !video.sha256.eq_ignore_ascii_case(&input.content_sha256) {
                 return Err("The recording audio changed.".into());
             }
@@ -228,11 +237,39 @@ mod tests {
         assert_ne!(changed.configuration_hash, paired.configuration_hash);
         req.configuration.audio_input = Some(Input {
             media_id: "clip".into(),
+            offset_ms: None,
             content_sha256: req.content_sha256.clone(),
         });
         let embedded = queue(&cat, &req);
         assert_ne!(embedded.configuration_hash, paired.configuration_hash);
         assert_eq!(jobs.len(), 3);
+        req.configuration.audio_input.as_mut().unwrap().offset_ms = Some(200);
+        assert!(validate(&[req], &cat, &s).is_err());
+    }
+
+    #[test]
+    fn paired_offsets_survive_retry_and_change_request_identity() {
+        let (_f, cat, s, mut req) = setup();
+        let mut jobs = vec![];
+        for offset in [None, Some(0), Some(-500), Some(500)] {
+            req.configuration.audio_input.as_mut().unwrap().offset_ms = offset;
+            validate(std::slice::from_ref(&req), &cat, &s).unwrap();
+            let job = enqueue(
+                &mut jobs,
+                &[],
+                &req.media_id,
+                &req.content_sha256,
+                req.configuration.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                Request::for_retry(&job).unwrap().configuration,
+                req.configuration
+            );
+        }
+        assert_eq!(jobs.len(), 4);
+        req.configuration.audio_input.as_mut().unwrap().offset_ms = Some(i64::MIN);
+        assert!(validate(&[req], &cat, &s).is_err());
     }
 
     #[test]
@@ -242,6 +279,7 @@ mod tests {
         assert!(validate(std::slice::from_ref(&req), &cat, &s).is_err());
         req.configuration.audio_input = Some(Input {
             media_id: "other".into(),
+            offset_ms: None,
             content_sha256: "c".repeat(64),
         });
         assert!(validate(std::slice::from_ref(&req), &cat, &s).is_err());
