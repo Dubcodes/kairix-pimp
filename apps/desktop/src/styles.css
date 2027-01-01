@@ -3712,3 +3712,63 @@ main.startup-screen {
 .processing-actions label {
   flex-wrap: wrap;
 }
+
+.timing-panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 18px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.timing-controls,
+.timing-controls label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.timing-controls :is(input, button) {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 12px;
+  min-height: 38px;
+  color: var(--text);
+  background: var(--bg-control);
+}
+.timing-controls input {
+  width: 132px;
+}
+.timing-controls button:enabled:hover {
+  border-color: var(--accent);
+}
+.timing-controls button:disabled {
+  opacity: 0.65;
+}
+.timing-panel p,
+.timing-panel [role='status']:not(:empty) {
+  margin: 8px 0 0;
+  color: var(--text-muted);
+}
+.timing-panel [role='alert'] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.timing-coverage {
+  display: grid;
+  gap: 4px;
+}
+.timing-coverage strong {
+  color: var(--text);
+}
+.timing-track {
+  margin: 4px 0;
+  background: var(--border);
+  height: 7px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.timing-track div {
+  height: 100%;
+  background: var(--accent);
+}

@@ -1,6 +1,6 @@
 //! Full worker scheduling contract. No decoder or inference implementation in Light.
 #![allow(dead_code)]
-use super::{inputs::Input, validate_job, ProcessingJob, TranscriptObservation};
+use super::{inputs::Input, timing::Timeline, validate_job, ProcessingJob, TranscriptObservation};
 use crate::{
     resource_governor::{Request, VolumeGovernor, VolumeNeed},
     DerivativeAdmission,
@@ -19,6 +19,7 @@ enum Outcome {
 
 struct Window<'a> {
     audio: &'a Input,
+    stream_index: u32,
     start_ms: u64,
     end_ms: u64,
 }
@@ -37,7 +38,7 @@ impl Scheduler<'_> {
         &self,
         job: &ProcessingJob,
         start_ms: u64,
-        duration_ms: u64,
+        timing: Timeline,
         cancelled: impl Fn() -> bool,
         check_input: impl Fn(&Input) -> Result<(), String>,
         work: impl FnOnce(Window<'_>, &dyn Fn() -> bool) -> Result<Vec<TranscriptObservation>, String>,
@@ -49,13 +50,14 @@ impl Scheduler<'_> {
             .and_then(|cfg| cfg.audio_input.as_ref())
             .ok_or("Choose transcript audio before dispatch.")?;
         if !matches!(job.state.as_str(), "queued" | "running")
-            || start_ms >= duration_ms
+            || start_ms >= timing.overlap_ms
+            || audio.offset_ms.is_some_and(|ms| ms != timing.offset_ms)
             || self.source_volume.trim().is_empty()
             || self.cache_volume.trim().is_empty()
         {
             return Err("Invalid worker state, time range or storage identity.".into());
         }
-        let end_ms = start_ms.saturating_add(WINDOW_MS).min(duration_ms);
+        let end_ms = start_ms.saturating_add(WINDOW_MS).min(timing.overlap_ms);
         let _volume = self.governor.acquire(
             Request::new(
                 "Local transcription",
@@ -85,8 +87,9 @@ impl Scheduler<'_> {
         let mut transcript = work(
             Window {
                 audio,
-                start_ms,
-                end_ms,
+                stream_index: timing.stream_index,
+                start_ms: timing.audio_start_ms + start_ms,
+                end_ms: timing.audio_start_ms + end_ms,
             },
             &stopped,
         )?;
@@ -96,7 +99,7 @@ impl Scheduler<'_> {
         check_input(audio)?;
         // Worker times are relative to the current window, in seconds.
         let length = (end_ms - start_ms) as f64 / 1000.;
-        let offset = start_ms as f64 / 1000.;
+        let offset = (timing.recording_start_ms + start_ms) as f64 / 1000.;
         let mut previous = 0.;
         for segment in &mut transcript {
             if !segment.valid() || segment.start_seconds < previous || segment.end_seconds > length
@@ -126,6 +129,9 @@ mod tests {
         sync::Arc,
         time::{Duration, Instant},
     };
+    fn aligned(duration: u64) -> Timeline {
+        Timeline::new(0, duration, duration, 0).unwrap()
+    }
     fn job() -> ProcessingJob {
         enqueue(&mut vec![],&[],"clip",&"a".repeat(64),serde_json::from_value(serde_json::json!({
             "schemaVersion":1,"execution":"local-only","transcript":true,"visualObservations":false,
@@ -164,7 +170,7 @@ mod tests {
             .step(
                 &job(),
                 30_000,
-                91_000,
+                aligned(91_000),
                 || false,
                 |input| {
                     assert_eq!(input.media_id, "wav");
@@ -204,14 +210,59 @@ mod tests {
     }
 
     #[test]
+    fn maps_early_and_late_audio_to_recording_seconds_and_trims_at_the_end() {
+        let g = VolumeGovernor::default();
+        let d = DerivativeAdmission::default();
+        let s = scheduler(&g, &d);
+        for (offset, expected_audio, expected_recording, span) in
+            [(-500, 500, 0.2, 2000), (500, 0, 0.7, 1500)]
+        {
+            let timing = Timeline::new(2, 2000, 3000, offset).unwrap();
+            let outcome = s
+                .step(
+                    &job(),
+                    0,
+                    timing,
+                    || false,
+                    |_| Ok(()),
+                    |window, _| {
+                        assert_eq!(window.stream_index, 2);
+                        assert_eq!(
+                            (window.start_ms, window.end_ms),
+                            (expected_audio, expected_audio + span)
+                        );
+                        Ok(vec![segment()])
+                    },
+                )
+                .unwrap();
+            let Outcome::Ready {
+                next_ms,
+                transcript,
+            } = outcome
+            else {
+                panic!()
+            };
+            assert_eq!(next_ms, span);
+            assert!((transcript[0].start_seconds - expected_recording).abs() < 0.0001);
+        }
+    }
+
+    #[test]
     fn yields_to_playback_and_discards_cancelled_or_paused_output() {
         let g = VolumeGovernor::default();
         let d = DerivativeAdmission::default();
         let s = scheduler(&g, &d);
         let foreground = d.acquire(0);
         assert_eq!(
-            s.step(&job(), 0, 1000, || false, |_| Ok(()), |_, _| panic!())
-                .unwrap(),
+            s.step(
+                &job(),
+                0,
+                aligned(1000),
+                || false,
+                |_| Ok(()),
+                |_, _| panic!()
+            )
+            .unwrap(),
             Outcome::Yield
         );
         drop(foreground);
@@ -221,7 +272,7 @@ mod tests {
                 s.step(
                     &job(),
                     0,
-                    1000,
+                    aligned(1000),
                     || stop.get(),
                     |_| Ok(()),
                     |_, cancel| {
@@ -251,7 +302,7 @@ mod tests {
             .step(
                 &job(),
                 0,
-                1000,
+                aligned(1000),
                 || false,
                 |_| if changed.get() {
                     Err("changed".into())
@@ -268,7 +319,7 @@ mod tests {
             .step(
                 &job(),
                 30_000,
-                30_500,
+                aligned(30_500),
                 || false,
                 |_| Ok(()),
                 |w, _| {
@@ -299,7 +350,7 @@ mod tests {
                 .step(
                     &job(),
                     0,
-                    1000,
+                    aligned(1000),
                     || flag.load(Ordering::Relaxed),
                     |_| Ok(()),
                     |_, _| panic!(),

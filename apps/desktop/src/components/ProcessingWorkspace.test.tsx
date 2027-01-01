@@ -79,6 +79,8 @@ const renderWorkspace = (
   queue: ProcessingJob[] = jobs,
 ) => {
   const handlers = {
+    onCheckAudioTiming: vi.fn(),
+    onCancelAudioTiming: vi.fn().mockResolvedValue(undefined),
     onQueue: vi.fn().mockResolvedValue(undefined),
     onPauseJob: vi.fn().mockResolvedValue(undefined),
     onRetryJob: vi.fn().mockResolvedValue(undefined),
@@ -159,6 +161,137 @@ describe('ProcessingWorkspace', () => {
       technical: { sizeBytes: 12, hasAudio: true },
     },
   ];
+  const report = {
+    codec: 'pcm_s16le',
+    channels: 1,
+    sampleRate: 44100,
+    basis: 'manual',
+    timeline: {
+      streamIndex: 0,
+      recordingMs: 3000,
+      audioMs: 2000,
+      offsetMs: -500,
+      recordingStartMs: 0,
+      audioStartMs: 500,
+      overlapMs: 1500,
+    },
+  };
+  it('checks a signed WAV offset by keyboard and binds it to the queued request', async () => {
+    const user = userEvent.setup();
+    const handlers = renderWorkspace(paired);
+    handlers.onCheckAudioTiming.mockResolvedValue(report);
+    const offset = screen.getByRole('textbox', { name: 'WAV offset (ms)' });
+    expect(offset).toHaveAccessibleDescription(/negative offset/);
+    await user.type(offset, '-500');
+    const queue = screen.getByRole('button', { name: 'Queue selected (1)' });
+    expect(queue).toBeDisabled();
+    await user.tab();
+    expect(
+      screen.getByRole('button', { name: 'Check audio timing' }),
+    ).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(
+      await screen.findByText(/Audio covers 0:00.000 to 0:01.500/),
+    ).toBeVisible();
+    expect(screen.getByText(/Uncovered at end · 0:01.500/)).toBeVisible();
+    expect(
+      screen.getByText(/Audio outside the recording · 0:00.500/),
+    ).toBeVisible();
+    await user.click(queue);
+    expect(
+      handlers.onQueue.mock.calls[0][0][0].configuration.audioInput.offsetMs,
+    ).toBe(-500);
+    await user.type(offset, '1');
+    expect(screen.queryByText(/Audio covers/)).toBeNull();
+    expect(queue).toBeDisabled();
+    await user.click(
+      screen.getByRole('button', { name: 'Clear timing check' }),
+    );
+    expect(queue).toBeEnabled();
+  });
+
+  it('rejects an invalid offset and clears failures when switching sources', async () => {
+    const user = userEvent.setup();
+    const handlers = renderWorkspace(paired);
+    handlers.onCheckAudioTiming.mockRejectedValue('No overlap');
+    const offset = screen.getByRole('textbox', { name: 'WAV offset (ms)' });
+    const button = screen.getByRole('button', { name: 'Check audio timing' });
+    await user.type(offset, '3.5');
+    expect(button).toBeDisabled();
+    expect(offset).toHaveAttribute('aria-invalid', 'true');
+    await user.clear(offset);
+    await user.type(offset, '4500');
+    await user.click(button);
+    expect(await screen.findByRole('alert')).toHaveTextContent('No overlap');
+    expect(
+      screen.getByRole('button', { name: 'Queue selected (1)' }),
+    ).toBeDisabled();
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Transcript audio' }),
+      'recording',
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(
+      screen.queryByRole('textbox', { name: 'WAV offset (ms)' }),
+    ).toBeNull();
+    await user.click(
+      screen.getByRole('button', { name: 'Queue selected (1)' }),
+    );
+    expect(
+      handlers.onQueue.mock.calls[0][0][0].configuration.audioInput,
+    ).not.toHaveProperty('offsetMs');
+  });
+
+  it('cancels the active check and drops late results', async () => {
+    const user = userEvent.setup();
+    const handlers = renderWorkspace(paired);
+    let finish!: (data: typeof report) => void;
+    handlers.onCheckAudioTiming.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await user.click(
+      screen.getByRole('button', { name: 'Check audio timing' }),
+    );
+    expect(screen.getByText(/Reading audio/)).toBeVisible();
+    await user.click(
+      screen.getByRole('button', { name: 'Cancel timing check' }),
+    );
+    expect(handlers.onCancelAudioTiming).toHaveBeenCalledWith(
+      handlers.onCheckAudioTiming.mock.calls[0][1],
+    );
+    finish(report);
+    expect(await screen.findByText('Timing check cancelled.')).toBeVisible();
+    expect(screen.queryByText(/Audio covers/)).toBeNull();
+  });
+
+  it('labels assumed synchronization and discards the report on source changes', async () => {
+    const user = userEvent.setup();
+    const handlers = renderWorkspace(paired);
+    handlers.onCheckAudioTiming.mockResolvedValue({
+      ...report,
+      basis: 'assumed',
+      timeline: {
+        ...report.timeline,
+        audioStartMs: 0,
+        offsetMs: 0,
+        overlapMs: 2000,
+      },
+    });
+    await user.click(
+      screen.getByRole('button', { name: 'Check audio timing' }),
+    );
+    expect(
+      await screen.findByText(/Assumes both files start together/),
+    ).toBeVisible();
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Transcript audio' }),
+      'recording',
+    );
+    expect(screen.queryByText(/Assumes both/)).toBeNull();
+  });
+
   it('previews a paired WAV and binds the chosen audio identity to the video', async () => {
     const user = userEvent.setup();
     const handlers = renderWorkspace(paired);

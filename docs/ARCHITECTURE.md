@@ -238,3 +238,7 @@ Processing passes a known project ID to `review_project_analysis`, then the ID a
 ## Transcript requests
 
 The UI submits one selection to `enqueue_processing_jobs`. Native validation checks the requested IDs, catalogue digests, WAV pairing and local file metadata. Compute job changes in memory, recheck the catalogue signature and settings, then persist once under the processing lock. Retry validates the original request before changing queue state. The scheduling contract accepts an input check and a bounded worker callback. Light never connects an inference implementation.
+
+## Audio timing checks
+
+`check_audio_timing` accepts a processing request and operation ID. The host validates the catalogue selection and approved paths, protects input handles and runs FFprobe on a blocking worker. Check file identity, size, modification time, volume, active roots and catalogue signature around the probe. `cancel_audio_timing` targets the matching operation only. The UI drops late completions. The check returns stream metadata and overlap without changing any job, recording or catalogue evidence.

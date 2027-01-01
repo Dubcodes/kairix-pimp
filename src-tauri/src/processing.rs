@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 pub(crate) mod inputs;
+pub(crate) mod timing;
 mod transcription;
 
 pub const RESULT_SCHEMA_VERSION: u32 = 1;
@@ -254,6 +255,13 @@ pub fn validate_job(job: &ProcessingJob) -> Result<(), String> {
         ));
     }
     if let Some(config) = &job.configuration {
+        if config
+            .audio_input
+            .as_ref()
+            .is_some_and(|input| input.offset_ms.is_some() && input.media_id == job.media_id)
+        {
+            return Err("A manual offset requires a paired WAV.".into());
+        }
         if !config.hash()?.eq_ignore_ascii_case(&job.configuration_hash) {
             return Err("Processing settings do not match their recorded hash".into());
         }
@@ -280,6 +288,7 @@ pub fn enqueue(
     let hash = configuration.hash()?;
     let mut job = ProcessingJob::new(media_id, content_sha256, &hash);
     job.configuration = Some(configuration);
+    validate_job(&job)?;
     let mut matches = results.iter().filter(|result| compatible(&job, result));
     let candidate = matches.next();
     if matches.next().is_some() {

@@ -2,7 +2,9 @@
 
 > **Windows downloads:** use the permanent [Kairix PIMP GitHub Releases page](https://github.com/Dubcodes/kairix-pimp/releases). Choose the newest numbered Development release for Windows. The recommended package is the plainly named per-user NSIS Setup executable. It is not Authenticode signed, so Windows may show a SmartScreen warning.
 
-**0.6.11 Development source.** Select recordings in the Library and open **Processing**. **Prefer paired WAV** uses a known paired WAV when present and the recording’s own audio otherwise. Choose **Recording audio** to override it. Check the source counts before queueing. A missing paired WAV blocks submission until you reconnect it or choose another option. Light saves requests and reads compatible results. New transcription requires a future Full worker.
+**0.6.12 Development source.** Select one recording in the Library and open **Processing → Check audio timing** with **Transcript** enabled. Review the audio stream, recording coverage and any gaps. A paired WAV assumes a common start unless you enter a known **WAV offset (ms)**. Use a negative value for an earlier WAV or positive for a later one. Check the offset before queueing. This reads timestamps and leaves the files unchanged.
+
+**Transcript source.** Select recordings in the Library and open **Processing**. **Prefer paired WAV** uses a known paired WAV when present and the recording’s own audio otherwise. Choose **Recording audio** to override it. Check the source counts before queueing. A missing paired WAV blocks submission until you reconnect it or choose another option. Light saves requests and reads compatible results. New transcription requires a future Full worker.
 
 **Recover saved analysis.** In **Processing → Recover saved analysis**, choose a returned project and select **Review saved results**. Check how many results match and why others were skipped. Choose **Recover compatible results** to save transcripts and visual observations on this device. If results were saved before an interruption, **Reconnect matching jobs** can finish the queue update. Offline recordings remain searchable with timecode jumps disabled.
 

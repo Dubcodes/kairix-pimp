@@ -6047,6 +6047,8 @@ export function App() {
             results={analysisResults}
             backgroundPaused={settings.backgroundProcessingPaused}
             busy={processingBusy}
+            onCheckAudioTiming={desktopBridge.checkAudioTiming}
+            onCancelAudioTiming={desktopBridge.cancelAudioTiming}
             onQueue={queueProcessing}
             onPauseJob={(jobId) =>
               updateProcessing(desktopBridge.pauseProcessingJob, jobId)
