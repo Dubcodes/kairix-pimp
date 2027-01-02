@@ -1,4 +1,12 @@
-# Kairix PIMP Light 0.6.12 — Development
+# Kairix PIMP Light 0.6.13 — Development
+
+## Changes since 0.6.12
+
+- In **Processing**, check audio timing for one recording, then select **Prepare sample**. For longer clips, choose a starting point within the covered section. All displayed times refer to the recording.
+- Review the waveform and choose **Play sample** to hear up to ten seconds of the selected track. You can cancel preparation or stop playback. Changing the offset or source clears the preview.
+- FFprobe checks timing. FFmpeg prepares the sample locally in memory. Original files and queued requests stay unchanged. Light does not run transcription or automatically align paired files.
+
+## 0.6.12
 
 ## Changes since 0.6.11
 

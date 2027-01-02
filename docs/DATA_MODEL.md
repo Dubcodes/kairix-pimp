@@ -122,3 +122,7 @@ New transcript configurations include `audioInput` with `mediaId` and `contentSh
 ## Transcript timing
 
 An optional signed integer `configuration.audioInput.offsetMs` records when a separate WAV starts relative to the first video frame, within ±24 hours. Earlier starts are negative. Explicit zero and absent offsets have distinct configuration hashes. Absent offsets preserve previous request serialization. The UI requires a successful timing check before submitting an explicit offset. Probe reports are transient. Embedded streams use the audio start minus the video start. A separate WAV has an independent clock.
+
+## Transient audio review
+
+The optional sample request carries `token` and `cursorMs` relative to the overlap. Its response includes `recordingStartMs`, `audioStartMs`, `sampleRate` and base64 `pcm` containing signed little-endian mono 16-bit samples at 16 kHz. Neither the token nor the sample belongs in jobs, portable metadata, caches or diagnostics. Saved request identities are unchanged.

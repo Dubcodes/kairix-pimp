@@ -1,12 +1,15 @@
-//! Full worker scheduling contract. No decoder or inference implementation in Light.
+//! Full worker scheduling contract. Light uses the decoder for explicit previews only.
 #![allow(dead_code)]
-use super::{inputs::Input, timing::Timeline, validate_job, ProcessingJob, TranscriptObservation};
+use super::{
+    audio::{PcmWindow, Range, WINDOW_MS},
+    inputs::Input,
+    timing::Timeline,
+    validate_job, ProcessingJob, TranscriptObservation,
+};
 use crate::{
     resource_governor::{Request, VolumeGovernor, VolumeNeed},
     DerivativeAdmission,
 };
-
-const WINDOW_MS: u64 = 30_000;
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -15,13 +18,6 @@ enum Outcome {
         next_ms: u64,
         transcript: Vec<TranscriptObservation>,
     },
-}
-
-struct Window<'a> {
-    audio: &'a Input,
-    stream_index: u32,
-    start_ms: u64,
-    end_ms: u64,
 }
 
 struct Scheduler<'a> {
@@ -41,7 +37,8 @@ impl Scheduler<'_> {
         timing: Timeline,
         cancelled: impl Fn() -> bool,
         check_input: impl Fn(&Input) -> Result<(), String>,
-        work: impl FnOnce(Window<'_>, &dyn Fn() -> bool) -> Result<Vec<TranscriptObservation>, String>,
+        decode: impl FnOnce(Range, &dyn Fn() -> bool) -> Result<PcmWindow, String>,
+        work: impl FnOnce(&PcmWindow, &dyn Fn() -> bool) -> Result<Vec<TranscriptObservation>, String>,
     ) -> Result<Outcome, String> {
         validate_job(job)?;
         let audio = job
@@ -57,7 +54,8 @@ impl Scheduler<'_> {
         {
             return Err("Invalid worker state, time range or storage identity.".into());
         }
-        let end_ms = start_ms.saturating_add(WINDOW_MS).min(timing.overlap_ms);
+        let range = Range::new(timing, start_ms, WINDOW_MS)?;
+        let end_ms = start_ms + range.duration_ms;
         let _volume = self.governor.acquire(
             Request::new(
                 "Local transcription",
@@ -84,22 +82,27 @@ impl Scheduler<'_> {
         if stopped() {
             return Ok(Outcome::Yield);
         }
-        let mut transcript = work(
-            Window {
-                audio,
-                stream_index: timing.stream_index,
-                start_ms: timing.audio_start_ms + start_ms,
-                end_ms: timing.audio_start_ms + end_ms,
-            },
-            &stopped,
-        )?;
+        let decoded = decode(range, &stopped);
+        if stopped() {
+            return Ok(Outcome::Yield);
+        }
+        let pcm = decoded?;
+        if pcm.range != range {
+            return Err("Decoder returned a different audio range.".into());
+        }
+        check_input(audio)?;
+        if stopped() {
+            return Ok(Outcome::Yield);
+        }
+        let result = work(&pcm, &stopped);
         if stopped() {
             return Ok(Outcome::Yield);
         }
         check_input(audio)?;
+        let mut transcript = result?;
         // Worker times are relative to the current window, in seconds.
-        let length = (end_ms - start_ms) as f64 / 1000.;
-        let offset = (timing.recording_start_ms + start_ms) as f64 / 1000.;
+        let length = pcm.seconds();
+        let offset = pcm.range.recording_ms as f64 / 1000.;
         let mut previous = 0.;
         for segment in &mut transcript {
             if !segment.valid() || segment.start_seconds < previous || segment.end_seconds > length
@@ -137,6 +140,9 @@ mod tests {
             "schemaVersion":1,"execution":"local-only","transcript":true,"visualObservations":false,
             "audioInput":{"mediaId":"wav","contentSha256":"b".repeat(64)}
         })).unwrap()).unwrap()
+    }
+    fn silence(range: Range, _: &dyn Fn() -> bool) -> Result<PcmWindow, String> {
+        PcmWindow::from_bytes(range, vec![0; range.duration_ms as usize * 32])
     }
     fn segment() -> TranscriptObservation {
         TranscriptObservation {
@@ -177,9 +183,16 @@ mod tests {
                     calls.set(calls.get() + 1);
                     Ok(())
                 },
+                silence,
                 |window, _| {
-                    assert_eq!(window.audio.media_id, "wav");
-                    assert_eq!((window.start_ms, window.end_ms), (30_000, 60_000));
+                    assert_eq!(window.sample_rate, 16000);
+                    assert_eq!(
+                        (
+                            window.range.audio_ms,
+                            window.range.audio_ms + window.range.duration_ms
+                        ),
+                        (30_000, 60_000)
+                    );
                     let state = g.snapshot();
                     assert_eq!(state.active_background_workers, 1);
                     assert!(state
@@ -204,7 +217,7 @@ mod tests {
         };
         assert_eq!(next_ms, 60_000);
         assert_eq!(transcript[0].start_seconds, 30.2);
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls.get(), 3);
         assert_eq!(g.snapshot().active_background_workers, 0);
         assert!(d.try_background().is_some());
     }
@@ -225,10 +238,14 @@ mod tests {
                     timing,
                     || false,
                     |_| Ok(()),
+                    silence,
                     |window, _| {
-                        assert_eq!(window.stream_index, 2);
+                        assert_eq!(window.range.stream_index, 2);
                         assert_eq!(
-                            (window.start_ms, window.end_ms),
+                            (
+                                window.range.audio_ms,
+                                window.range.audio_ms + window.range.duration_ms
+                            ),
                             (expected_audio, expected_audio + span)
                         );
                         Ok(vec![segment()])
@@ -260,6 +277,7 @@ mod tests {
                 aligned(1000),
                 || false,
                 |_| Ok(()),
+                silence,
                 |_, _| panic!()
             )
             .unwrap(),
@@ -275,6 +293,7 @@ mod tests {
                     aligned(1000),
                     || stop.get(),
                     |_| Ok(()),
+                    silence,
                     |_, cancel| {
                         if pause {
                             g.configure(Profile::Balanced, false, true, false)
@@ -289,6 +308,40 @@ mod tests {
                 Outcome::Yield
             );
             assert_eq!(g.snapshot().active_background_workers, 0);
+        }
+    }
+
+    #[test]
+    fn never_dispatches_interrupted_or_mismatched_pcm() {
+        let g = VolumeGovernor::default();
+        let d = DerivativeAdmission::default();
+        let s = scheduler(&g, &d);
+        for interrupt in [true, false] {
+            let stop = Cell::new(false);
+            let outcome = s.step(
+                &job(),
+                0,
+                aligned(1000),
+                || stop.get(),
+                |_| Ok(()),
+                |mut range, cancelled| {
+                    if interrupt {
+                        stop.set(true);
+                        assert!(cancelled());
+                        return Err(super::super::audio::CANCELLED.into());
+                    }
+                    range.stream_index += 1;
+                    silence(range, cancelled)
+                },
+                |_, _| panic!("invalid audio reached the worker"),
+            );
+            if interrupt {
+                assert_eq!(outcome.unwrap(), Outcome::Yield);
+            } else {
+                assert!(outcome.unwrap_err().contains("different audio range"));
+            }
+            assert_eq!(g.snapshot().active_background_workers, 0);
+            assert!(d.try_background().is_some());
         }
     }
 
@@ -309,6 +362,7 @@ mod tests {
                 } else {
                     Ok(())
                 },
+                silence,
                 |_, _| {
                     changed.set(true);
                     Ok(vec![segment()])
@@ -322,8 +376,9 @@ mod tests {
                 aligned(30_500),
                 || false,
                 |_| Ok(()),
+                silence,
                 |w, _| {
-                    assert_eq!(w.end_ms, 30_500);
+                    assert_eq!(w.range.duration_ms, 500);
                     Ok(vec![segment()])
                 }
             )
@@ -353,6 +408,7 @@ mod tests {
                     aligned(1000),
                     || flag.load(Ordering::Relaxed),
                     |_| Ok(()),
+                    silence,
                     |_, _| panic!(),
                 )
             });

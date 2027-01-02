@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
+pub(crate) mod audio;
 pub(crate) mod inputs;
 pub(crate) mod timing;
 mod transcription;

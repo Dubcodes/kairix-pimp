@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { AnalysisResult, MediaItem, ProcessingJob } from '../bridge';
@@ -162,6 +162,7 @@ describe('ProcessingWorkspace', () => {
     },
   ];
   const report = {
+    token: 'review',
     codec: 'pcm_s16le',
     channels: 1,
     sampleRate: 44100,
@@ -176,6 +177,139 @@ describe('ProcessingWorkspace', () => {
       overlapMs: 1500,
     },
   };
+  const preview = {
+    ...report,
+    sample: {
+      recordingStartMs: 0,
+      audioStartMs: 500,
+      sampleRate: 16000,
+      pcm: btoa('\x00\x80'.repeat(24000)),
+    },
+  };
+
+  it('prepares on request, plays signed PCM by keyboard and closes audio on edits', async () => {
+    const user = userEvent.setup();
+    const handlers = renderWorkspace(paired);
+    handlers.onCheckAudioTiming
+      .mockResolvedValueOnce(report)
+      .mockResolvedValueOnce(preview);
+    const values = new Float32Array(24000);
+    const start = vi.fn();
+    const close = vi.fn().mockResolvedValue(undefined);
+    const createBuffer = vi.fn(() => ({ getChannelData: () => values }));
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        createBuffer = createBuffer;
+        createBufferSource = () => ({ connect: vi.fn(), start });
+        resume = async () => {};
+        close = close;
+      },
+    );
+    try {
+      const offset = screen.getByRole('textbox', { name: 'WAV offset (ms)' });
+      await user.type(offset, '-500');
+      await user.click(
+        screen.getByRole('button', { name: 'Check audio timing' }),
+      );
+      expect(handlers.onCheckAudioTiming).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('slider')).toBeNull();
+      screen.getByRole('button', { name: 'Prepare sample' }).focus();
+      await user.keyboard('{Enter}');
+      expect(handlers.onCheckAudioTiming).toHaveBeenLastCalledWith(
+        handlers.onCheckAudioTiming.mock.calls[0][0],
+        expect.any(String),
+        { token: 'review', cursorMs: 0 },
+      );
+      expect(createBuffer).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: 'Play sample' })).toHaveFocus();
+      await user.keyboard(' ');
+      expect(createBuffer).toHaveBeenCalledWith(1, 24000, 16000);
+      expect(values[0]).toBe(-1);
+      expect(start).toHaveBeenCalledOnce();
+      await user.click(screen.getByRole('button', { name: 'Stop sample' }));
+      expect(close).toHaveBeenCalledOnce();
+      await user.keyboard('{Enter}');
+      await user.clear(offset);
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('region', { name: 'Audio sample' })).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('maps the last sample position to the recording and rejects stale and short replies', async () => {
+    const user = userEvent.setup();
+    const handlers = renderWorkspace(paired);
+    const long = {
+      ...report,
+      timeline: {
+        ...report.timeline,
+        recordingMs: 20000,
+        audioMs: 16000,
+        offsetMs: 500,
+        recordingStartMs: 500,
+        audioStartMs: 0,
+        overlapMs: 16000,
+      },
+    };
+    const reply = {
+      ...long,
+      sample: { ...preview.sample, recordingStartMs: 6500, audioStartMs: 6000 },
+    };
+    handlers.onCheckAudioTiming
+      .mockResolvedValueOnce(long)
+      .mockResolvedValueOnce({ ...reply, token: 'stale' })
+      .mockResolvedValueOnce(reply);
+    await user.click(
+      screen.getByRole('button', { name: 'Check audio timing' }),
+    );
+    const slider = screen.getByRole('slider', { name: 'Sample start' });
+    await user.tab();
+    await user.tab();
+    expect(slider).toHaveFocus();
+    fireEvent.change(slider, { target: { value: '6000' } });
+    expect(slider).toHaveAttribute('aria-valuetext', '0:06.500');
+    expect(
+      screen.getByText(/Audio sample · 0:06.500 to 0:16.500/),
+    ).toBeVisible();
+    const button = screen.getByRole('button', { name: 'Prepare sample' });
+    await user.click(button);
+    expect(handlers.onCheckAudioTiming.mock.calls[1][2]).toEqual({
+      token: 'review',
+      cursorMs: 6000,
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/no longer matches/);
+    await user.click(button);
+    expect(screen.getByRole('alert')).toHaveTextContent(/Incomplete/);
+    expect(screen.queryByRole('button', { name: 'Play sample' })).toBeNull();
+  });
+
+  it('cancels sample preparation and discards late replies', async () => {
+    const user = userEvent.setup();
+    const handlers = renderWorkspace(paired);
+    let finish!: (data: typeof preview) => void;
+    handlers.onCheckAudioTiming
+      .mockResolvedValueOnce(report)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+    await user.click(
+      screen.getByRole('button', { name: 'Check audio timing' }),
+    );
+    await user.click(screen.getByRole('button', { name: 'Prepare sample' }));
+    expect(screen.getByText(/Preparing audio sample/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Cancel sample' }));
+    expect(handlers.onCancelAudioTiming).toHaveBeenCalledWith(
+      handlers.onCheckAudioTiming.mock.calls[1][1],
+    );
+    finish(preview);
+    expect(await screen.findByText('Sample cancelled.')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Play sample' })).toBeNull();
+  });
+
   it('checks a signed WAV offset by keyboard and binds it to the queued request', async () => {
     const user = userEvent.setup();
     const handlers = renderWorkspace(paired);

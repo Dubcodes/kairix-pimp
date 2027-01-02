@@ -760,3 +760,7 @@ Prefer the established WAV pairing and allow a recording-audio override. Show co
 ## Show the audio overlap and label uncertainty
 
 Matching filenames do not establish synchronization. Use reported video and audio stream starts within one file. For paired recordings show an explicit common-start assumption and accept a user-supplied correction. Intersect the two durations without seeking outside either stream or stretching the audio. Keep the check optional for ordinary queueing and off the startup path. A checked request binds the chosen offset to the audio identity.
+
+## Keep audio review local and explicit
+
+Separate timing inspection, sample decoding and playback so checking an offset never starts sound. Use one range calculation for short review samples and future worker windows. Decode only the chosen track. Recheck the reviewed inputs before use and discard stale replies. Hearing an isolated sample cannot establish synchronization between independent devices.

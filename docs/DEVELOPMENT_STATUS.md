@@ -4,7 +4,9 @@ This page records current progress and acceptance gaps. Product requirements rem
 
 ## Current milestone
 
-Source `0.6.12` Development checks one recording on demand with FFprobe. The Processing view shows stream metadata, coverage and gaps, labels assumed WAV alignment and accepts a checked signed offset. Synthetic tests include real FFmpeg-generated files and verify recording-relative transcript windows. Automatic waveform synchronization, installed hardware measurements and live transcription remain open.
+Source `0.6.13` Development adds optional, cancellable sample preparation after timing review. The host rechecks the inputs and selected stream. The UI shows a waveform and plays up to ten seconds of mono audio on request. Synthetic tone tests cover delayed embedded audio, a silent alternate track and both signs of a separate WAV offset. Installed WebView2 playback and hardware measurements remain open.
+
+Published `0.6.12` Development checks one recording on demand with FFprobe. The Processing view shows stream metadata, coverage and gaps, labels assumed WAV alignment and accepts a checked signed offset. Synthetic tests include real FFmpeg-generated files and verify recording-relative transcript windows. Automatic waveform synchronization, installed hardware measurements and live transcription remain open.
 
 Published `0.6.11` Development saves explicit transcript audio identities, checks selected inputs as one batch and rechecks them on retry. Synthetic tests exercise resource admission, timecode offsets, pause, shutdown and cancellation. No transcription worker runs in Light.
 
@@ -82,9 +84,9 @@ Completed checkpoints in this milestone:
 - Future targeted UI work includes stable-ID workspace restoration, multi-selection preservation, focus restoration, clearer availability presentation, compact card metadata, anchored contextual menus and optional shared-element Clip Viewer transitions. These improvements must retain the compact Ingest layout, unobstructed thumbnail scrubbing, existing motion tokens and reduced-motion behavior rather than triggering a visual overhaul.
 - Backup-root discovery is explicit and bounded; automatic drive watching, retention, pruning and generation repair remain unimplemented.
 - Processing is infrastructure-only: Light contains no models or inference runtime, queued work cannot execute yet, and installed worker/model/resource benchmarking remains future Full acceptance.
-- Next, validate bounded audio extraction against the reviewed time range and selected stream using synthetic fixtures. Full still needs model selection, measured resource budgets and process cancellation. Light ships without inference.
+- Next, exercise a separate worker process with bounded PCM input, synthetic responses, timeout, interruption and retry. Full still needs model selection, measured resource budgets and process cancellation. Light ships without inference.
 - SD-card cleanup remains ordinary-build disabled pending installed disposable removable-media acceptance.
-- The public 0.6.11 installers and signed Development channel were verified after publication. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
+- The public 0.6.12 installers and signed Development channel were verified after publication. Installed A-to-B updating and two-device Syncthing acceptance remain outstanding.
 - Real Premiere host collection/relink behavior and installed large-catalogue finalization performance require owner acceptance.
 
 ## Remaining owner decisions
