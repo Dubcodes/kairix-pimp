@@ -1,29 +1,28 @@
 //! Read-only stream inspection. Container timestamps are comparable only within one file.
-use super::inputs;
+use super::{audio, inputs};
+#[cfg(test)]
+use crate::media_tool_command;
 use crate::{
     begin_critical_operation, catalogue, catalogue_dir, desktop_io, fs_safe, load_settings_file,
-    media_kind, media_tool_command, open_protected_read,
+    media_kind, open_protected_read,
     premiere_index::source_snapshot,
     relocation_settings_unchanged,
     resource_governor::{self, VolumeNeed},
-    volume_resource_id, ManagedChild, NativeState,
+    volume_resource_id, NativeState,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, State};
 
-const CANCELLED: &str = "Audio check cancelled.";
-const LIMIT: u64 = 256 * 1024;
+use audio::CANCELLED;
 
 #[derive(Deserialize, Default)]
 struct Disposition {
@@ -45,7 +44,12 @@ struct Stream {
     disposition: Disposition,
 }
 #[derive(Deserialize)]
-struct Probe {
+struct Format {
+    start_time: Option<String>,
+}
+#[derive(Deserialize)]
+pub(super) struct Probe {
+    format: Option<Format>,
     streams: Vec<Stream>,
 }
 
@@ -132,14 +136,17 @@ impl Timeline {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Report {
-    timeline: Timeline,
+    pub(super) timeline: Timeline,
     codec: String,
     channels: u32,
     sample_rate: u32,
     basis: &'static str,
+    token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample: Option<audio::Sample>,
 }
 
-fn analyse(
+pub(super) fn analyse(
     recording: &Probe,
     wav: Option<&Probe>,
     is_video: bool,
@@ -165,6 +172,8 @@ fn analyse(
         (0, "audio")
     };
     Ok(Report {
+        token: String::new(),
+        sample: None,
         timeline: Timeline::new(audio.index, length(main)?, length(audio)?, offset)?,
         basis,
         codec: audio
@@ -185,74 +194,34 @@ fn analyse(
     })
 }
 
-fn probe(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Probe, String> {
-    if cancelled() {
-        return Err(CANCELLED.into());
-    }
-    const FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,wav,aiff,mp3,mpegts,avi,mxf";
+pub(super) fn probe(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Probe, String> {
     const ENTRIES: &str = concat!(
         "stream=index,codec_type,codec_name,channels,sample_rate,start_time,duration:",
-        "stream_disposition=default,attached_pic"
+        "stream_disposition=default,attached_pic:format=start_time"
     );
-    let mut child = ManagedChild(
-        media_tool_command("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                FORMATS,
-            ])
-            .args([
-                "-probesize",
-                "5242880",
-                "-analyzeduration",
-                "5000000",
-                "-max_alloc",
-                "67108864",
-            ])
+    let output = audio::bounded_output(
+        audio::command("ffprobe")
             .args(["-show_entries", ENTRIES, "-of", "json", "-i"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "Could not start FFprobe. Check the media tools in Settings.")?,
-    );
-    let pipe = child
-        .0
-        .stdout
-        .take()
-        .ok_or("FFprobe output is unavailable.")?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = vec![];
-        pipe.take(LIMIT + 1).read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let start = Instant::now();
-    let status = loop {
-        if cancelled() {
-            break Err(CANCELLED);
-        }
-        if start.elapsed() >= Duration::from_secs(15) {
-            break Err("FFprobe timed out. Check the drive and try again.");
-        }
-        match child.0.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => break Err("Could not monitor FFprobe."),
-        }
-    };
-    drop(child);
-    let output = reader
-        .join()
-        .map_err(|_| "FFprobe reader stopped.")?
-        .map_err(|_| "Cannot read FFprobe output.")?;
-    if !status?.success() || output.len() as u64 > LIMIT {
-        return Err("FFprobe could not inspect this file within the supported limits.".into());
-    }
+            .arg(path),
+        "FFprobe",
+        256 * 1024,
+        cancelled,
+    )?;
     serde_json::from_slice(&output)
         .map_err(|_| "FFprobe returned incomplete stream information.".into())
+}
+
+// FFmpeg input seeks are relative to the container start. The overlap is
+// relative to the selected audio stream, which may begin substantially later.
+pub(super) fn stream_delay(probe: &Probe) -> Result<u64, String> {
+    let stream = probe.select("audio")?;
+    let start = stream.start_time.as_deref();
+    let origin = probe.format.as_ref().and_then(|f| f.start_time.as_deref());
+    if start.is_none() && origin.is_none() && probe.streams.len() == 1 {
+        return Ok(0);
+    }
+    let delta = millis(start)? - millis(origin)?;
+    u64::try_from(delta).map_err(|_| "Audio starts before the container timeline.".into())
 }
 
 struct Source {
@@ -301,6 +270,7 @@ fn inspect(
     app: &AppHandle,
     state: &NativeState,
     request: inputs::Request,
+    sample: Option<audio::SampleRequest>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Report, String> {
     let _gate = begin_critical_operation(&state.operations, "audio timing check")?;
@@ -355,6 +325,43 @@ fn inspect(
         .as_ref()
         .map(|s| probe(&s.path, &cancelled))
         .transpose()?;
+    let mut report = analyse(
+        &recording,
+        paired.as_ref(),
+        media_kind(&source.path) == "video",
+        input.offset_ms,
+    )?;
+    let selected = wav.as_ref().unwrap_or(&source);
+    let audio_probe = paired.as_ref().unwrap_or(&recording);
+    let binding = serde_json::to_vec(&(
+        &settings.device_id,
+        master,
+        &request.media_id,
+        &request.content_sha256,
+        input,
+        &source.snapshot,
+        &selected.snapshot,
+        &source.relative,
+        &selected.relative,
+        &report,
+        audio_probe
+            .format
+            .as_ref()
+            .and_then(|f| f.start_time.as_ref()),
+        &audio_probe.select("audio")?.start_time,
+    ))
+    .map_err(|e| e.to_string())?;
+    report.token = format!("{:x}", Sha256::digest(binding));
+    if let Some(wanted) = sample {
+        report.sample = Some(audio::preview(
+            &selected.path,
+            report.timeline,
+            stream_delay(audio_probe)?,
+            &wanted,
+            &report.token,
+            &cancelled,
+        )?);
+    }
     drop(decoder);
     for s in sources {
         s.recheck(master)?;
@@ -365,12 +372,7 @@ fn inspect(
     {
         return Err("Library changed. Check audio timing again.".into());
     }
-    analyse(
-        &recording,
-        paired.as_ref(),
-        media_kind(&source.path) == "video",
-        input.offset_ms,
-    )
+    Ok(report)
 }
 
 #[tauri::command]
@@ -378,6 +380,7 @@ pub(crate) async fn check_audio_timing(
     app: AppHandle,
     request: inputs::Request,
     operation_id: String,
+    sample: Option<audio::SampleRequest>,
 ) -> Result<Report, String> {
     let cancelled = Arc::new(AtomicBool::new(false));
     {
@@ -390,9 +393,13 @@ pub(crate) async fn check_audio_timing(
     }
     let worker = app.clone();
     let result = desktop_io(move || {
-        inspect(&worker, &worker.state::<NativeState>(), request, || {
-            cancelled.load(Ordering::Acquire)
-        })
+        inspect(
+            &worker,
+            &worker.state::<NativeState>(),
+            request,
+            sample,
+            || cancelled.load(Ordering::Acquire),
+        )
     })
     .await;
     let state = app.state::<NativeState>();

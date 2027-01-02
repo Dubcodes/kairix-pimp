@@ -421,7 +421,19 @@ export interface AnalysisResult {
   }>;
   extensions: Record<string, unknown>;
 }
+export interface AudioSampleRequest {
+  token: string;
+  cursorMs: number;
+}
+
 export interface AudioTimingReport {
+  token: string;
+  sample?: {
+    recordingStartMs: number;
+    audioStartMs: number;
+    sampleRate: number;
+    pcm: string;
+  };
   timeline: {
     streamIndex: number;
     recordingMs: number;
@@ -1165,8 +1177,16 @@ export const desktopBridge = {
     invoke<ProcessingJob[]>('initialize_processing_jobs'),
   listProcessingJobs: () => invoke<ProcessingJob[]>('list_processing_jobs'),
   listAnalysisResults: () => invoke<AnalysisResult[]>('list_analysis_results'),
-  checkAudioTiming: (request: ProcessingRequest, operationId: string) =>
-    invoke<AudioTimingReport>('check_audio_timing', { request, operationId }),
+  checkAudioTiming: (
+    request: ProcessingRequest,
+    operationId: string,
+    sample?: AudioSampleRequest,
+  ) =>
+    invoke<AudioTimingReport>('check_audio_timing', {
+      request,
+      operationId,
+      sample: sample ?? null,
+    }),
   cancelAudioTiming: (operationId: string) =>
     invoke<void>('cancel_audio_timing', { operationId }),
   enqueueProcessingJobs: (requests: ProcessingRequest[]) =>

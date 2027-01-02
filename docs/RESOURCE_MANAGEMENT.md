@@ -99,3 +99,7 @@ One step requests a source read and cache write together at optional priority 7 
 ## On-demand audio timing
 
 Allow one check at a time. Acquire explicit scan admission for all input volumes together. Yield to existing or waiting decoder work and show a retry message. Use a local-file protocol allowlist, restricted demuxers, a 5 MiB probe setting, five seconds of analysis duration, a 64 MiB single-allocation limit, up to 256 KiB of JSON and a 15-second process timeout per file. These settings do not measure actual file bytes read. Cancellation covers permit waits and active child processes. No derivative is saved.
+
+## Audio samples
+
+Reuse timing admission through the optional FFmpeg step. Limit the process to 15 seconds, request a single decoder thread and bound stdout to 32 bytes per millisecond of mono PCM. The ten-second preview is at most 320,000 bytes before base64 encoding. The synthetic worker contract allows at most 30 seconds per window. Input seeking and decoder preroll can read additional source bytes. Close Web Audio on stop, completion, selection changes and unmount.

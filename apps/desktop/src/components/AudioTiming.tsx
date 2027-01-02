@@ -1,10 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AudioTimingReport, ProcessingRequest } from '../bridge';
+import { AudioSample } from './AudioSample';
+import type {
+  AudioSampleRequest,
+  AudioTimingReport,
+  ProcessingRequest,
+} from '../bridge';
 
 export interface TimingActions {
   onCheckAudioTiming: (
     request: ProcessingRequest,
     operationId: string,
+    sample?: AudioSampleRequest,
   ) => Promise<AudioTimingReport>;
   onCancelAudioTiming: (operationId: string) => Promise<void>;
 }
@@ -208,6 +214,17 @@ export function useAudioTiming(
         {state.cancelled && 'Timing check cancelled.'}
         {state.report && renderCoverage(state.report)}
       </div>
+      {state.report && configured && (
+        <AudioSample
+          key={state.report.token}
+          report={state.report}
+          request={configured}
+          check={check}
+          cancel={cancel}
+          busy={busy}
+          stamp={stamp}
+        />
+      )}
       {invalid && (
         <p role="alert">
           Enter whole milliseconds within 24 hours of the recording start.

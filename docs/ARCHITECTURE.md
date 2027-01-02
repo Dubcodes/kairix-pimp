@@ -242,3 +242,9 @@ The UI submits one selection to `enqueue_processing_jobs`. Native validation che
 ## Audio timing checks
 
 `check_audio_timing` accepts a processing request and operation ID. The host validates the catalogue selection and approved paths, protects input handles and runs FFprobe on a blocking worker. Check file identity, size, modification time, volume, active roots and catalogue signature around the probe. `cancel_audio_timing` targets the matching operation only. The UI drops late completions. The check returns stream metadata and overlap without changing any job, recording or catalogue evidence.
+
+## Audio sample review
+
+A timing report includes a transient token derived from device and root, selected identities, protected file snapshots, relative paths, stream metadata and timing. A second `check_audio_timing` call with the token and a cursor measured from the overlap start repeats validation and probes. Match the token before launching FFmpeg. Seek relative to the container start, map only the selected stream and cap output to the intersection. Reject malformed or short output beyond sub-millisecond rounding. The UI checks the token and both time origins before exposing the waveform and Web Audio playback. No filesystem path crosses this interface.
+
+The synthetic transcription scheduler accepts a decoder callback and passes a bounded PCM window to the worker callback. Validate returned segment times against the actual sample count before converting to recording time. Light has no live transcription dispatch.

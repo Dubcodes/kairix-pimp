@@ -94,3 +94,7 @@ Use a native fixed-choice selector while Transcript is enabled. Show source coun
 ## Checking audio timing
 
 Offer the check for one valid transcript selection. Pair the coverage bar with readable times for the overlap, uncovered ends and any unused audio. Differentiate assumed and manual WAV offsets from embedded timestamps. Announce progress, cancellation and errors. Clear stale timing when the selection or audio identity changes.
+
+## Audio sample review
+
+Show the recording-relative range before preparation. Offer a keyboard-accessible start slider when the overlap exceeds ten seconds. Keep preparation and playback separate, announce cancellation and errors, and move focus to Play only if the user stayed on Prepare. Clear the waveform and stop audio when the selected range or timing changes.
